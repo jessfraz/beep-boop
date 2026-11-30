@@ -494,7 +494,8 @@ public struct MainChatView: View {
           .overlay(alignment: .topLeading) {
             if model.draft.isEmpty {
               Text(model.mode == .steer ? "Message Beep Boop" : "Queue a follow-up")
-                .foregroundStyle(.secondary).allowsHitTesting(false)
+                .foregroundStyle(.primary).fixedSize(horizontal: false, vertical: true)
+                .allowsHitTesting(false)
             }
           }
           .padding(.vertical, 11).padding(.horizontal, 2)
@@ -635,6 +636,8 @@ public struct MainChatView: View {
         }
       }
       .navigationTitle("Connection")
+      .toolbarBackground(.background)
+      .toolbarBackground(.visible)
       .toolbar {
         ToolbarItem(placement: .confirmationAction) {
           Button("Done") { settings = false }.accessibilityIdentifier("dismissConnection")
