@@ -164,7 +164,6 @@ final class HistoryInteractionTests: XCTestCase {
     var recognized = ""
     var screenshot = surface.screenshot()
     repeat {
-      screenshot = surface.screenshot()
       let image = try XCTUnwrap(screenshot.image.cgImage, file: file, line: line)
       recognized = try recognizedEditorText(image)
       let visible = recognized.lowercased().filter { !$0.isWhitespace }
@@ -177,6 +176,7 @@ final class HistoryInteractionTests: XCTestCase {
       }
       if ContinuousClock.now >= deadline { break }
       try await Task.sleep(for: .milliseconds(100))
+      screenshot = surface.screenshot()
     } while true
     let attachment = XCTAttachment(screenshot: screenshot)
     attachment.name = "native-composer-visible-text"
@@ -380,7 +380,8 @@ final class HistoryInteractionTests: XCTestCase {
       var index = 0
       while true {
         try Task.checkCancellation()
-        try await peer.beginReply("Crate \(index) has a verified destination. ")
+        try await peer.beginReply(
+          "\n\nOrchard paragraph \(40 + index). Crate \(index) has a verified destination.")
         index += 1
         try await Task.sleep(for: .milliseconds(30))
       }
@@ -393,15 +394,15 @@ final class HistoryInteractionTests: XCTestCase {
       forDuration: 0.1, thenDragTo: end, withVelocity: XCUIGestureVelocity(rawValue: 150),
       thenHoldForDuration: 0.1)
     XCTAssertTrue(app.buttons["latest-messages"].exists)
-    // The live tail may move before XCTest delivers the first gesture. Measure
-    // only after taking control, while output continues through the second drag.
+    // New output can fill the viewport before XCTest delivers the first gesture.
+    // Read an immutable visible paragraph while output continues through the second drag.
     let leading = try XCTUnwrap(
       app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Orchard paragraph "))
         .allElementsBoundByIndex.first { $0.isHittable && $0.frame.minY >= transcript.frame.minY })
     let reading = app.staticTexts.matching(NSPredicate(format: "label == %@", leading.label))
       .firstMatch
     let readingPosition = reading.frame.minY
-    try await peer.beginReply("The inventory review continues. ")
+    try await peer.beginReply("\n\nThe inventory review continues.")
     XCTAssertEqual(
       reading.frame.minY, readingPosition, accuracy: 2,
       "Starting output must preserve the position chosen by the first drag")
@@ -414,7 +415,7 @@ final class HistoryInteractionTests: XCTestCase {
       reading.frame.minY, readingPosition + end.screenPoint.y - start.screenPoint.y, accuracy: 40,
       "A slow drag during streaming must keep the report with the finger")
     let finalPosition = reading.frame.minY
-    try await peer.reply("The inventory review is complete.", id: "drag-complete")
+    try await peer.completeReply(with: "\n\nThe inventory review is complete.", id: "drag-complete")
     XCTAssertTrue(app.buttons["Stop response"].waitForNonExistence(timeout: 3))
     XCTAssertEqual(
       reading.frame.minY, finalPosition, accuracy: 2,
@@ -1517,6 +1518,7 @@ private actor InteractionPeer {
   private var submitted: [NativeRequestSubmit] = []
   private var observations = 0
   private var working = false
+  private var replyText = ""
   private var streamsOnSubmit = false
   private var commandValues: [SlashCommand] = []
   func observationCount() -> Int { observations }
@@ -1545,13 +1547,18 @@ private actor InteractionPeer {
   }
   func beginReply(_ text: String) async throws {
     working = true
+    replyText += text
     try await emit(.textDelta(.init(text: text)), to: XCTUnwrap(observer))
+  }
+  func completeReply(with ending: String, id: String) async throws {
+    try await reply(replyText + ending, id: id)
   }
   func reply(_ text: String, id: String = "concurrent-reply") async throws {
     let message = HistoryMessage(
       continuation: false, entryId: id, finalChunk: true, role: .final, text: text)
     latest?.messages.append(message)
     try await emit(.answer(.init(entryId: id, text: text)), to: XCTUnwrap(observer))
+    replyText = ""
     working = false
     try await emit(.idle, to: XCTUnwrap(observer))
   }
