@@ -28,17 +28,27 @@ performance_test=pagedHistoryAndStreamingPreparationRemainBoundedAndKeepCanonica
 # These longer interactions own app switches, suspension and the system
 # keyboard. The other history tests remain a complementary group, so newly
 # added tests still run without updating this list.
+ui_keyboard_tests=(
+  testSendClearsAnUnacceptedAutocorrectionAndKeepsNewIdenticalTyping
+  testSendClearsTheFocusedDraftImmediatelyAfterAnAppSwitch
+)
 ui_lifecycle_tests=(
   testPagedHistoryKeepsFollowingTheLiveTailWhileTypingAndSending
   testForegroundAndRelaunchKeepNewTypingWithoutRestoringSentText
   testSendClearsVisibleTextAfterReturningToTheForeground
-  testSendClearsAnUnacceptedAutocorrectionAndKeepsNewIdenticalTyping
   testSendClearsVisibleTextAfterActualSuspension
-  testSendClearsTheFocusedDraftImmediatelyAfterAnAppSwitch
   testShareExtensionSavesAnUnsentDraftAndHostImportsItOnceAfterRelaunch
   testWholeMessageCopyAndPartialNativeSelectionPasteThroughComposer
+  "${ui_keyboard_tests[@]}"
 )
 ui_options=(-test-timeouts-enabled YES)
+for test in "${ui_keyboard_tests[@]}"; do
+  ui_options+=("-skip-testing:AgentUITests/HistoryInteractionTests/$test")
+done
+run_keyboard_tests=false
+case "$phase" in
+  all|simulator|simulator-ui|simulator-ui-lifecycle) run_keyboard_tests=true ;;
+esac
 case "$phase" in
   simulator-ui-controls) ui_options+=(-skip-testing:AgentUITests/HistoryInteractionTests) ;;
   simulator-ui-history)
@@ -154,9 +164,10 @@ cleanup() {
   fi
   if (( status != 0 )); then
     local suite bundle
-    for suite in core performance rendering; do
-      bundle="$run_dir/ios-$suite-tests.xcresult"
+    for bundle in "$run_dir"/ios-*-tests.xcresult; do
       if [[ -d "$bundle" ]]; then
+        suite=${bundle##*/ios-}
+        suite=${suite%-tests.xcresult}
         printf 'iOS Simulator %s result:\n' "$suite" >&2
         if ! xcrun xcresulttool get test-results summary --path "$bundle" --compact \
           | tee "$run_dir/ios-$suite-summary.json"; then
@@ -204,6 +215,18 @@ trap 'exit 143' TERM
 simulator_id=$(xcrun simctl create "Agent native checks $(basename "$run_dir")" "$device_type_id" "$runtime_id")
 xcrun simctl boot "$simulator_id"
 xcrun simctl bootstatus "$simulator_id" -b
+run_ui_tests() {
+  local suite=$1
+  shift
+  # App Group access is enforced in the simulator too. Ad-hoc signing
+  # supplies real entitlements without an Apple account or profile.
+  xcodebuild -quiet -project "$native_dir/Agent.xcodeproj" -scheme Agent \
+    -destination "platform=iOS Simulator,id=$simulator_id" -destination-timeout 60 \
+    -parallel-testing-enabled NO -derivedDataPath "$run_dir/app" \
+    -resultBundlePath "$run_dir/ios-$suite-tests.xcresult" "$@" \
+    CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test
+}
+result_suites=("${suites[@]}")
 for suite in "${suites[@]}"; do
   case "$suite" in
     core)
@@ -221,21 +244,40 @@ for suite in "${suites[@]}"; do
         CODE_SIGNING_ALLOWED=NO ENABLE_TESTABILITY=YES test
       ;;
     rendering)
-      # App Group access is enforced in the simulator too. Ad-hoc signing
-      # supplies real entitlements without an Apple account or profile.
-      xcodebuild -quiet -project "$native_dir/Agent.xcodeproj" -scheme Agent \
-        -destination "platform=iOS Simulator,id=$simulator_id" -destination-timeout 60 \
-        -parallel-testing-enabled NO -derivedDataPath "$run_dir/app" \
-        "${ui_options[@]}" \
-        -retry-tests-on-failure -test-iterations 2 -test-repetition-relaunch-enabled YES \
-        -resultBundlePath "$run_dir/ios-rendering-tests.xcresult" \
-        CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test
+      run_ui_tests rendering "${ui_options[@]}" \
+        -retry-tests-on-failure -test-iterations 2 -test-repetition-relaunch-enabled YES
+      if [[ "$run_keyboard_tests" == true ]]; then
+        keyboard_index=0
+        for test in "${ui_keyboard_tests[@]}"; do
+          for attempt in 1 2; do
+            # Pending corrections teach the system keyboard. Relaunching its
+            # test runner preserves that state, so reset this owned disposable
+            # simulator before each keyboard test and any retry.
+            xcrun simctl shutdown "$simulator_id"
+            xcrun simctl erase "$simulator_id"
+            xcrun simctl boot "$simulator_id"
+            xcrun simctl bootstatus "$simulator_id" -b
+            keyboard_suite="keyboard-$keyboard_index-attempt-$attempt"
+            if run_ui_tests "$keyboard_suite" -test-timeouts-enabled YES \
+              "-only-testing:AgentUITests/HistoryInteractionTests/$test"; then
+              result_suites+=("$keyboard_suite")
+              break
+            fi
+            if (( attempt == 2 )); then exit 1; fi
+          done
+          keyboard_index=$((keyboard_index + 1))
+        done
+      fi
       ;;
   esac
 done
-for suite in "${suites[@]}"; do
-  xcrun xcresulttool get test-results summary --path "$run_dir/ios-$suite-tests.xcresult" \
+for bundle in "$run_dir"/ios-*-tests.xcresult; do
+  suite=${bundle##*/ios-}
+  suite=${suite%-tests.xcresult}
+  xcrun xcresulttool get test-results summary --path "$bundle" \
     --compact > "$run_dir/ios-$suite-summary.json"
+done
+for suite in "${result_suites[@]}"; do
   python3 - "$run_dir/ios-$suite-summary.json" "$suite" <<'PY'
 import json
 import sys
