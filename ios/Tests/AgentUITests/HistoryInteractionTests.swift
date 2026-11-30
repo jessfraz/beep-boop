@@ -351,7 +351,7 @@ final class HistoryInteractionTests: XCTestCase {
     }
   }
 
-  func testSlowDragTakesControlOfTheLiveTranscriptWhileAReplyStreams() async throws {
+  func testSlowDragKeepsItsReadingPositionAsAReplyStreams() async throws {
     let messages = (0..<10).map { index in
       HistoryMessage(
         continuation: false, entryId: "drag-\(index)", finalChunk: true, role: .final,
@@ -374,38 +374,50 @@ final class HistoryInteractionTests: XCTestCase {
     try await peer.beginReply("The inventory review is in progress. ")
     XCTAssertTrue(app.buttons["Stop response"].waitForExistence(timeout: 3))
     XCTAssertTrue(app.buttons["latest-messages"].waitForNonExistence(timeout: 3))
-    let leading = try XCTUnwrap(
-      app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Orchard paragraph "))
-        .allElementsBoundByIndex.first { $0.isHittable && $0.frame.minY >= transcript.frame.minY })
-    let retained = app.staticTexts.matching(NSPredicate(format: "label == %@", leading.label))
-      .firstMatch
-    let position = retained.frame.minY
+    let start = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
+    let end = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
     let stream = Task.detached {
-      // Start output after the finger lands, then keep it arriving during the drag.
-      try await Task.sleep(for: .seconds(1))
-      for index in 0..<160 {
+      var index = 0
+      while true {
         try Task.checkCancellation()
         try await peer.beginReply("Crate \(index) has a verified destination. ")
-        // Model output continues arriving while the native finger gesture owns the screen.
+        index += 1
         try await Task.sleep(for: .milliseconds(30))
       }
     }
-    defer { stream.cancel() }
-    let start = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.3))
-    let end = transcript.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.7))
+    addTeardownBlock {
+      stream.cancel()
+      do { try await stream.value } catch is CancellationError {}
+    }
     start.press(
       forDuration: 0.1, thenDragTo: end, withVelocity: XCUIGestureVelocity(rawValue: 150),
       thenHoldForDuration: 0.1)
     XCTAssertTrue(app.buttons["latest-messages"].exists)
+    // The live tail may move before XCTest delivers the first gesture. Measure
+    // only after taking control, while output continues through the second drag.
+    let leading = try XCTUnwrap(
+      app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "Orchard paragraph "))
+        .allElementsBoundByIndex.first { $0.isHittable && $0.frame.minY >= transcript.frame.minY })
+    let reading = app.staticTexts.matching(NSPredicate(format: "label == %@", leading.label))
+      .firstMatch
+    let readingPosition = reading.frame.minY
+    try await peer.beginReply("The inventory review continues. ")
     XCTAssertEqual(
-      retained.frame.minY, position + end.screenPoint.y - start.screenPoint.y, accuracy: 40,
-      "A slow drag must move the report with the finger, without jumping to a message boundary")
-    try await stream.value
-    let readingPosition = retained.frame.minY
+      reading.frame.minY, readingPosition, accuracy: 2,
+      "Starting output must preserve the position chosen by the first drag")
+    start.press(
+      forDuration: 0.1, thenDragTo: end, withVelocity: XCUIGestureVelocity(rawValue: 150),
+      thenHoldForDuration: 0.1)
+    stream.cancel()
+    do { try await stream.value } catch is CancellationError {}
+    XCTAssertEqual(
+      reading.frame.minY, readingPosition + end.screenPoint.y - start.screenPoint.y, accuracy: 40,
+      "A slow drag during streaming must keep the report with the finger")
+    let finalPosition = reading.frame.minY
     try await peer.reply("The inventory review is complete.", id: "drag-complete")
     XCTAssertTrue(app.buttons["Stop response"].waitForNonExistence(timeout: 3))
     XCTAssertEqual(
-      retained.frame.minY, readingPosition, accuracy: 2,
+      reading.frame.minY, finalPosition, accuracy: 2,
       "Completing the reply must preserve the position chosen by the drag")
     let screenshot = XCTAttachment(screenshot: app.screenshot())
     screenshot.name = "slow-drag-preserves-reading-position-during-stream"
