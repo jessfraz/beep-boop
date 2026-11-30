@@ -34,7 +34,8 @@ type Claim = { id: string; slot: number; conversation_id: string; class: ReviewC
 type ReviewState = { generation: number; enabled: boolean; workers: TaskId[]; due: TaskId | null;
   policy?: TaskId | null; policy_error?: string | null; policy_last_at?: number;
   effects?: string[]; followup_effects?: string[]; effects_seeded?: true;
-  slots: (string | null)[]; turn: number; after: string | null; fresh_after?: string | null; email_after?: string | null; email_turn?: number };
+  slots: (string | null)[]; turn: number; after: string | null; fresh_after?: string | null; email_after?: string | null; email_turn?: number;
+  email_lanes?: Record<string, { after: string | null; turn: number }> };
 const State = defineDoc<ReviewState>({ kind: "agent.source.reviews", scope: "session", version: 1,
   initial: () => ({ generation: 0, enabled: false, workers: [], due: null, slots: [], turn: 0, after: null, fresh_after: null }), checkpointWhen: () => true });
 const Claims = defineDocFamily<{ value: Claim | null }, null>({ kind: "agent.source.review", scope: "session", family: true,
@@ -225,10 +226,16 @@ export class SourceReviews {
     });
     registry.install({ name: "source-review", tasks: [this.workerTask, this.effectTask, this.dueTask, this.policyTask] });
     this.tools = defineExtension({ name: "source-review-tools", tools: [
-      defineTool({ name: "read_source_events", replay: "safe", description: "Read evidence in bounded pages. Task-outcome views expose source_count/sources_complete while retaining exact entry provenance and canonical originals. Continue with cursor when complete is false; an empty partial page does not establish absence.",
+      defineTool({ name: "read_source_events", replay: "safe", description: "Read only this review's captured original versions in bounded pages. Filters and cursors stay within the admitted claim; exact keys must belong to it. Follow cursor while complete is false, including empty pages. Delegate historical or other-thread research to a worker. Task-outcome views retain exact entry provenance and source-count completeness.",
         parameters: Type.Object({ keys: Type.Optional(Type.Array(Type.String(), { maxItems: 100 })), provider: Type.Optional(Type.String()), account: Type.Optional(Type.String()), thread_id: Type.Optional(Type.String()),
           query: Type.Optional(Type.String()), pending: Type.Optional(Type.Boolean()), cursor: Type.Optional(Type.String()), limit: Type.Optional(Type.Integer({ minimum: 1, maximum: 100 })) }),
-        execute: async args => { const page = await journal.eventPage(args); return result({ ...page, events: page.events.map(sourceReviewRecord) }); } }),
+        execute: async (args, api) => {
+          const keys = await this.session.commit(async tx => (await this.capturedIn(tx, api.conversationId.toString())).captures.flatMap(capture => capture.keys), BACKGROUND_CONTEXT);
+          const captured = new Set(keys);
+          if (args.keys?.some(key => !captured.has(key))) throw new TaskError("Evidence lookup refers to a key outside this claim; delegate other research to a worker");
+          const page = await journal.eventPage({ ...args, keys: args.keys ?? keys });
+          return result({ ...page, events: page.events.map(sourceReviewRecord) });
+        } }),
       defineTool({ name: "read_source_task", replay: "safe", description: "Read current task ownership, progress, pending inputs and state. Sources show only references captured by this review; source_count counts all retained links and sources_complete reports whether all links are shown.",
         parameters: Type.Object({ task_id: Type.String() }), execute: async (args, api) => {
           const [task, captured] = await Promise.all([tasks.get(args.task_id), this.capturedSources(api.conversationId.toString())]);
@@ -390,26 +397,36 @@ export class SourceReviews {
         if (claim !== null && !claim.review_done) return detachedClaim(claim);
         state.slots[slot] = null;
       }
-      const emailReserved = !explicit && this.workers >= 4, emailSlot = emailReserved && slot === 0;
-      const order = streams.filter(source => !emailReserved || (source.provider === "google") === emailSlot).sort((a, b) => {
+      streams.sort((a, b) => {
         const left = JSON.stringify([a.provider, a.account]), right = JSON.stringify([b.provider, b.account]);
         return left < right ? -1 : left > right ? 1 : 0;
       });
+      const email = streams.filter(source => source.provider === "google");
+      // Keep fresh and backfill service inside the same worker cap. Email
+      // accounts use disjoint lanes; excess accounts rotate within their lane.
+      // A retained claim returned above keeps its original account and class.
+      const emailSlots = !explicit && this.workers >= 4 ? Math.min(email.length, this.workers - 2) : 0;
+      const emailSlot = slot < emailSlots;
+      const order = emailSlot ? email.filter((_source, index) => index % emailSlots === slot)
+        : streams.filter(source => emailSlots === 0 || source.provider !== "google");
+      const emailLane = state.email_lanes?.[String(slot)] ?? { after: slot === 0 ? state.email_after ?? null : null, turn: slot === 0 ? state.email_turn ?? 0 : 0 };
       const preference: ReviewClass = emailSlot ? "email" : state.turn++ % 4 === 3 ? "backfill" : "fresh";
       // Reserve an actor for new evidence and one for history. Inference
       // reservations alone cannot help if every actor already holds backfill.
-      const classes: ReviewClass[] = emailSlot ? ["email"] : !explicit && this.workers > 1 && slot === (emailReserved ? 1 : 0) ? ["fresh"]
+      const classes: ReviewClass[] = emailSlot ? ["email"] : !explicit && this.workers > 1 && slot === emailSlots ? ["fresh"]
         : !explicit && this.workers > 1 && slot === this.workers - 1 ? ["backfill"]
         : [preference, preference === "fresh" ? "backfill" : "fresh"];
       for (const workClass of classes) {
         // Fresh arrivals must not reset historical streams' rotation. Keep the
         // existing cursor for backfill when reopening version-one state.
-        const cursor = workClass === "email" ? state.email_after ?? null : workClass === "fresh" ? state.fresh_after ?? null : state.after;
+        const cursor = workClass === "email" ? emailLane.after : workClass === "fresh" ? state.fresh_after ?? null : state.after;
         const after = cursor === null ? -1 : order.findIndex(source => JSON.stringify([source.provider, source.account]) > cursor);
         const start = after < 0 ? 0 : after;
         const captures: Capture[] = [], keys: string[] = []; let bytes = 0, attempts = 0, claimedSource: SourceKey | undefined;
         const id = randomUUID();
-        const freshFirst = workClass === "email" ? (state.email_turn ?? 0) % 4 !== 3 : workClass === "fresh";
+        // Hold each preference for a whole account rotation. Switching every
+        // claim can pin all historical turns to one account in a shared lane.
+        const freshFirst = workClass === "email" ? Math.floor(emailLane.turn / order.length) % 4 !== 3 : workClass === "fresh";
         for (const fresh of workClass === "email" ? [freshFirst, !freshFirst] : [freshFirst]) {
           for (let offset = 0; offset < order.length && captures.length < this.maximumEntities; offset++) {
             const source = order[(start + offset) % order.length]; if (source === undefined) continue;
@@ -436,8 +453,7 @@ export class SourceReviews {
               captures.push({ id: entity.id, revision: owned.revision, decision_revision: owned.decision_revision, keys: selected, group: `g${captures.length}` });
               keys.push(...selected);
               const cursor = JSON.stringify([source.provider, source.account]);
-              if (workClass === "email") state.email_after = cursor;
-              else if (workClass === "fresh") state.fresh_after = cursor; else state.after = cursor;
+              if (workClass === "fresh") state.fresh_after = cursor; else if (workClass === "backfill") state.after = cursor;
             }
             // One account per claim makes model usage attributable to its source.
             if (keys.length > 0) { claimedSource = { ...source }; break; }
@@ -446,7 +462,10 @@ export class SourceReviews {
         }
         if (keys.length === 0) continue;
         if (claimedSource === undefined) throw new TaskError("Source review lost its account identity");
-        if (workClass === "email") state.email_turn = (state.email_turn ?? 0) + 1;
+        if (workClass === "email") {
+          state.email_lanes ??= {};
+          state.email_lanes[String(slot)] = { after: JSON.stringify([claimedSource.provider, claimedSource.account]), turn: emailLane.turn + 1 };
+        }
         const conversation = await tx.createConversation({ ownership: { kind: "ownerless" } });
         const claim: Claim = { id, slot, conversation_id: conversation.id.toString(), class: workClass, started_at: Date.now(), attempt: 0,
           source: claimedSource,

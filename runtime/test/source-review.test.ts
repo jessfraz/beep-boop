@@ -26,6 +26,7 @@ import { UserNoticeEntry } from "../src/transcript.js";
 import { Executions } from "../src/tools.js";
 import { fixtureModel } from "./model.js";
 import { FakeClock, pump } from "./fixtures/background-runtime.js";
+import { SqlTrace } from "./fixtures/state-storage.js";
 
 function gate() {
   let release = () => {};
@@ -87,11 +88,12 @@ async function admit(journal: SourceJournal, events: SourceEvent[]): Promise<voi
   await journal.admit({ source, events, checkpoint: null, coverage: { status: "complete" } }, previous?.checkpoint ?? null);
 }
 async function open(path: string, options: SourceReviewOptions = {}, workflows: ScheduledJobStatus[] = [], clock?: FakeClock,
-  guidance?: HostCall, ready?: (signal: AbortSignal) => Promise<void>, search?: SearchQuery) {
+  guidance?: HostCall, ready?: (signal: AbortSignal) => Promise<void>, search?: SearchQuery, trace?: SqlTrace) {
   const models = createModels(), registry = createRegistry();
   const faux = fauxProvider({ provider: "openai", models: [{ id: "fixture" }], tokensPerSecond: 1_000_000 }); models.setProvider(faux.provider);
   const inference = new ConversationModels(models, undefined, registry);
-  const storage = await SqliteStorage.open(await openConversationDatabase(path));
+  const database = await openConversationDatabase(path);
+  const storage = await SqliteStorage.open(trace?.database(database) ?? database);
   const session = await Harness.open(storage, { models, registry, identity: { attribution: null },
     ...(clock === undefined ? {} : { now: clock.now, setTimer: clock.setTimer }),
     settings: { retry: { enabled: false }, compaction: { enabled: false } } }, BACKGROUND_CONTEXT);
@@ -116,38 +118,211 @@ async function open(path: string, options: SourceReviewOptions = {}, workflows: 
   }, { workers: 2, ...options });
   registry.install(reviews.tools);
   await session.root(BACKGROUND_CONTEXT); await tasks.prepare(); await sources.prepare();
-  return { session, storage, tasks, sources, reviews, faux, bound, registry, executions };
+  return { session, storage, database, tasks, sources, reviews, faux, bound, registry, executions };
 }
 
-test("reserved email actor drains old and new mail across accounts while three Slack reviews are held", { timeout: 15_000 }, async () => {
+test("reviewer evidence filters inspect only its captured originals instead of walking unrelated mail history", { timeout: 15_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-review-captured-evidence-")), path = join(directory, "session.sqlite");
+  const trace = new SqlTrace(), controller = new AbortController();
+  let app = await open(path, { workers: 4, maximumEntities: 1 });
+  try {
+    const now = Date.now();
+    await admit(app.sources, Array.from({ length: 128 }, (_, index) => ({
+      ...event("historical-" + index, "historical-" + index, "Unrelated retained email", "google"), occurred_at: now - 86_400_000,
+    })));
+    await admit(app.sources, [event("current-mail", "current-thread", "Current captured evidence", "google")]);
+    await app.session.close(BACKGROUND_CONTEXT);
+    app = await open(path, { workers: 4, maximumEntities: 1 }, [], undefined, undefined, undefined, undefined, trace);
+    let observed: unknown;
+    app.faux.setResponses([
+      input => {
+        assert.deepEqual(groups(input).flatMap(group => group.originals), ["current-mail"]);
+        trace.enabled = true;
+        return fauxAssistantMessage(fauxToolCall("read_source_events", {
+          provider: "google", account: "example", query: "unrelated absent phrase", limit: 100,
+        }), { stopReason: "toolUse" });
+      },
+      input => { trace.enabled = false; observed = JSON.parse(toolResult(input, "read_source_events")); return answer(dismissed(groups(input))); },
+      input => { toolResult(input); return fauxAssistantMessage(""); },
+    ]);
+    assert.equal(await app.reviews.review(0, controller.signal), true);
+    t.diagnostic(JSON.stringify({ evidence_read_plans: await trace.report(app.database) }));
+    assert.ok(object(observed));
+    assert.deepEqual(observed.events, []);
+    assert.equal(observed.complete, true, "An absent phrase in this claim must not start a historical cursor walk");
+    assert.equal(observed.cursor, null);
+    assert.equal(observed.scanned, 1);
+    assert.equal((await app.reviews.diagnostics()).streams.find(stream => stream.source.provider === "google")?.pending, 128,
+      "Unrelated originals remain retained and pending");
+  } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("captured evidence pagination stays within its claim and rejects explicit outside keys", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-review-evidence-pages-")), app = await open(join(directory, "session.sqlite"), { workers: 4, maximumEntities: 3 });
+  const controller = new AbortController();
+  try {
+    const older = { ...event("outside-mail", "outside-thread", "Unclaimed historical email", "google"), occurred_at: Date.now() - 86_400_000 };
+    await admit(app.sources, [older]);
+    const outside = (await app.sources.events())[0]; assert.ok(outside);
+    await admit(app.sources, [event("first-mail", "first-thread", "First current email", "google"),
+      event("second-mail", "second-thread", "Second current email", "google"), event("third-mail", "third-thread", "Third current email", "google")]);
+    const selected: string[] = []; let outsideRejected = false;
+    const nextPage = (input: TranscriptContext) => {
+      const page: unknown = JSON.parse(toolResult(input, "read_source_events"));
+      assert.ok(object(page) && Array.isArray(page.events));
+      for (const record of page.events) { assert.ok(object(record) && object(record.event) && typeof record.event.id === "string"); selected.push(record.event.id); }
+      if (page.complete === false) {
+        assert.ok(typeof page.cursor === "string");
+        return fauxAssistantMessage(fauxToolCall("read_source_events", { limit: 1, cursor: page.cursor }), { stopReason: "toolUse" });
+      }
+      return fauxAssistantMessage(fauxToolCall("read_source_events", { keys: [outside.key] }), { stopReason: "toolUse" });
+    };
+    app.faux.setResponses([
+      () => fauxAssistantMessage(fauxToolCall("read_source_events", { limit: 1 }), { stopReason: "toolUse" }),
+      nextPage, nextPage, nextPage,
+      input => {
+        outsideRejected = toolResult(input, "read_source_events", true).includes("outside this claim");
+        return answer(dismissed(groups(input)));
+      },
+      input => { toolResult(input); return fauxAssistantMessage(""); },
+    ]);
+    assert.equal(await app.reviews.review(0, controller.signal), true);
+    assert.deepEqual(selected, ["third-mail", "second-mail", "first-mail"]);
+    assert.equal(outsideRejected, true);
+    assert.deepEqual((await app.sources.events({ pending: true })).map(record => record.event.id), ["outside-mail"]);
+  } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a held email account cannot delay another account or the reserved fresh and backfill reviewers", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-independent-email-")), app = await open(join(directory, "session.sqlite"), { workers: 4, maximumEntities: 1 });
+  const controller = new AbortController(), hold = gate(), started = gate(); let running: Promise<boolean> | undefined;
+  const email = (id: string, account: string) => ({ ...event(id, id, "Invented email requiring review", "google"), source: { provider: "google", account, thread_id: id } });
+  const reviewed: string[] = [];
+  try {
+    await admit(app.sources, [email("held-mail", "mail-a")]); await admit(app.sources, [email("independent-mail", "mail-b")]);
+    const respond = (input: TranscriptContext) => {
+      if (input.messages.at(-1)?.role === "toolResult") return fauxAssistantMessage("");
+      const captured = groups(input); reviewed.push(...captured.flatMap(group => group.originals)); return answer(dismissed(captured));
+    };
+    app.faux.setResponses([async input => { assert.deepEqual(groups(input).flatMap(group => group.originals), ["held-mail"]);
+      started.release(); await hold.promise; return answer(dismissed(groups(input)), "held-email"); }, ...Array.from({ length: 8 }, () => respond)]);
+    running = app.reviews.review(0, controller.signal); await started.promise;
+    assert.equal(await app.reviews.review(1, controller.signal), true, "Another email account needs independent reserved review capacity");
+    assert.deepEqual(reviewed, ["independent-mail"]);
+    await admit(app.sources, [event("fresh-slack"), { ...event("old-slack"), occurred_at: Date.now() - 86_400_000 }]);
+    assert.equal(await app.reviews.review(2, controller.signal), true);
+    assert.equal(await app.reviews.review(3, controller.signal), true);
+    assert.deepEqual(reviewed, ["independent-mail", "fresh-slack", "old-slack"]);
+    assert.equal((await app.reviews.diagnostics()).active_reviews.length, 1);
+    hold.release(); assert.equal(await running, true); running = undefined;
+    assert.deepEqual(await app.sources.events({ pending: true }), []);
+  } finally { hold.release(); controller.abort(); await Promise.allSettled([running]); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("email account partition changes preserve a retained general claim across reopen", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-email-lane-reopen-")), path = join(directory, "session.sqlite"), controller = new AbortController();
+  let app = await open(path, { workers: 4, maximumEntities: 1 });
+  try {
+    await admit(app.sources, [event("first-mail", "first-mail", "Invented email", "google")]);
+    await admit(app.sources, [event("retained-slack")]);
+    app.faux.setResponses([() => { throw new Error("The synthetic provider stopped before deciding the retained Slack claim"); }]);
+    await assert.rejects(app.reviews.review(1, controller.signal));
+    const original = (await app.reviews.diagnostics()).active_reviews[0]; assert.ok(original);
+    assert.equal(original.class, "fresh");
+    await admit(app.sources, [{ ...event("second-account-mail", "second-account-mail", "Independent mail", "google"),
+      source: { provider: "google", account: "second-example", thread_id: "second-account-mail" } }]);
+    await app.session.close(BACKGROUND_CONTEXT); app = await open(path, { workers: 4, maximumEntities: 1 });
+    const reopened = (await app.reviews.diagnostics()).active_reviews[0]; assert.ok(reopened);
+    assert.equal(reopened.id, original.id); assert.equal(reopened.conversation_id, original.conversation_id); assert.equal(reopened.class, "fresh");
+    app.faux.setResponses([
+      input => { assert.deepEqual(groups(input).flatMap(group => group.originals), ["retained-slack"]); return answer(dismissed(groups(input))); },
+      input => { toolResult(input); return fauxAssistantMessage(""); },
+      input => { assert.deepEqual(groups(input).flatMap(group => group.originals), ["second-account-mail"]); return answer(dismissed(groups(input))); },
+      input => { toolResult(input); return fauxAssistantMessage(""); },
+    ]);
+    assert.equal(await app.reviews.review(1, controller.signal), true, "The retained general claim must finish with its original evidence");
+    assert.equal(await app.reviews.review(1, controller.signal), true, "Only the next claim may use the reassigned email lane");
+    assert.deepEqual((await app.sources.events({ pending: true })).map(record => record.event.id), ["first-mail"]);
+  } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("email accounts beyond reserved lanes rotate without expanding the worker cap", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-email-lane-fairness-")), path = join(directory, "session.sqlite"), controller = new AbortController();
+  let app = await open(path, { workers: 4, maximumEntities: 1 }); const reviewed: string[][] = [[], []];
+  try {
+    for (const account of ["account-a", "account-b", "account-c", "account-d"]) {
+      await admit(app.sources, [{ ...event(account, account, "Invented independent email", "google"),
+        source: { provider: "google", account, thread_id: account } }]);
+    }
+    for (let round = 0; round < 2; round++) {
+      for (const slot of [0, 1]) {
+        app.faux.setResponses([input => { reviewed[slot]?.push(...groups(input).flatMap(group => group.originals)); return answer(dismissed(groups(input))); },
+          input => { toolResult(input); return fauxAssistantMessage(""); }]);
+        assert.equal(await app.reviews.review(slot, controller.signal), true);
+      }
+      if (round === 0) { await app.session.close(BACKGROUND_CONTEXT); app = await open(path, { workers: 4, maximumEntities: 1 }); }
+    }
+    assert.deepEqual(reviewed, [["account-a", "account-c"], ["account-b", "account-d"]]);
+    assert.deepEqual(await app.sources.events({ pending: true }), []);
+    assert.equal(await app.reviews.review(2, controller.signal), false);
+    assert.equal(await app.reviews.review(3, controller.signal), false);
+  } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("every shared email lane gives each busy account historical service across reopen", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-email-shared-backfill-")), path = join(directory, "session.sqlite"), controller = new AbortController();
+  let app = await open(path, { workers: 4, maximumEntities: 1, maximumEvents: 1 });
+  const accounts = ["account-a", "account-b", "account-c", "account-d"], oldAccounts = new Set<string>();
+  const email = (id: string, account: string, occurred_at: number) => ({ ...event(id, id, "Independent invented email", "google"),
+    source: { provider: "google", account, thread_id: id }, occurred_at });
+  try {
+    for (const account of accounts) await admit(app.sources, Array.from({ length: 8 }, (_, index) =>
+      email("old-" + account + "-" + index, account, Date.now() - 86_400_000)));
+    for (let round = 0; round < 8; round++) {
+      for (const account of accounts) await admit(app.sources, [email("fresh-" + account + "-" + round, account, Date.now())]);
+      for (const slot of [0, 1]) {
+        app.faux.setResponses([input => {
+          const captured = groups(input);
+          for (const account of accounts) if (captured.some(group => group.originals.some(id => id.startsWith("old-" + account + "-")))) oldAccounts.add(account);
+          return answer(dismissed(captured));
+        }, input => { toolResult(input); return fauxAssistantMessage(""); }]);
+        assert.equal(await app.reviews.review(slot, controller.signal), true);
+      }
+      if (round === 3) { await app.session.close(BACKGROUND_CONTEXT); app = await open(path, { workers: 4, maximumEntities: 1, maximumEvents: 1 }); }
+    }
+    assert.deepEqual([...oldAccounts].sort(), accounts, "Fresh arrivals must not pin every historical turn to the same account in a shared lane");
+  } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("reserved email actors drain old and new mail across accounts while Slack reviews are held", { timeout: 15_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-priority-email-")), app = await open(join(directory, "session.sqlite"), { workers: 4, maximumEntities: 1 });
   const hold = gate(), started = gate(), controller = new AbortController();
   let running: Promise<boolean>[] = [], slack = 0;
   try {
     const now = Date.now();
-    await admit(app.sources, [event("seed-mail", "seed-thread", "Invented warm-up mail", "google")]);
-    app.faux.setResponses([input => answer(dismissed(groups(input)), "seed-mail"), fauxAssistantMessage("")]);
-    assert.equal(await app.reviews.review(0, controller.signal), true);
-    await admit(app.sources, [event("slack-fresh-a"), event("slack-fresh-b"), { ...event("slack-old"), occurred_at: now - 3_600_000 }]);
-    const wait = async (input: TranscriptContext) => { if (++slack === 3) started.release(); await hold.promise; return answer(dismissed(groups(input)), "slack-" + slack); };
+    // Register both email lanes before general claims take their reserved slots.
+    for (const account of ["mail-a", "mail-b"]) await app.sources.admit({ source: { provider: "google", account }, events: [],
+      checkpoint: null, coverage: { status: "complete" } }, null);
+    await admit(app.sources, [event("slack-fresh-a"), { ...event("slack-old"), occurred_at: now - 3_600_000 }]);
+    const wait = async (input: TranscriptContext) => { if (++slack === 2) started.release(); await hold.promise; return answer(dismissed(groups(input)), "slack-" + slack); };
     let mail = 0; const reviewedMail: string[][] = [];
     const email = (input: TranscriptContext) => {
       reviewedMail.push(groups(input).flatMap(group => group.originals)); mail++;
       return answer(dismissed(groups(input)), "mail-" + mail);
     };
-    app.faux.setResponses([wait, wait, wait, email, fauxAssistantMessage(""), email, fauxAssistantMessage(""),
-      fauxAssistantMessage(""), fauxAssistantMessage(""), fauxAssistantMessage("")]);
-    running = [1, 2, 3].map(slot => app.reviews.review(slot, controller.signal));
+    app.faux.setResponses([wait, wait, email, fauxAssistantMessage(""), email, fauxAssistantMessage(""),
+      fauxAssistantMessage(""), fauxAssistantMessage("")]);
+    running = [2, 3].map(slot => app.reviews.review(slot, controller.signal));
     await started.promise;
     for (const [id, account, age] of [["old-mail", "mail-a", 48 * 3_600_000], ["new-mail", "mail-b", 0]] satisfies [string, string, number][]) {
       const message = event(id, id, "Important invented email", "google");
       message.source.account = account; message.occurred_at = now - age; await admit(app.sources, [message]);
     }
-    assert.equal(await app.reviews.review(0, controller.signal), true);
+    assert.equal(await app.reviews.review(1, controller.signal), true);
     assert.deepEqual(reviewedMail[0], ["new-mail"], "Reserved email review prioritizes fresh mail while Slack is busy");
     assert.equal(await app.reviews.review(0, controller.signal), true, "Reserved email review must also progress historical mail");
     assert.deepEqual(reviewedMail[1], ["old-mail"], "Reserved email review rotates its accounts");
-    assert.equal(mail, 2); assert.equal(slack, 3);
+    assert.equal(mail, 2); assert.equal(slack, 2);
     assert.deepEqual(await app.sources.events({ provider: "google", pending: true }), []);
     const diagnostics = await app.reviews.diagnostics();
     for (const account of ["mail-a", "mail-b"]) {
@@ -157,8 +332,8 @@ test("reserved email actor drains old and new mail across accounts while three S
       assert.equal(stats.expired_events, 0); assert.equal(stats.coalesced_events, 0);
     }
     assert.equal(await app.reviews.review(0, controller.signal), false, "Idle email capacity must not be taken by Slack");
-    assert.equal((await app.reviews.diagnostics()).active_reviews.length, 3);
-    hold.release(); assert.deepEqual(await Promise.all(running), [true, true, true]); running = [];
+    assert.equal((await app.reviews.diagnostics()).active_reviews.length, 2);
+    hold.release(); assert.deepEqual(await Promise.all(running), [true, true]); running = [];
   } finally { hold.release(); controller.abort(); await Promise.allSettled(running); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
