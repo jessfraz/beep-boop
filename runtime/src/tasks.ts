@@ -161,7 +161,7 @@ export async function publishMainNotice(session: Harness, conversation: Conversa
         return { id: existing.id, reused: true,
           projection: pending === null ? null : { requestId: pending.requestId, text: [...pending.text], at: pending.at } };
       }
-      const id = await root.submit(tx, { type: "write", requestId: taskRequestId, entry: { kind: UserNoticeEntry.kind, data } });
+      const id = await root.admit(tx, { type: "write", requestId: taskRequestId, entry: { kind: UserNoticeEntry.kind, data } });
       // Pi admits one submission per commit. Retain the winning projection with
       // its display admission so any retry can finish it using the same identity.
       saved.pending = projection;
