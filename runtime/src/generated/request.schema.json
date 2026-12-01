@@ -1783,6 +1783,25 @@
         "architecture"
       ]
     },
+    "MailRoute": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "all_of": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "account",
+        "all_of"
+      ]
+    },
     "MainInputContext": {
       "description": "Used only when an idle chief starts a new turn; active work keeps its context.",
       "type": "object",
@@ -4037,6 +4056,15 @@
         },
         "id": {
           "$ref": "#/$defs/JobId"
+        },
+        "mail_routes": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/MailRoute"
+          }
         },
         "model": {
           "$ref": "#/$defs/ModelSelection"

@@ -3314,6 +3314,25 @@
         "architecture"
       ]
     },
+    "MailRoute": {
+      "type": "object",
+      "properties": {
+        "account": {
+          "type": "string"
+        },
+        "all_of": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "account",
+        "all_of"
+      ]
+    },
     "MediaOperation": {
       "type": "string",
       "enum": [
@@ -5230,6 +5249,15 @@
         },
         "id": {
           "$ref": "#/$defs/JobId"
+        },
+        "mail_routes": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/MailRoute"
+          }
         },
         "model": {
           "$ref": "#/$defs/ModelSelection"

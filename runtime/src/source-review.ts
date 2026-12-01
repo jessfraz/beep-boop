@@ -9,10 +9,12 @@ import type { SourceCollectorDiagnostics } from "./generated/SourceCollectorDiag
 import type { SourceReviewDecision } from "./generated/SourceReviewDecision.js";
 import type { SourceRef } from "./generated/SourceRef.js";
 import type { SourceEvent } from "./generated/SourceEvent.js";
+import type { SourceBatch } from "./generated/SourceBatch.js";
 import type { SourceKey } from "./generated/SourceKey.js";
 import type { ScheduledJobStatus } from "./generated/ScheduledJobStatus.js";
 import type { WorkerHost } from "./generated/WorkerHost.js";
 import { SourceJournal, validateSourceRun, sourceReviewRecord, type StoredEvent } from "./sources.js";
+import { SOURCE_FRESH_WINDOW_MS, sourceEntityId } from "./source-index.js";
 import { SourceMetrics, SourceStatistics, emptySourceMetrics, emptyReviewStatistics } from "./source-metrics.js";
 import { SourceNoisePolicy, sourceStatisticsKey } from "./source-policy.js";
 import { Executions, reviewSourceReferences, reviewTaskState, reviewTaskStatus } from "./tools.js";
@@ -22,6 +24,7 @@ import { sourceWorkResource, sourceWorkResources } from "./source-work.js";
 import { AttachmentError, validateInput } from "./attachments.js";
 
 type ReviewClass = "email" | "fresh" | "backfill";
+type WorkflowOwner = Pick<ScheduledJobStatus, "job" | "task_id">;
 type Capture = { id: string; revision: number; decision_revision: number; keys: string[]; group: string };
 type Effect = { type: "task"; task_id: string } | { type: "notice"; keys: string[]; task_id: string | null; text: string; call_id: string; identity: string };
 type WorkflowPacket = { job: ScheduledJobStatus["job"]; owner: string; work_key: string; records: StoredEvent[]; resource?: string };
@@ -43,6 +46,10 @@ const Claims = defineDocFamily<{ value: Claim | null }, null>({ kind: "agent.sou
 const WorkOwners = defineDocFamily<{ task_id: string | null }, null>({ kind: "agent.source.work-owner", scope: "session", family: true,
   version: 1, initial: () => ({ task_id: null }), checkpointWhen: () => true });
 type ReviewNotice = { id: string; text: string };
+
+function matchMailText(value: string): string {
+  return value.normalize("NFKC").toLowerCase().replace(/\s+/gu, " ").trim();
+}
 
 function workflowInput(evidence: WorkflowEvidence[], batch = false): string {
   return "Handle this current workflow evidence under the task's configured instructions. " +
@@ -85,6 +92,7 @@ export type SourceReviewCallbacks = {
   settings(): Promise<{ model: ModelSelection; cwd: string; hosts: WorkerHost[]; instructions: string }>;
   bind(conversation: Conversation, model: ModelSelection, signal: AbortSignal, settings: SourceReviewSettings): () => void;
   workflows(): Promise<ScheduledJobStatus[]>;
+  routingWorkflows?(tx: Tx): Promise<WorkflowOwner[]>;
   legacy(signal: AbortSignal): Promise<void>;
 };
 export type SourceReviewSettings = { model: ModelSelection; cwd: string; hosts: WorkerHost[]; instructions: string };
@@ -226,6 +234,7 @@ export class SourceReviews {
       abort: async (_task, runtime, context) => { await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context); },
     });
     registry.install({ name: "source-review", tasks: [this.workerTask, this.effectTask, this.dueTask, this.policyTask] });
+    if (callbacks.routingWorkflows !== undefined) journal.routeMailWith((tx, batch) => this.prepareMailRouter(tx, batch));
     this.tools = defineExtension({ name: "source-review-tools", tools: [
       defineTool({ name: "read_source_events", replay: "safe", description: "Read only this review's captured original versions in bounded pages. Filters and cursors stay within the admitted claim; exact keys must belong to it. Follow cursor while complete is false, including empty pages. Delegate historical or other-thread research to a worker. Task-outcome views retain exact entry provenance and source-count completeness.",
         parameters: Type.Object({ keys: Type.Optional(Type.Array(Type.String(), { maxItems: 100 })), provider: Type.Optional(Type.String()), account: Type.Optional(Type.String()), thread_id: Type.Optional(Type.String()),
@@ -504,8 +513,9 @@ export class SourceReviews {
       release = this.callbacks.bind(conversation, model, signal, settings);
       await this.tasks.inference.configure(conversation, model, { cwd: settings.cwd, extensions: [...this.callbacks.extensions ?? [], this.tools],
         instructions: (await this.tasks.instructions(settings.instructions)) + "\n\nReview the admitted source groups together. " +
-          "A group captures exact original versions, not all future thread messages. Read relevant standing workflows before judging applicability. " +
-          "Route useful new facts now to the owning task or configured job; workers perform investigation and authorized effects. " +
+          "A group captures exact original versions, not all future thread messages. " +
+          "Route useful new facts now to the owning task or configured job. Read workflow details when needed to choose an owner. " +
+          "The receiving workflow checks applicability, researches its sources, and performs authorized effects. " +
           "Preserve the workflow's authorization, current user instructions, existing task ownership, and unresolved actions. " +
           "Use read_source_task for status rather than transcript research. Unknown coverage or a summary is not proof that a source is irrelevant. " +
           "Use find_source_tasks for bounded current ownership; delegate historical research to downstream workers. " +
@@ -605,7 +615,58 @@ export class SourceReviews {
     return [...selected];
   }
 
-  private async admitWorkflowPacketIn(tx: Tx, claim: Claim, packet: WorkflowPacket, content: string): Promise<void> {
+  private async prepareMailRouter(tx: Tx, batch: SourceBatch) {
+    if (!this.callbacks.enabled()) return;
+    const workflows = await this.callbacks.routingWorkflows?.(tx) ?? [];
+    const routes = workflows.flatMap(workflow => (workflow.job.mail_routes ?? [])
+      .filter(route => route.account === batch.source.account)
+      .map(route => ({ workflow, terms: route.all_of.map(matchMailText) })));
+    if (routes.length === 0) return;
+    const threads = new Map<string, number>();
+    for (const event of batch.events) threads.set(event.source.thread_id, (threads.get(event.source.thread_id) ?? 0) + 1);
+    const now = Date.now();
+    return async (record: StoredEvent): Promise<string | undefined> => {
+      const event = record.event, time = event.occurred_at;
+      const thread = event.source.thread_id;
+      if (event.id !== thread || threads.get(thread) !== 1 || time === undefined || time > now || time < now - SOURCE_FRESH_WINDOW_MS ||
+        /^(?:re|fw|fwd)\s*:/iu.test(event.title.trimStart()) || sourceWorkResources(event).length > 0) return;
+      const content = matchMailText(event.title + "\n" + event.text);
+      const matches = new Map(routes.filter(({ terms }) => terms.length > 0 && terms.every(term => term.length > 0 && content.includes(term)))
+        .map(({ workflow }) => [workflow.job.id, workflow]));
+      const workflow = matches.size === 1 ? matches.values().next().value : undefined;
+      if (workflow === undefined || await this.journal.index.entityIn(tx, sourceEntityId(record)) !== undefined ||
+        (await this.tasks.sourceLinksIn(tx, [event.source], 1)).length > 0) return;
+      let packet: ReturnType<typeof workflowPackets>[number] | undefined;
+      try { packet = workflowPackets([record])[0]; }
+      catch (error) { if (error instanceof AttachmentError) return; throw error; }
+      if (packet === undefined) return;
+      const owner = await this.workflowOwnerIn(tx, workflow);
+      if (owner === undefined) return;
+      const taskId = await this.enqueueWorkflowPacketIn(tx, {
+        job: workflow.job, owner, work_key: `source:${sourceReference(event.source)}`, records: packet.records,
+      }, packet.content, ROOT_CONVERSATION_ID.toString(), "email");
+      // The source receipt, worker input and wake commit together. No review
+      // conversation or mailbox review slot takes part in this handoff.
+      await this.stageTaskWakeIn(tx, taskId, digest(["mail-route", record.key]));
+      return taskId;
+    };
+  }
+
+  private async workflowOwnerIn(tx: Tx, workflow: WorkflowOwner): Promise<string | undefined> {
+    const job = workflow.job;
+    const owner = await tx.doc(WorkOwners, digest(`job:${job.id}`), null);
+    const source = { provider: "scheduled_jobs", account: "local", thread_id: job.id };
+    const links = await this.tasks.sourceLinksIn(tx, [source], 2);
+    const owners = [...new Set(links.map(link => link.task_id))];
+    if (owners.length > 1 && workflow.task_id === undefined) return;
+    const id = workflow.task_id ?? owners[0] ?? owner.task_id ?? scheduledTaskId(`job:${job.id}`);
+    await this.tasks.createIn(tx, { id, title: job.title, outcome: job.prompt, model: job.model, sources: [source], execution: "coordinator" });
+    owner.task_id = id;
+    return id;
+  }
+
+  private async enqueueWorkflowPacketIn(tx: Tx, packet: WorkflowPacket, content: string,
+    sender: string, workClass: ReviewClass): Promise<string> {
     const keys = packet.records.map(record => record.key).sort(), job = packet.job;
     const id = scheduledTaskId(`workflow-source:${digest([job.id, job.revision, keys])}`);
     const created = await this.tasks.createIn(tx, { id, title: `${job.title}: ${packet.records[0]?.event.title ?? "new evidence"}`,
@@ -613,9 +674,14 @@ export class SourceReviews {
       sources: [...new Map(packet.records.map(record => [sourceReference(record.event.source), record.event.source])).values()],
       workflow: { job, owner_task_id: packet.owner, work_key: packet.work_key } });
     await this.tasks.enqueueReviewIn(tx, { task_id: created.id, input_id: `source-review:${digest([created.id, keys])}`,
-      content, sender_conversation_id: claim.conversation_id, work_class: job.priority === "critical" ? "critical" : claim.class });
-    await this.journal.decideBatchIn(tx, keys, { type: "task", task_id: created.id }, claim.id, packet.resource);
-    if (!claim.effects.some(effect => effect.type === "task" && effect.task_id === created.id)) claim.effects.push({ type: "task", task_id: created.id });
+      content, sender_conversation_id: sender, work_class: job.priority === "critical" ? "critical" : workClass });
+    return created.id;
+  }
+
+  private async admitWorkflowPacketIn(tx: Tx, claim: Claim, packet: WorkflowPacket, content: string): Promise<void> {
+    const taskId = await this.enqueueWorkflowPacketIn(tx, packet, content, claim.conversation_id, claim.class);
+    await this.journal.decideBatchIn(tx, packet.records.map(record => record.key), { type: "task", task_id: taskId }, claim.id, packet.resource);
+    if (!claim.effects.some(effect => effect.type === "task" && effect.task_id === taskId)) claim.effects.push({ type: "task", task_id: taskId });
   }
 
   async apply(conversationId: string, callId: string, proposals: Proposal[]): Promise<{ accounted: number; superseded: number }> {
@@ -718,14 +784,8 @@ export class SourceReviews {
           if (job !== undefined) {
             // The workflow owns policy and checkpoints. Each current packet
             // owns a fresh conversation, without the owner's old transcript.
-            const owner = await tx.doc(WorkOwners, digest(`job:${job.job.id}`), null);
-            const linked = await this.tasks.sourceLinksIn(tx, [{ provider: "scheduled_jobs", account: "local", thread_id: job.job.id }], 2);
-            const owners = [...new Set(linked.map(link => link.task_id))];
-            if (owners.length > 1 && job.task_id === undefined) throw new TaskError("Workflow ownership is ambiguous; inspect its current owner");
-            const ownerId = job.task_id ?? owners[0] ?? owner.task_id ?? scheduledTaskId(`job:${job.job.id}`);
-            await this.tasks.createIn(tx, { id: ownerId, title: job.job.title, outcome: job.job.prompt, model: job.job.model,
-              sources: [{ provider: "scheduled_jobs", account: "local", thread_id: job.job.id }], execution: "coordinator" });
-            owner.task_id = ownerId;
+            const ownerId = await this.workflowOwnerIn(tx, job);
+            if (ownerId === undefined) throw new TaskError("Workflow ownership is ambiguous; inspect its current owner");
             const packets = new Map<string, StoredEvent[]>();
             for (const record of records) {
               const batchKey = JSON.stringify([job.job.id, job.job.revision, record.event.source.account]);
@@ -831,6 +891,15 @@ export class SourceReviews {
     }
   }
 
+  private async stageTaskWakeIn(tx: Tx, taskId: string, id: string): Promise<void> {
+    const effect = await tx.doc(FollowupEffects, id, null);
+    effect.task_id = taskId;
+    effect.native = await tx.createTask(this.effectTask, { task_id: taskId, followup: id },
+      { ownership: { kind: "conversation" }, conversationId: ROOT_CONVERSATION_ID, background: true });
+    const state = await tx.doc(State); state.followup_effects ??= [];
+    if (!state.followup_effects.includes(id)) state.followup_effects.push(id);
+  }
+
   private async followups(signal: AbortSignal): Promise<void> {
     for (const due of await this.tasks.dueChecks(Date.now(), 20)) {
       signal.throwIfAborted();
@@ -840,12 +909,7 @@ export class SourceReviews {
         await this.tasks.enqueueReviewIn(tx, { task_id: due.id, input_id: `source-review:due:${digest([due.id, due.next_check])}`,
           content: `The retained follow-up at ${due.next_check} is due. Continue this task under its existing authorization, inspect current evidence, and record the next state/check. Do not repeat completed effects.`,
           sender_conversation_id: ROOT_CONVERSATION_ID.toString(), work_class: "cron" });
-        const id = digest([due.id, due.next_check]), effect = await tx.doc(FollowupEffects, id, null);
-        effect.task_id = due.id;
-        effect.native = await tx.createTask(this.effectTask, { task_id: due.id, followup: id },
-          { ownership: { kind: "conversation" }, conversationId: ROOT_CONVERSATION_ID, background: true });
-        const state = await tx.doc(State); state.followup_effects ??= [];
-        if (!state.followup_effects.includes(id)) state.followup_effects.push(id);
+        await this.stageTaskWakeIn(tx, due.id, digest([due.id, due.next_check]));
       }, BACKGROUND_CONTEXT);
     }
   }

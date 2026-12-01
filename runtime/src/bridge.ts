@@ -248,6 +248,7 @@ async function openApplication(): Promise<Application> {
       return { model: settings.model, cwd: "/", hosts: await environment.hosts("/", null, []), instructions: "" };
     },
     workflows: () => background.listJobs(),
+    routingWorkflows: tx => background.mailRoutingJobsIn(tx),
     async legacy(signal) {
       if (backgroundOwner === undefined) throw new TaskError("The background source owner is disconnected");
       const settings = (await environment.environment()).settings;

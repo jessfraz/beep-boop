@@ -107,6 +107,7 @@ async function open(path: string, options: SourceReviewOptions = {}, workflows: 
     enabled: () => true,
     settings: async () => ({ model: fixtureModel, cwd: "/workspace/example", hosts: [], instructions: "Complete authorized work and retain its evidence." }),
     workflows: async () => workflows,
+    routingWorkflows: async () => workflows,
     async legacy() { throw new Error("This fixture has no legacy source claim"); },
     bind(conversation, model) {
       const id = conversation.id.toString(); assert.equal(bound.has(id), false); bound.add(id);
@@ -120,6 +121,81 @@ async function open(path: string, options: SourceReviewOptions = {}, workflows: 
   await session.root(BACKGROUND_CONTEXT); await tasks.prepare(); await sources.prepare();
   return { session, storage, database, tasks, sources, reviews, faux, bound, registry, executions };
 }
+
+test("a configured mail route hands off one exact pitch before running general review", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-direct-mail-route-"));
+  const schedule = { model: fixtureModel, timezone: "UTC", schedules: [], revision: "one", cwd: "/workspace/example" };
+  const spamJob = { ...schedule, id: "mail-cleanup", title: "Mail cleanup", prompt: "Verify the original and sender history before labeling.",
+    mail_routes: [{ account: "example-work", all_of: ["available to license", "sample"] }] };
+  const shipmentJob = { ...schedule, id: "deliveries", title: "Deliveries", prompt: "Verify and register a new parcel." };
+  const app = await open(join(directory, "session.sqlite"), { workers: 4 }, [
+    { job: spamJob, schedules: [] }, { job: shipmentJob, schedules: [] },
+  ]);
+  const started = gate(), hold = gate();
+  let reviewing: Promise<boolean> | undefined;
+  try {
+    const mail = (id: string, account: string, text: string) => {
+      const original = event(id, id, text, "google");
+      return { ...original, source: { ...original.source, account } };
+    };
+    const offer = "Records available to\nlicense. An invented sample is attached.";
+    const pitch = mail("new-pitch", "example-work", offer);
+    const anotherPitch = mail("another-pitch", "example-work", offer);
+    const owned = mail("owned-client-update", "example-work", offer);
+    const ordinary = mail("ordinary-mail", "example-work", "An established supplier sent the updated invoice.");
+    const earlierThread = mail("existing-thread-root", "example-work", offer);
+    const reply = { ...mail("retained-reply", "example-work", "A reply retained before the original."), source: earlierThread.source };
+    const shipment = mail("shipment", "example-personal", "Your parcel shipped. The sample is now available to license.");
+    await app.tasks.create({ id: "existing-owner", title: "Client update", outcome: "Continue the existing work", sources: [owned.source] });
+    await admit(app.sources, [owned, ordinary, reply]);
+    await admit(app.sources, [shipment]);
+    const inspected: string[] = [];
+    app.faux.setResponses([
+      async input => {
+        const captured = groups(input);
+        inspected.push(...captured.flatMap(group => group.originals));
+        started.release();
+        await hold.promise;
+        return answer(dismissed(captured), "held-mail");
+      },
+      input => {
+        inspected.push(...groups(input).flatMap(group => group.originals));
+        return answer([routed(groups(input), { job_id: shipmentJob.id })], "new-shipment");
+      },
+      fauxAssistantMessage(""), fauxAssistantMessage(""),
+    ]);
+    const signal = new AbortController().signal;
+    reviewing = app.reviews.review(1, signal);
+    await started.promise;
+    const longSubject = { ...mail("large-original", "example-work", offer), title: "X".repeat(70_000) };
+    await admit(app.sources, [pitch, anotherPitch, earlierThread, longSubject]);
+    const work = (await app.tasks.list()).filter(task => task.workflow?.job.id === spamJob.id);
+    assert.equal(work.length, 2, "each exact pitch must reach its workflow while general work-mail review is held");
+    for (const original of [pitch, anotherPitch]) {
+      const actor = work.find(task => task.sources[0]?.thread_id === original.id);
+      assert.ok(actor);
+      assert.equal(actor.outcome, spamJob.prompt);
+      assert.deepEqual(actor.sources, [original.source]);
+      assert.deepEqual(packetEvidence(actor).map(item => item.event), [original]);
+    }
+    await admit(app.sources, [pitch, anotherPitch]);
+    assert.equal(await app.reviews.review(0, signal), true);
+    const [delivery] = (await app.tasks.list()).filter(task => task.workflow?.job.id === shipmentJob.id);
+    assert.ok(delivery);
+    assert.deepEqual(delivery.sources, [shipment.source]);
+    hold.release();
+    assert.equal(await reviewing, true);
+    assert.deepEqual(inspected.sort(), ["ordinary-mail", "owned-client-update", "retained-reply", "shipment"]);
+    const pending = await app.sources.eventPage({ provider: "google", account: "example-work", pending: true, limit: 8 });
+    assert.deepEqual(pending.events.map(record => record.event.id).sort(), ["existing-thread-root", "large-original"]);
+    assert.equal((await app.tasks.list()).filter(task => task.workflow?.job.id === spamJob.id).length, 2);
+  } finally {
+    hold.release();
+    await reviewing?.catch(() => {});
+    await app.session.close(BACKGROUND_CONTEXT);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("reviewer evidence filters inspect only its captured originals instead of walking unrelated mail history", { timeout: 15_000 }, async t => {
   const directory = await mkdtemp(join(tmpdir(), "agent-review-captured-evidence-")), path = join(directory, "session.sqlite");

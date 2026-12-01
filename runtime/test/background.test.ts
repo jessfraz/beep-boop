@@ -27,6 +27,25 @@ function untilReleased(promise: Promise<void>, signal: AbortSignal): Promise<voi
   });
 }
 
+test("mail intake receives a detached job policy from the applied catalog", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-mail-routing-policy-"));
+  const app = await openBackground(directory, new FakeClock());
+  try {
+    const configured = { ...exampleJob(), mail_routes: [{ account: "google.example", all_of: ["sample", "for sale"] }] };
+    await app.scheduler.syncJobs([configured, { ...exampleJob(), id: "other-review" }]);
+    const read = () => app.session.commit(tx => app.scheduler.mailRoutingJobsIn(tx), BACKGROUND_CONTEXT);
+    const routed = await read();
+    assert.deepEqual(routed.map(item => item.job), [configured]);
+    const rule = routed[0]?.job.mail_routes?.[0];
+    assert.ok(rule);
+    rule.all_of.push("changed by caller");
+    assert.deepEqual((await read()).map(item => item.job), [configured]);
+  } finally {
+    await app.session.close(BACKGROUND_CONTEXT);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("job inspection retains Pi run timing across reopen without inventing old execution history", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-job-diagnostics-")), clock = new FakeClock();
   let app = await openBackground(directory, clock);

@@ -84,6 +84,7 @@ async fn task(runtime: &Runtime, id: &TaskId) -> (TaskRecord, String) {
 fn job(id: &str, prompt: &str, directory: &Path) -> ScheduledJob {
     ScheduledJob {
         priority: agent_cli::jobs::JobPriority::Normal,
+        mail_routes: None,
         id: id.to_owned().try_into().unwrap(),
         title: format!("Background {id}"),
         prompt: prompt.into(),

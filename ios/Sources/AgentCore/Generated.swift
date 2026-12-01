@@ -678,6 +678,19 @@ public struct JobScheduleStatus: Codable, Sendable, Equatable {
     }
 }
 
+public struct MailRoute: Codable, Sendable, Equatable {
+    public var `account`: String
+    public var `allOf`: [String]
+    public init(`account`: String, `allOf`: [String]) {
+        self.`account` = `account`
+        self.`allOf` = `allOf`
+    }
+    enum CodingKeys: String, CodingKey {
+        case `account` = "account"
+        case `allOf` = "all_of"
+    }
+}
+
 public enum MediaOperation: String, Codable, Sendable, Equatable {
     case `view` = "view"
     case `generate` = "generate"
@@ -1894,6 +1907,7 @@ public typealias ScheduleId = String
 public struct ScheduledJob: Codable, Sendable, Equatable {
     public var `cwd`: String
     public var `id`: JobId
+    public var `mailRoutes`: [MailRoute]?
     public var `model`: ModelSelection
     public var `priority`: JobPriority?
     public var `prompt`: String
@@ -1901,9 +1915,10 @@ public struct ScheduledJob: Codable, Sendable, Equatable {
     public var `schedules`: [JobSchedule]
     public var `timezone`: TimezoneId
     public var `title`: String
-    public init(`cwd`: String, `id`: JobId, `model`: ModelSelection, `priority`: JobPriority? = nil, `prompt`: String, `revision`: String, `schedules`: [JobSchedule], `timezone`: TimezoneId, `title`: String) {
+    public init(`cwd`: String, `id`: JobId, `mailRoutes`: [MailRoute]? = nil, `model`: ModelSelection, `priority`: JobPriority? = nil, `prompt`: String, `revision`: String, `schedules`: [JobSchedule], `timezone`: TimezoneId, `title`: String) {
         self.`cwd` = `cwd`
         self.`id` = `id`
+        self.`mailRoutes` = `mailRoutes`
         self.`model` = `model`
         self.`priority` = `priority`
         self.`prompt` = `prompt`
@@ -1915,6 +1930,7 @@ public struct ScheduledJob: Codable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case `cwd` = "cwd"
         case `id` = "id"
+        case `mailRoutes` = "mail_routes"
         case `model` = "model"
         case `priority` = "priority"
         case `prompt` = "prompt"

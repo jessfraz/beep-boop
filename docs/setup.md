@@ -365,6 +365,17 @@ each with its own stable `id` and anchored DTSTART/RRULE `recurrence`. See the
 across jobs and within each job's schedules; renames retain their IDs. Optional
 schedule `focus` and `prompt` narrow a pass while retaining the main rules.
 
+A job can opt in to direct routing for fresh, unowned Gmail threads. Use a
+mailbox namespace and a few phrases that together identify the job's evidence.
+The job checks the original and handles any authorized effects. Ambiguous
+matches, replies and existing task links remain eligible for ordinary review.
+
+```toml
+[[mail_routes]]
+account = "google.example"
+all_of = ["sample catalog", "for sale"]
+```
+
 Run check and sync in the coordinator's checkout after editing or pulling the
 files. Sync rejects remote clients so their local paths cannot select a
 different working directory on the coordinator:

@@ -1018,6 +1018,7 @@ mod tests {
                 prompt: "Review existing evidence".into(),
                 model: crate::models::ModelSelection::default(),
                 priority: crate::jobs::JobPriority::Normal,
+                mail_routes: None,
                 timezone: "Etc/UTC".to_string().try_into().unwrap(),
                 cwd: "/workspace/example".into(),
                 revision: "original".into(),

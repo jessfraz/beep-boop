@@ -184,6 +184,13 @@ impl JobPriority {
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
+pub struct MailRoute {
+    pub account: String,
+    pub all_of: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
 pub struct ScheduledJob {
     pub id: JobId,
     pub title: String,
@@ -196,6 +203,9 @@ pub struct ScheduledJob {
     )]
     #[schemars(with = "Option<JobPriority>")]
     pub priority: JobPriority,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub mail_routes: Option<Vec<MailRoute>>,
     pub timezone: TimezoneId,
     pub schedules: Vec<JobSchedule>,
     pub revision: String,
@@ -231,6 +241,7 @@ struct JobFile {
     fast: bool,
     #[serde(default)]
     priority: JobPriority,
+    mail_routes: Option<Vec<MailRoute>>,
     timezone: TimezoneId,
     #[serde(default = "enabled")]
     enabled: bool,
@@ -430,6 +441,14 @@ pub fn load(directories: &[PathBuf]) -> Result<Vec<ScheduledJob>> {
             !raw.schedules.is_empty(),
             "A scheduled job needs at least one schedule"
         );
+        for route in raw.mail_routes.iter().flatten() {
+            ensure!(
+                !route.account.trim().is_empty()
+                    && !route.all_of.is_empty()
+                    && route.all_of.iter().all(|term| !term.trim().is_empty()),
+                "A scheduled job mail route needs a mailbox and nonempty matching phrases"
+            );
+        }
         let mut schedules = raw.schedules;
         schedules.sort_by(|left, right| left.id.cmp(&right.id));
         let mut schedule_ids = BTreeSet::new();
@@ -466,6 +485,7 @@ pub fn load(directories: &[PathBuf]) -> Result<Vec<ScheduledJob>> {
             prompt: raw.prompt,
             model,
             priority: raw.priority,
+            mail_routes: raw.mail_routes.filter(|routes| !routes.is_empty()),
             timezone: raw.timezone,
             schedules,
             revision: String::new(),
@@ -670,6 +690,48 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
         assert_eq!(selected.priority.as_deref(), Some("critical"));
         assert_eq!(restored.revision, critical.revision);
+    }
+
+    #[test]
+    fn mail_routes_retain_their_scope_and_reject_an_empty_match() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("review.toml");
+        let contents = definition(
+            &recurrence("20261102T090000", "Europe/London", "FREQ=DAILY"),
+            "Europe/London",
+        );
+        let directories = [directory.path().to_owned()];
+        fs::write(&path, &contents).unwrap();
+        let original = load(&directories).unwrap().remove(0);
+        fs::write(&path, format!("mail_routes = []\n{contents}")).unwrap();
+        assert_eq!(load(&directories).unwrap()[0].revision, original.revision);
+        fs::write(
+            &path,
+            format!(
+                "mail_routes = [{{ account = \"google.example\", all_of = [\"sample\", \"for sale\"] }}]\n{contents}"
+            ),
+        )
+        .unwrap();
+        let configured = load(&directories).unwrap().remove(0);
+        assert_ne!(configured.revision, original.revision);
+        let restored: ScheduledJob =
+            serde_json::from_slice(&serde_json::to_vec(&configured).unwrap()).unwrap();
+        let routes = restored.mail_routes.unwrap();
+        assert_eq!(routes[0].account, "google.example");
+        assert_eq!(routes[0].all_of, ["sample", "for sale"]);
+        fs::write(
+            &path,
+            format!(
+                "mail_routes = [{{ account = \"google.example\", all_of = [\" \"] }}]\n{contents}"
+            ),
+        )
+        .unwrap();
+        assert!(
+            load(&directories)
+                .unwrap_err()
+                .to_string()
+                .contains("nonempty matching phrases")
+        );
     }
 
     #[test]

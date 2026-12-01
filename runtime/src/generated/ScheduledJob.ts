@@ -2,7 +2,8 @@
 import type { JobId } from "./JobId.js";
 import type { JobPriority } from "./JobPriority.js";
 import type { JobSchedule } from "./JobSchedule.js";
+import type { MailRoute } from "./MailRoute.js";
 import type { ModelSelection } from "./ModelSelection.js";
 import type { TimezoneId } from "./TimezoneId.js";
 
-export type ScheduledJob = { id: JobId, title: string, prompt: string, model: ModelSelection, priority?: JobPriority, timezone: TimezoneId, schedules: Array<JobSchedule>, revision: string, cwd: string, };
+export type ScheduledJob = { id: JobId, title: string, prompt: string, model: ModelSelection, priority?: JobPriority, mail_routes?: Array<MailRoute>, timezone: TimezoneId, schedules: Array<JobSchedule>, revision: string, cwd: string, };

@@ -35,6 +35,7 @@ function eventCursor(value: unknown): value is EventCursor {
 }
 type DueTask = { id: string; next_check: string };
 type TriageWork = { id: string; events: string[]; due: DueTask[]; attempt: number; content: string | null; model?: ModelSelection };
+type MailRouter = (tx: Tx, batch: SourceBatch) => Promise<((record: StoredEvent) => Promise<string | undefined>) | undefined>;
 type Journal = { sources: SourceState[]; events: StoredEvent[]; conversation_id: string | null; active: TriageWork | null;
   last_claimed_source?: SourceKey; next_event?: Record<string, "oldest" | "newest"> };
 const OUTCOMES: SourceKey = { provider: "task_outcomes", account: "local" };
@@ -109,6 +110,7 @@ export async function validateSourceRun(session: Harness, conversation: Conversa
 /** Admission and checkpoints share Pi's atomic commit boundary. */
 export class SourceJournal {
   private triaging = false;
+  private mailRouter?: MailRouter;
   private readonly records = new PartitionedRecords<StoredEvent>("agent.source.event", false);
   private readonly reconciliations = new OrderedIndex<TaskInputReconciliation>("agent.source.reconciliation.receipts");
   readonly index: SourceIndex;
@@ -116,6 +118,7 @@ export class SourceJournal {
   constructor(readonly session: Harness, readonly tasks: TaskStore, private readonly executions?: Executions) {
     this.index = new SourceIndex(session); tasks.trackOutcomes(this);
   }
+  routeMailWith(router: MailRouter): void { this.mailRouter = router; }
   prepare(): Promise<void> {
     return this.preparing ??= this.migrate().catch((error: unknown) => { this.preparing = undefined; throw error; });
   }
@@ -504,6 +507,8 @@ export class SourceJournal {
         if (original.text !== event.text) changed.push("text");
         return true;
       });
+      const routeMail = !conflict && journal.active === null && batch.source.provider === "google" && batch.events.length > 0
+        ? await this.mailRouter?.(tx, batch) : undefined;
       for (const event of conflict ? [] : batch.events) {
         await rememberSlackAttentionIn(tx, event);
         const key = eventKey(event);
@@ -519,10 +524,18 @@ export class SourceJournal {
             await this.indexIn(tx, saved);
           }
         } else {
-          const record = await this.insertOriginalIn(tx, key, { key, event, decision: null,
-            ...(event.occurred_at === undefined ? { received_at: Date.now() } : {}) });
+          const original: StoredEvent = { key, event, decision: null,
+            ...(event.occurred_at === undefined ? { received_at: Date.now() } : {}) };
+          const taskId = await routeMail?.(original);
+          if (taskId !== undefined) original.decision = { type: "task", task_id: taskId };
+          const record = await this.insertOriginalIn(tx, key, original);
           await this.indexIn(tx, record.value); records.set(key, record.value);
-          if (record.inserted) { new_events += 1; (await tx.doc(SourceMetrics)).admitted_events += 1; }
+          if (record.inserted) {
+            new_events += 1;
+            const metrics = await tx.doc(SourceMetrics);
+            metrics.admitted_events += 1;
+            if (taskId !== undefined) metrics.decided_events += 1;
+          }
         }
       }
       const previous = journal.sources.find((state) => sameSource(state.source, batch.source));

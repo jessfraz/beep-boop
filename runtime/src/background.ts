@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { copyJson } from "@earendil-works/chord/json";
 import { defineDoc, defineEntry, defineTask, LiveDoc, ROOT_CONVERSATION_ID, type Harness, type Registry,
   type HarnessInspection, type NextTaskState, type Task, type TaskId as NativeTaskId, type TaskInspection, type Tx } from "@earendil-works/pi-durable";
 import type { BackgroundCadence } from "./generated/BackgroundCadence.js";
@@ -499,6 +500,16 @@ export class BackgroundScheduler {
     }
     return errors;
   }
+  async mailRoutingJobsIn(tx: Tx): Promise<Pick<ScheduledJobStatus, "job" | "task_id">[]> {
+    const state = await tx.doc(State);
+    return (state.jobs ?? []).filter(job => (job.mail_routes?.length ?? 0) > 0).map(job => {
+      const owner = state.lanes.find(lane => lane.id === JSON.stringify(["job", job.id]))?.actor_task_id;
+      // Keep the JSON job snapshot independent of the transaction draft.
+      const selected: Pick<ScheduledJobStatus, "job" | "task_id"> = { job, ...(owner == null ? {} : { task_id: owner }) };
+      return Object.assign(selected, copyJson(selected, { omitUndefinedProperties: true }));
+    });
+  }
+
   async listJobs(inspected?: HarnessInspection): Promise<ScheduledJobStatus[]> {
     const state = await this.session.snapshot(State, BACKGROUND_CONTEXT);
     const errors = await this.errors(state, inspected);

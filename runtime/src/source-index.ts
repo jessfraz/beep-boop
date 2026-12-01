@@ -37,7 +37,7 @@ const WIDTH = 16;
 const BATCH = 32;
 const PAGE_SIZE = 128;
 const MIGRATION_BYTES = 4 * 1024 * 1024;
-const FRESH_WINDOW = 15 * 60_000;
+export const SOURCE_FRESH_WINDOW_MS = 15 * 60_000;
 
 function digest(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 function number(value: number): string {
@@ -261,7 +261,7 @@ export class SourceIndex {
   }
   async entitiesIn(tx: Tx, source: SourceKey, options: { fresh: boolean; now: number; limit: number }): Promise<({ id: string } & SourceEntity)[]> {
     if ((await this.counts(tx, stream(source))).dirty_entities === 0) return [];
-    const boundary = number(Math.max(0, options.now - FRESH_WINDOW)) + ":";
+    const boundary = number(Math.max(0, options.now - SOURCE_FRESH_WINDOW_MS)) + ":";
     const rows = await this.dirty.rangeIn(tx, options.fresh ? stream(source) : JSON.stringify(["backfill", stream(source)]), { limit: options.limit, reverse: options.fresh,
       ...(options.fresh ? { after: boundary } : { before: boundary }) });
     const result: ({ id: string } & SourceEntity)[] = [];
