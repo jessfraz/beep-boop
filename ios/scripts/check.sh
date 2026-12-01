@@ -3,7 +3,7 @@ set -euo pipefail
 
 phase=${1:-all}
 usage() {
-  printf 'Usage: %s [all|host|simulator|simulator-core|simulator-performance|simulator-ui|simulator-ui-controls|simulator-ui-history|simulator-ui-lifecycle]\n' "$0" >&2
+  printf 'Usage: %s [all|host|simulator|simulator-core|simulator-performance|simulator-ui|simulator-ui-controls|simulator-ui-history|simulator-ui-lifecycle|simulator-ui-autocorrection|simulator-ui-keyboard-app-switch]\n' "$0" >&2
 }
 if (( $# > 1 )); then
   usage
@@ -15,6 +15,8 @@ case "$phase" in
   simulator-core) suites=(core) ;;
   simulator-performance) suites=(performance) ;;
   simulator-ui|simulator-ui-controls|simulator-ui-history|simulator-ui-lifecycle) suites=(rendering) ;;
+  simulator-ui-autocorrection) suites=(autocorrection) ;;
+  simulator-ui-keyboard-app-switch) suites=(keyboard-app-switch) ;;
   *) usage; exit 64 ;;
 esac
 
@@ -28,10 +30,8 @@ performance_test=pagedHistoryAndStreamingPreparationRemainBoundedAndKeepCanonica
 # These longer interactions own app switches, suspension and the system
 # keyboard. The other history tests remain a complementary group, so newly
 # added tests still run without updating this list.
-ui_keyboard_tests=(
-  testSendClearsAnUnacceptedAutocorrectionAndKeepsNewIdenticalTyping
-  testSendClearsTheFocusedDraftImmediatelyAfterAnAppSwitch
-)
+autocorrection_test=testSendClearsAnUnacceptedAutocorrectionAndKeepsNewIdenticalTyping
+keyboard_app_switch_test=testSendClearsTheFocusedDraftImmediatelyAfterAnAppSwitch
 ui_lifecycle_tests=(
   testPagedHistoryKeepsFollowingTheLiveTailWhileTypingAndSending
   testForegroundAndRelaunchKeepNewTypingWithoutRestoringSentText
@@ -39,15 +39,15 @@ ui_lifecycle_tests=(
   testSendClearsVisibleTextAfterActualSuspension
   testShareExtensionSavesAnUnsentDraftAndHostImportsItOnceAfterRelaunch
   testWholeMessageCopyAndPartialNativeSelectionPasteThroughComposer
-  "${ui_keyboard_tests[@]}"
+  "$autocorrection_test"
+  "$keyboard_app_switch_test"
 )
 ui_options=(-test-timeouts-enabled YES)
-for test in "${ui_keyboard_tests[@]}"; do
+for test in "$autocorrection_test" "$keyboard_app_switch_test"; do
   ui_options+=("-skip-testing:AgentUITests/HistoryInteractionTests/$test")
 done
-run_keyboard_tests=false
 case "$phase" in
-  all|simulator|simulator-ui|simulator-ui-lifecycle) run_keyboard_tests=true ;;
+  all|simulator|simulator-ui) suites+=(autocorrection keyboard-app-switch) ;;
 esac
 case "$phase" in
   simulator-ui-controls) ui_options+=(-skip-testing:AgentUITests/HistoryInteractionTests) ;;
@@ -226,8 +226,9 @@ run_ui_tests() {
     -resultBundlePath "$run_dir/ios-$suite-tests.xcresult" "$@" \
     CODE_SIGNING_ALLOWED=YES CODE_SIGN_STYLE=Manual CODE_SIGN_IDENTITY=- DEVELOPMENT_TEAM= test
 }
-result_suites=("${suites[@]}")
+result_suites=()
 for suite in "${suites[@]}"; do
+  passed_suite=$suite
   case "$suite" in
     core)
       xcodebuild -quiet -workspace "$run_dir/NativeTests.xcworkspace" -scheme AgentCoreTests \
@@ -246,32 +247,32 @@ for suite in "${suites[@]}"; do
     rendering)
       run_ui_tests rendering "${ui_options[@]}" \
         -retry-tests-on-failure -test-iterations 2 -test-repetition-relaunch-enabled YES
-      if [[ "$run_keyboard_tests" == true ]]; then
-        keyboard_index=0
-        for test in "${ui_keyboard_tests[@]}"; do
-          for attempt in 1 2; do
-            # Pending corrections teach the system keyboard. Relaunching its
-            # test runner preserves that state, so reset this owned disposable
-            # simulator before each keyboard test and any retry.
-            # Xcode can already have shut down a failed destination. Erase
-            # requires a stopped simulator and reports any real state error.
-            xcrun simctl shutdown "$simulator_id" >/dev/null 2>&1 || true
-            xcrun simctl erase "$simulator_id"
-            xcrun simctl boot "$simulator_id"
-            xcrun simctl bootstatus "$simulator_id" -b
-            keyboard_suite="keyboard-$keyboard_index-attempt-$attempt"
-            if run_ui_tests "$keyboard_suite" -test-timeouts-enabled YES \
-              "-only-testing:AgentUITests/HistoryInteractionTests/$test"; then
-              result_suites+=("$keyboard_suite")
-              break
-            fi
-            if (( attempt == 2 )); then exit 1; fi
-          done
-          keyboard_index=$((keyboard_index + 1))
-        done
+      ;;
+    autocorrection|keyboard-app-switch)
+      if [[ "$suite" == autocorrection ]]; then
+        test=$autocorrection_test
+      else
+        test=$keyboard_app_switch_test
       fi
+      for attempt in 1 2; do
+        # Pending corrections teach the system keyboard. Start with the new
+        # simulator in a dedicated phase, and erase it before reuse or retry.
+        if [[ "$suite" != "${suites[0]}" ]] || (( attempt > 1 )); then
+          xcrun simctl shutdown "$simulator_id" >/dev/null 2>&1 || true
+          xcrun simctl erase "$simulator_id"
+          xcrun simctl boot "$simulator_id"
+          xcrun simctl bootstatus "$simulator_id" -b
+        fi
+        passed_suite="$suite-attempt-$attempt"
+        if run_ui_tests "$passed_suite" -test-timeouts-enabled YES \
+          "-only-testing:AgentUITests/HistoryInteractionTests/$test"; then
+          break
+        fi
+        if (( attempt == 2 )); then exit 1; fi
+      done
       ;;
   esac
+  result_suites+=("$passed_suite")
 done
 for bundle in "$run_dir"/ios-*-tests.xcresult; do
   suite=${bundle##*/ios-}

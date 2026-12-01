@@ -17,8 +17,7 @@ jobs:
   checks:
     name: Native checks (${{ matrix.phase }})
     runs-on: macos-latest
-    # Independent UI groups keep a retry from repeating every interaction
-    # on one simulator before its result bundle can finish.
+    # Independent UI groups each get time to finish a retry and upload results.
     timeout-minutes: ${{ startsWith(matrix.phase, 'simulator-ui') && 60 || 30 }}
     strategy:
       fail-fast: false
@@ -30,6 +29,8 @@ jobs:
           - simulator-ui-controls
           - simulator-ui-history
           - simulator-ui-lifecycle
+          - simulator-ui-autocorrection
+          - simulator-ui-keyboard-app-switch
     steps:
       - uses: actions/checkout@v7.0.1
       - name: Check Swift and iOS
