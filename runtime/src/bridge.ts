@@ -928,7 +928,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
                 // Resume that queue only after its execution owner is bound;
                 // the new receipt never resurrects the ended native task.
                 if (!interrupted.has(id) && saved?.status === "queued" && live.run === undefined) {
-                  await root.submit(tx, { type: "continue", requestId: "main-queue-recovery:" + retained.id });
+                  await root.admit(tx, { type: "continue", requestId: "main-queue-recovery:" + retained.id });
                 }
               }, BACKGROUND_CONTEXT);
             }

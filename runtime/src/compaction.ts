@@ -154,7 +154,7 @@ export function createCompaction(session: Promise<Harness>): Extension {
           summaries.push(retained);
         }
         const summary = summaries.join("\n\n");
-        if (parts.length === 1) return { summary };
+        if (parts.length === 1) return { kind: "summary", summary };
         if (Buffer.byteLength(summary) >= Buffer.byteLength(source)) throw new Error("Checkpoint reduction did not shrink; source is retained");
         source = summary;
       }

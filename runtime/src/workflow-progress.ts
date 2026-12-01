@@ -89,7 +89,7 @@ export class WorkflowProgress {
             // Eligibility and native admission share a commit. Clearing the
             // incident cannot race a stale alert into Main; published history stays.
             if (prior === undefined && job.incident?.episode === input.episode && job.incident.active && job.overdue + job.unavailable > 0) {
-              await root.submit(tx, { type: "write", requestId: input.alert.request_id, entry: { kind: UserNoticeEntry.kind, data: {
+              await root.admit(tx, { type: "write", requestId: input.alert.request_id, entry: { kind: UserNoticeEntry.kind, data: {
                 task_id: input.task_id, source_conversation_id: input.alert.conversation_id, source_entry_id: input.alert.evidence_id,
                 text: input.progress === undefined ? `${input.title} needs attention.` : progressNotice({ title: input.title, ...input.progress }, runtime.now()),
                 notice_origin: { job_id: input.job_id, title: input.title },
