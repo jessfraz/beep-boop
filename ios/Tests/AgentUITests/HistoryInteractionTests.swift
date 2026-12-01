@@ -628,7 +628,8 @@ final class HistoryInteractionTests: XCTestCase {
       predicate: NSPredicate { _, _ in
         (composer.value as? String)?.lowercased() == "the "
       }, object: composer)
-    XCTAssertEqual(XCTWaiter.wait(for: [corrected], timeout: 3), .completed, app.debugDescription)
+    let correctionResult = await XCTWaiter.fulfillment(of: [corrected], timeout: 3)
+    XCTAssertEqual(correctionResult, .completed, app.debugDescription)
     composer.press(forDuration: 1)
     let selectAll = action("Select All", app: app)
     XCTAssertTrue(selectAll.waitForExistence(timeout: 3))
@@ -658,7 +659,8 @@ final class HistoryInteractionTests: XCTestCase {
     }
     let typed = XCTNSPredicateExpectation(
       predicate: NSPredicate(format: "value == %@", note), object: composer)
-    XCTAssertEqual(XCTWaiter.wait(for: [typed], timeout: 3), .completed, app.debugDescription)
+    let typingResult = await XCTWaiter.fulfillment(of: [typed], timeout: 3)
+    XCTAssertEqual(typingResult, .completed, app.debugDescription)
     let update = "The next draft stays while output streams."
     try await peer.beginReply(update)
     XCTAssertTrue(
