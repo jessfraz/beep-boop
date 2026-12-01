@@ -253,7 +253,9 @@ for suite in "${suites[@]}"; do
             # Pending corrections teach the system keyboard. Relaunching its
             # test runner preserves that state, so reset this owned disposable
             # simulator before each keyboard test and any retry.
-            xcrun simctl shutdown "$simulator_id"
+            # Xcode can already have shut down a failed destination. Erase
+            # requires a stopped simulator and reports any real state error.
+            xcrun simctl shutdown "$simulator_id" >/dev/null 2>&1 || true
             xcrun simctl erase "$simulator_id"
             xcrun simctl boot "$simulator_id"
             xcrun simctl bootstatus "$simulator_id" -b

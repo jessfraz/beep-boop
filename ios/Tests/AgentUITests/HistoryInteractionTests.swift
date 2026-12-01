@@ -113,11 +113,7 @@ final class HistoryInteractionTests: XCTestCase {
         keyboard.tap()
       }
       XCTAssertTrue(correction.waitForExistence(timeout: 5), settings.debugDescription)
-      if correction.value as? String == "1" {
-        tapSwitch(correction)
-        waitForValue("0", on: correction)
-      }
-      tapSwitch(correction)
+      if correction.value as? String == "0" { tapSwitch(correction) }
       waitForValue("1", on: correction)
       // First-run Slide to Type onboarding can intercept later key taps.
       let slideToType = settings.switches["Slide to Type"]
