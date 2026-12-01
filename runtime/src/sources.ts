@@ -824,6 +824,12 @@ export class SourceJournal {
 function output(value: unknown): ToolExecutionResult {
   return { output: [{ type: "text", text: typeof value === "string" ? value : JSON.stringify(value) ?? "" }] };
 }
+
+const noticeResult: Record<NoticePublication, string> = {
+  published: "Published to the main chat.",
+  already_published: "Already published to the main chat.",
+  queued: "Queued for the main chat; not yet delivered.",
+};
 export function createSourceTools(journal: SourceJournal, executions: Executions): { main: Extension; worker: Extension } {
   function control(id: string) {
     const execution = executions.get(id);
@@ -856,7 +862,7 @@ export function createSourceTools(journal: SourceJournal, executions: Executions
       // The native tool call owns publication and its stable replay identity.
       // Canonical main observers deliver it; no second callback is emitted.
       const publication = await journal.notify(id, api.callId, [], task?.id ?? null, text);
-      return output(publication === "published" ? "Published to the main chat." : "Queued for the main chat; not yet delivered.");
+      return output(noticeResult[publication]);
     } });
   const main = defineExtension({ name: "source-tools", tools: [read, notifyUser,
     defineTool({ name: "link_source_events", description: "Account for source events by linking them to an existing durable task.",
@@ -879,7 +885,7 @@ export function createSourceTools(journal: SourceJournal, executions: Executions
         const execution = control(api.conversationId.toString());
         if (execution.notify === undefined) throw new TaskError("The notification client is unavailable");
         const publication = await journal.notify(api.conversationId.toString(), api.callId, args.keys, args.task_id ?? null, args.text, execution.notify);
-        return output(publication === "published" ? "Published to the main chat." : "Queued for the main chat; not yet delivered.");
+        return output(noticeResult[publication]);
       } }),
   ] });
   return { main, worker: defineExtension({ name: "worker-source-tools", tools: [read, notifyUser] }) };

@@ -69,7 +69,8 @@ async function requestedResult(occurrence: ScheduledOccurrence, conversation: Co
       const page = await conversation.entries({ order: "descending" }, 64, cursor, BACKGROUND_CONTEXT);
       for (const entry of page.items) for (const message of entry.model ?? []) {
         if (message.role === "toolResult" && message.toolName === "notify_user" && !message.isError &&
-            message.content.some(part => part.type === "text" && part.text === "Published to the main chat.")) publishedCalls.add(message.toolCallId);
+            message.content.some(part => part.type === "text" &&
+              (part.text === "Published to the main chat." || part.text === "Already published to the main chat."))) publishedCalls.add(message.toolCallId);
         if (message.role === "toolResult" && message.toolName === "record_task" && !message.isError) recordedCall ??= message.toolCallId;
         if (message.role === "assistant") for (const part of message.content) {
           if (part.type === "toolCall" && part.name === "notify_user" && typeof part.arguments.text === "string") {
@@ -106,7 +107,7 @@ async function requestedResult(occurrence: ScheduledOccurrence, conversation: Co
   if (source === undefined || source.conversationId !== conversation.id) throw new TaskError("The admitted manual result's provenance is unavailable");
   task ??= await tasks.get(id);
   const published = await publishMainNotice(tasks.session, conversation, source, id, task.sources,
-    { key: "manual-job-result:" + occurrence.id, text: selected.text, events: [], origin: { job_id: occurrence.job.id, title: occurrence.job.title } });
+    { key: "manual-job-result:" + occurrence.id, text: selected.text, events: [], requested: true, origin: { job_id: occurrence.job.id, title: occurrence.job.title } });
   if (published !== "published") throw new TaskError("The requested result is queued for the main chat but is not delivered yet");
   await tasks.session.commit(async tx => {
     const saved = await tx.doc(ManualResults, conversation.id, occurrence.id, null);

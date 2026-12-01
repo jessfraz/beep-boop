@@ -5,7 +5,7 @@ import { AttachmentStore, validateInput } from "./attachments.js";
 import type { AttachmentRef } from "./generated/AttachmentRef.js";
 import { copyJson } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { AgentDoc, AssistantEntry, defineDoc, defineDocFamily, defineEntry, GenerationTask, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Extension, type Harness, type TaskId as NativeTaskId, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, AssistantEntry, defineDoc, defineDocFamily, defineEntry, GenerationTask, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Extension, type Harness, type SubmissionDraft, type TaskId as NativeTaskId, type Tx } from "@earendil-works/pi-durable";
 import type { CoordinatorEnvironment } from "./environment.js";
 import { ConversationModels, DEFAULT_MODEL, ModelError, modelFailureMessage, savedHost, savedModel } from "./models.js";
 import type { ModelSelection } from "./generated/ModelSelection.js";
@@ -103,7 +103,15 @@ function conversationIdentity(value: unknown): value is ConversationId {
 }
 
 export class TaskError extends Error {}
-export type NoticePublication = "published" | "queued";
+export type NoticePublication = "published" | "already_published" | "queued";
+type NoticeProjection = { requestId: string; text: string[]; at: number };
+const PendingNoticeProjection = defineDocFamily<{ pending: NoticeProjection | null }, null>({
+  kind: "agent.notice.projection", scope: "session", family: true, version: 1, initial: () => ({ pending: null }), checkpointWhen: () => true,
+});
+export const LastTaskNotice = defineDocFamily<{ notice: { id: string; text: string } | null }, null>({
+  kind: "agent.task.last-notice", scope: "session", family: true, version: 1, initial: () => ({ notice: null }), checkpointWhen: () => true,
+});
+export function noticeTextIdentity(text: string): string { return text.normalize("NFKC").trim().replace(/\s+/gu, " "); }
 export type OutcomeSink = {
   prepare?(): Promise<void>;
   recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string): Promise<void>;
@@ -113,21 +121,20 @@ export type OutcomeSink = {
 /** Only an explicit coordinator notification becomes user-visible context. */
 export async function publishMainNotice(session: Harness, conversation: Conversation, entry: EntryRecord,
   taskId: string | null, sources: readonly SourceRef[],
-  notice: { key: string; text: string; events: readonly SourceEvent[]; origin?: NoticeOrigin }): Promise<NoticePublication> {
+  notice: { key: string; text: string; events: readonly SourceEvent[]; origin?: NoticeOrigin; requested?: boolean; reviewAdmission?: boolean }): Promise<NoticePublication> {
   const root = await session.root(BACKGROUND_CONTEXT);
   const requestId = "notice:" + entry.id.toString() + ":" + notice.key;
-  // Legacy model-bearing notices already own their eventual visible entry.
-  // Never create a second display entry while that original write is queued.
-  const legacy = await session.commit(async (tx) => {
+  const previous = await session.commit(async (tx) => {
     const prior = await tx.submissionByRequest(root.id, requestId);
     if (prior === undefined) return undefined;
-    if (prior.entry !== undefined) return (await tx.entry(prior.entry))?.model === undefined ? undefined : prior;
+    if (prior.entry !== undefined) return { prior, modelBearing: (await tx.entry(prior.entry))?.model !== undefined };
     const pending = (await tx.doc(InboxDoc, root.id)).items.find((item) => item.id === prior.id);
-    return pending?.mode === "write" && pending.entry.model !== undefined ? prior : undefined;
+    return { prior, modelBearing: pending?.mode === "write" && pending.entry.model !== undefined };
   }, BACKGROUND_CONTEXT);
-  if (legacy !== undefined) {
-    if (legacy.status === "done") return "published";
-    if (legacy.status === "queued") return "queued";
+  // A legacy model-bearing write already owns both the display and context.
+  if (previous?.modelBearing) {
+    if (previous.prior.status === "done") return "published";
+    if (previous.prior.status === "queued") return "queued";
     throw new TaskError("The earlier notification did not publish");
   }
   if (!entry.model?.some(message => message.role === "assistant")) throw new TaskError("The notification has no assistant origin");
@@ -138,6 +145,39 @@ export async function publishMainNotice(session: Harness, conversation: Conversa
     }) }];
   const data: UserNoticeData = { task_id: taskId, source_conversation_id: conversation.id.toString(),
     source_entry_id: entry.id.toString(), text: notice.text, ...(notice.origin === undefined ? {} : { notice_origin: notice.origin }) };
+  const projection = conversation.id === root.id ? null : {
+    requestId: "notice-context:" + JSON.stringify([entry.id.toString(), notice.key]), text: content.map(part => part.text), at: Date.now(),
+  };
+  const contextWrite = (value: NoticeProjection): SubmissionDraft => ({ type: "write", requestId: value.requestId, entry: {
+    kind: "agent.notice_context", model: [{ role: "user", content: value.text.map(text => ({ type: "text", text })), timestamp: value.at }],
+  } });
+  if (taskId !== null && !notice.requested && previous === undefined) {
+    const taskRequestId = "task-notice:" + createHash("sha256").update(JSON.stringify([taskId, noticeTextIdentity(notice.text)])).digest("hex");
+    const admission = await root.commit(async tx => {
+      const existing = await tx.submissionByRequest(root.id, taskRequestId);
+      const saved = await tx.doc(PendingNoticeProjection, taskRequestId, null);
+      if (existing !== undefined) {
+        const pending = saved.pending;
+        return { id: existing.id, reused: true,
+          projection: pending === null ? null : { requestId: pending.requestId, text: [...pending.text], at: pending.at } };
+      }
+      const id = await root.submit(tx, { type: "write", requestId: taskRequestId, entry: { kind: UserNoticeEntry.kind, data } });
+      // Pi admits one submission per commit. Retain the winning projection with
+      // its display admission so any retry can finish it using the same identity.
+      saved.pending = projection;
+      const last = await tx.doc(LastTaskNotice, taskId, null);
+      if (!notice.reviewAdmission || last.notice === null) last.notice = { id: taskRequestId.slice("task-notice:".length), text: notice.text };
+      return { id, reused: false, projection };
+    }, BACKGROUND_CONTEXT);
+    if (admission.projection !== null) {
+      await root.submit(contextWrite(admission.projection), BACKGROUND_CONTEXT);
+      await root.commit(async tx => { (await tx.doc(PendingNoticeProjection, taskRequestId, null)).pending = null; }, BACKGROUND_CONTEXT);
+    }
+    const receipt = await (await session.submission(admission.id, BACKGROUND_CONTEXT))?.status(BACKGROUND_CONTEXT);
+    if (receipt?.status === "done") return admission.reused ? "already_published" : "published";
+    if (receipt?.status === "queued") return "queued";
+    throw new TaskError("The notification did not publish");
+  }
   // Pi can publish display-only writes while main is busy. Model context stays
   // in its ordered inbox so compaction and resets retain their native boundary.
   const display = await root.submit({ type: "write", requestId, entry: {
@@ -145,9 +185,7 @@ export async function publishMainNotice(session: Harness, conversation: Conversa
   } }, BACKGROUND_CONTEXT);
   // Main already retains its originating call. A second assistant message at
   // this boundary can end Pi's active turn before its tool result is answered.
-  if (conversation.id !== root.id) await root.submit({ type: "write", requestId: "notice-context:" + JSON.stringify([entry.id.toString(), notice.key]), entry: {
-    kind: "agent.notice_context", model: [{ role: "user", content, timestamp: Date.now() }],
-  } }, BACKGROUND_CONTEXT);
+  if (projection !== null) await root.submit(contextWrite(projection), BACKGROUND_CONTEXT);
   const status = await display.status(BACKGROUND_CONTEXT);
   if (status.status === "done") return "published";
   if (status.status === "queued") return "queued";

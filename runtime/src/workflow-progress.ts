@@ -338,10 +338,16 @@ export class WorkflowProgress {
         clearIncident(aggregate);
         await this.scheduleIn(tx, run, observedAt + timeout(run)); return;
       }
-      if (task !== undefined && !busy && task.pending.length === 0 && Number.isFinite(wait) && wait > observedAt) {
-        await this.scheduleIn(tx, run, wait); return;
+      let deadline = run.deadline_at;
+      if (task !== undefined && !busy && task.pending.length === 0 && Number.isFinite(wait)) {
+        if (wait > observedAt) { await this.scheduleIn(tx, run, wait); return; }
+        // The ordinary follow-up becomes eligible at next_check. Give it the
+        // normal progress window before treating a missed dispatch as stalled.
+        if (live.runFailure === undefined && native?.type === "input" && native.status === "done") {
+          deadline = Math.max(deadline, wait + timeout(run));
+        }
       }
-      if (observedAt < run.deadline_at) { await this.scheduleIn(tx, run, run.deadline_at); return; }
+      if (observedAt < deadline) { await this.scheduleIn(tx, run, deadline); return; }
       const legacy = aggregate.overdue + aggregate.unavailable > 0, retained = run.alert;
       const unavailable = task === undefined;
       if (run.status === "overdue") aggregate.overdue--; if (run.status === "unavailable") aggregate.unavailable--;

@@ -1277,3 +1277,41 @@ test("a provider signal needing a user decision publishes once without manufactu
     assert.equal(notices.length, 1); assert.equal(notices[0]?.data.text, text);
   } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
+
+test("separate outcomes for one waiting decision publish only one question", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-review-waiting-notice-"));
+  const app = await open(join(directory, "session.sqlite"), { workers: 1 });
+  const controller = new AbortController();
+  try {
+    const owner = await app.tasks.create({ title: "Build retention", outcome: "Confirm the retention plan" });
+    const report = await app.tasks.create({ title: "Build report", outcome: "Check distribution readiness" });
+    const oldState = { state: "waiting", actor: "Approval of storage or narrower coverage", next_check: null } satisfies TaskOutcome["state"];
+    await app.tasks.update(owner.id, task => { task.state = oldState; });
+    const root = await app.session.root(BACKGROUND_CONTEXT);
+    const review = async (source: TaskRecord, state: TaskOutcome["state"], text: string, previous?: { text: string; repeat: boolean }) => {
+      await app.session.commit(tx => app.sources.recordIn(tx, { task_id: source.id, conversation_id: source.conversation_id,
+        entry_id: null, tool_call_id: null, summary: text, sources: source.sources, state }, false), BACKGROUND_CONTEXT);
+      const notify = (input: TranscriptContext, after?: string) => answer([{ type: "notify", groups: groups(input).map(group => group.id),
+        keys: [], task_id: owner.id, text, ...(after === undefined ? {} : { after_notice: after }) }], after === undefined ? "initial" : "updated");
+      app.faux.setResponses([input => notify(input), input => {
+        if (previous === undefined || !input.messages.some(message => message.role === "toolResult" && message.isError)) return fauxAssistantMessage("");
+        const rejection = toolResult(input, "review_sources", true);
+        assert.ok(rejection.includes(previous.text));
+        const id = /"id":"([0-9a-f]{64})"/u.exec(rejection)?.[1]; assert.ok(id);
+        return previous.repeat ? answer(dismissed(groups(input), "The same decision already has a notice"), "dismiss-repeat") : notify(input, id);
+      }, fauxAssistantMessage("")]);
+      assert.equal(await app.reviews.review(0, controller.signal), true);
+      await pump(async () => !(await app.session.inspect(BACKGROUND_CONTEXT)).tasks.some(task => task.record.kind === "agent.source.effects"));
+    };
+    const first = "The cache is too small. Approve more storage, or keep fewer builds?";
+    await review(report, { ...oldState, actor: "Retention task owns the storage decision" }, first);
+    await review(owner, oldState, "Continue caching fewer builds or approve a larger plan to retain everything.", { text: first, repeat: true });
+    const texts = async () => (await root.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT))
+      .items.filter(UserNoticeEntry.is).map(notice => notice.data.text);
+    assert.deepEqual(await texts(), [first]);
+
+    const changedPrice = "The larger storage plan now costs $80 per month. Approve it or stay with fewer builds?";
+    await review(report, oldState, changedPrice, { text: first, repeat: false });
+    assert.deepEqual(await texts(), [first, changedPrice]);
+  } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});

@@ -17,7 +17,7 @@ import { ConversationModels } from "../src/models.js";
 import { SourceJournal, createSourceTools } from "../src/sources.js";
 import { publishMainNotice, TaskStore } from "../src/tasks.js";
 import { Executions } from "../src/tools.js";
-import { isUserNotice } from "../src/transcript.js";
+import { isUserNotice, UserNoticeEntry } from "../src/transcript.js";
 import { fixtureModel } from "./model.js";
 
 const binding: WorkerRef = { host_id: "11111111-1111-4111-8111-111111111111",
@@ -40,6 +40,72 @@ async function open(directory: string) {
 async function notices(conversation: Conversation) {
   return (await conversation.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT)).items.filter(isUserNotice);
 }
+
+test("concurrent origins cannot publish the same update twice for one task", { timeout: 10_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-task-notice-")); let app = await open(directory);
+  try {
+    const task = await app.tasks.create({ title: "Independent shipment checks", outcome: "Verify arrivals" });
+    const other = await app.tasks.create({ title: "Different shipment", outcome: "Verify arrival" });
+    const text = "The parcel is registered.";
+    const origins = await Promise.all(["carrier-worker", "mail-worker"].map(async key => {
+      const conversation = await app.session.createConversation({ ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT);
+      const entry = await conversation.commit(tx => tx.appendEntry(conversation.id, { kind: "pi.assistant",
+        model: [fauxAssistantMessage(text)] }), BACKGROUND_CONTEXT);
+      return { key, entry, conversation };
+    }));
+    for (const tested of [task, other]) {
+      await Promise.all(origins.map(({ conversation, entry, key }, index) => publishMainNotice(app.session, conversation, entry, tested.id, [],
+        { key: `${key}:${tested.id}`, text: index === 0 ? text : "The parcel  is registered.", events: [] })));
+    }
+    const root = await app.session.root(BACKGROUND_CONTEXT);
+    assert.deepEqual((await notices(root)).filter(UserNoticeEntry.is).map(notice => notice.data.task_id), [task.id, other.id]);
+    assert.equal((await root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items.filter(entry => entry.kind === "agent.notice_context").length, 2);
+
+    await app.session.close(BACKGROUND_CONTEXT); app = await open(directory);
+    const winner = origins[0]; assert.ok(winner);
+    const reopened = await app.tasks.conversation(winner.conversation.id.toString());
+    await publishMainNotice(app.session, reopened, winner.entry, task.id, [], { key: "after-restart", text, events: [] });
+    await publishMainNotice(app.session, reopened, winner.entry, task.id, [], { key: "new-result", text: "The parcel has arrived.", events: [] });
+    assert.equal((await notices(await app.session.root(BACKGROUND_CONTEXT))).length, 3);
+    assert.equal(app.faux.state.callCount, 0);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a duplicate origin can recover the winning notice's passive context after restart", { timeout: 10_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-task-notice-recovery-")); let app = await open(directory);
+  try {
+    const task = await app.tasks.create({ title: "Verify a delivery", outcome: "Retain its confirmed arrival" });
+    const worker = await app.tasks.conversation(task.conversation_id), root = await app.session.root(BACKGROUND_CONTEXT);
+    const text = "The package reached the pickup point.";
+    const origin = await worker.commit(tx => tx.appendEntry(worker.id, { kind: "pi.assistant", model: [fauxAssistantMessage(text)] }), BACKGROUND_CONTEXT);
+    const submit = root.submit.bind(root), getRoot = app.session.root.bind(app.session);
+    app.session.root = async () => root;
+    root.submit = new Proxy(submit, { async apply(target, thisArg: unknown, args: unknown[]) {
+      const draft = args[0];
+      if (typeof draft === "object" && draft !== null && "requestId" in draft && typeof draft.requestId === "string" &&
+          draft.requestId.startsWith("notice-context:")) throw new Error("Interrupted before the passive context write");
+      return Reflect.apply(target, thisArg, args);
+    } });
+    try { await assert.rejects(publishMainNotice(app.session, worker, origin, task.id, [], { key: "first", text, events: [] }), /Interrupted/u); }
+    finally { root.submit = submit; app.session.root = getRoot; }
+    assert.equal((await notices(root)).length, 1);
+    assert.equal(retainedNotice(await root.context(BACKGROUND_CONTEXT), text).length, 0);
+
+    await app.session.close(BACKGROUND_CONTEXT); app = await open(directory);
+    const duplicate = await app.session.createConversation({ ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT);
+    const other = await duplicate.commit(tx => tx.appendEntry(duplicate.id, { kind: "pi.assistant", model: [fauxAssistantMessage(text)] }), BACKGROUND_CONTEXT);
+    assert.equal(await publishMainNotice(app.session, duplicate, other, task.id, [], { key: "other", text, events: [] }), "already_published");
+    const reopened = await app.session.root(BACKGROUND_CONTEXT);
+    const published = (await notices(reopened)).filter(UserNoticeEntry.is);
+    assert.equal(published.length, 1);
+    assert.equal(published[0]?.data.source_entry_id, origin.id.toString());
+    const retained = retainedNotice(await reopened.context(BACKGROUND_CONTEXT), text);
+    assert.equal(retained.length, 1);
+    assert.ok(retained.some(message => message.role === "user" && typeof message.content !== "string" &&
+      message.content.some(part => part.type === "text" && part.text.includes(`"entry_id":"${origin.id}"`))));
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 function retainedNotice(context: { messages: readonly Message[] }, text: string, legacy = false) {
   return normalizeContext({ messages: [...context.messages] }).messages.filter(message => {
     if (legacy) return message.role === "assistant" && message.content.some(part => part.type === "text" && part.text === text);

@@ -359,7 +359,7 @@ for (const boundary of ["past-due timer", "new pending input", "native failure"]
     app.tasks.guardResources({ attach: async () => held });
     app.tasks.useBackgroundExecution({ available: () => false, extensions: () => [], bind: () => () => {},
       call: async () => ({ type: "failed", message: "The fixture execution transport is offline" }) });
-    await app.progress.start(); clock.advance(120_001);
+    await app.progress.start(); clock.advance(boundary === "past-due timer" ? 180_001 : 120_001);
     await pump(async () => (await notices(app)).length === 1);
     assert.equal((await app.progress.status(job.id)).status, "overdue");
     assert.equal((await app.progress.status(job.id)).pending_work, 1);
@@ -400,6 +400,47 @@ test("an older overdue workflow survives restart and a newer success without dup
     assert.deepEqual((await notices(app)).map(entry => entry.id), [before.id]);
     assert.equal(app.faux.state.callCount, 0, "Monitoring and publication recovery require no model loop");
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a recorded provider recheck can resume without a stale progress notice", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-workflow-recheck-")), clock = new FakeClock(), app = await open(directory, clock);
+  let release = () => {};
+  const held = new Promise<void>(resolve => { release = resolve; });
+  try {
+    const job = { ...exampleJob(), title: "Package tracking", priority: "critical" } satisfies ScheduledJob;
+    const task = await work(app, job, "provider-recheck"), due = clock.value + 960_000;
+    app.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("notify_user", { text: "Tracking is unavailable. A recheck is scheduled after the provider sync." }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("record_task", { summary: "The provider is still syncing.",
+        state: { state: "waiting", actor: "provider", next_check: new Date(due).toISOString() } }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(""),
+    ]);
+    await app.tasks.runBackground(task.id);
+    const earlier = (await notices(app)).map(notice => notice.id); assert.equal(earlier.length, 1);
+    app.tasks.guardResources({ attach: async () => held });
+    await app.progress.start();
+    clock.advance(due - clock.value);
+    await pump(async () => (await app.progress.status(job.id)).checked_at === due);
+    assert.equal((await app.progress.status(job.id)).status, "normal", "The planned recheck is eligible to start at its due time");
+    assert.deepEqual((await notices(app)).map(notice => notice.id), earlier);
+    assert.deepEqual(await app.tasks.dueChecks(clock.value), [{ id: task.id, next_check: new Date(due).toISOString() }]);
+    release();
+    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:due:provider-recheck",
+      content: "Continue the due provider recheck.", sender_conversation_id: "1", work_class: "cron" }), BACKGROUND_CONTEXT);
+    app.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("record_task", { summary: "Tracking was registered during the wait and the saved record was verified.",
+        state: { state: "resolved", evidence: "The provider returned the saved tracking record." } }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(fauxToolCall("notify_user", { text: "The saved tracking record is verified." }), { stopReason: "toolUse" }),
+      fauxAssistantMessage(""),
+    ]);
+    await app.tasks.runBackground(task.id);
+    clock.advance(30_001);
+    await pump(async () => (await app.progress.status(job.id)).pending_work === 0);
+    const delivered = await notices(app);
+    assert.equal(delivered.length, 2);
+    assert.equal(delivered[0]?.id, earlier[0]);
+    assert.equal(delivered[1]?.data.text, "The saved tracking record is verified.");
+  } finally { release(); await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
 test("future expected waits stay quiet while independent critical workflows meet stricter deadlines", async () => {

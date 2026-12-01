@@ -181,6 +181,9 @@ pub enum SourceReviewDecision {
         keys: Vec<String>,
         task_id: Option<TaskId>,
         text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        after_notice: Option<String>,
     },
 }
 
