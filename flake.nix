@@ -1,5 +1,5 @@
 {
-  description = "Beep Boop, a local agent CLI";
+  description = "Beep Boop background sources and scheduled work";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/3ec636362e1816bc2f0888fa0fa2c69f1bc9e504";
 
@@ -73,25 +73,24 @@
             ./examples
             ./Cargo.toml
             ./Cargo.lock
-            ./ios/Tests/AgentCoreTests/Fixtures/tool-merge-traces.json
           ];
         };
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = ["--bin" "beep-boop"];
         nativeBuildInputs = [pkgs.makeWrapper];
-        nativeCheckInputs = [pkgs.nodejs_26 pkgs.git pkgs.lsof];
+        nativeCheckInputs = [pkgs.nodejs_26 pkgs.codex pkgs.git pkgs.lsof];
+        # macOS Codex requires the managed-preferences service, unavailable
+        # inside a Nix build. Both tests run in the CI dev shell on both OSes.
+        checkFlags = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+          "--skip=codex::tests::native_turn_survives_client_reconnect"
+          "--skip=scheduled_jobs_use_separate_native_turns_and_reconcile_a_user_stop"
+        ];
         AGENT_RUNTIME_PATH = "${runtime}/lib/beep-boop-runtime/dist/src/bridge.js";
         AGENT_SQLITE_VEC = "${pkgs.sqlite-vec}/lib/vec0${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
         preCheck = ''
           # Integration fixtures belong to checks, outside the installed runtime.
           ln -s ${runtimeChecks}/lib/beep-boop-runtime runtime
           patchShebangs tests/fixtures
-          fixtureProfileFlags=()
-          if [ "$cargoCheckType" != debug ]; then
-            fixtureProfileFlags=(--profile "$cargoCheckType")
-          fi
-          cargo build --offline --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} \
-            "''${fixtureProfileFlags[@]}" --example terminal-fixture
         '';
         postInstall = ''
           wrapProgram "$out/bin/beep-boop" \
@@ -113,13 +112,13 @@
       default = {
         type = "app";
         program = "${self.packages.${system}.default}/bin/beep-boop";
-        meta.description = "Beep Boop, an agent CLI with durable conversations and Rex workers";
+        meta.description = "Beep Boop background sources and scheduled work";
       };
     });
     devShells = eachSystem (system: let
       pkgs = import nixpkgs {inherit system;};
       tools = {
-        packages = with pkgs; [cargo rustc rustfmt clippy nodejs_26 pkg-config git lsof actionlint unzip];
+        packages = with pkgs; [cargo rustc rustfmt clippy codex nodejs_26 pkg-config git lsof actionlint unzip];
         AGENT_SQLITE_VEC = "${pkgs.sqlite-vec}/lib/vec0${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
       };
     in {
@@ -128,10 +127,7 @@
           AGENT_LLAMA_SERVER = "${self.packages.${system}.embeddingRuntime}/bin/llama-server";
           AGENT_EMBEDDING_MODEL = self.packages.${system}.embeddingModel;
         });
-      ci = pkgs.mkShell (tools
-        // {
-          packages = tools.packages ++ [pkgs.codex];
-        });
+      ci = pkgs.mkShell tools;
     });
   };
 }

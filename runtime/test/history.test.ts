@@ -1,12 +1,15 @@
+import { retainedChild } from "./fixtures/retained-task.js";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { Retrieval } from "../src/retrieval.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
-import { createModels, fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { HistoryStore, ImportedItemEntry, ImportedThreadEntry, importedText } from "../src/history.js";
@@ -15,19 +18,15 @@ import { ConversationModels } from "../src/models.js";
 import { TaskStore } from "../src/tasks.js";
 import { createAppTools, Executions } from "../src/tools.js";
 import { createSourceTools, SourceJournal } from "../src/sources.js";
-import { SearchIndex, type Embed } from "../src/search.js";
+import { SearchIndex, type Embed, type SearchRecord } from "../src/search.js";
 import { history } from "../src/transcript.js";
 import { fixtureModel } from "./model.js";
 import type { HistoryImportBatch } from "../src/generated/HistoryImportBatch.js";
 import type { HistoryItem } from "../src/generated/HistoryItem.js";
 import type { HistoryAssetRef } from "../src/generated/HistoryAssetRef.js";
 import type { WorkerHost } from "../src/generated/WorkerHost.js";
-import type { WorkerRef } from "../src/generated/WorkerRef.js";
-import type { SearchMode } from "../src/generated/SearchMode.js";
 
 const host: WorkerHost = { host_id: null, name: "fixture", rex_server: null, coordinator: null, cwd: "/workspace/current", agent_program: "/example/agent" };
-const binding: WorkerRef = { host_id: "11111111-1111-4111-8111-111111111111", session_id: "session:22222222-2222-4222-8222-222222222222",
-  window_id: "window:33333333-3333-4333-8333-333333333333", block_id: "block:44444444-4444-4444-8444-444444444444" };
 function item(id: string, text: string, role: HistoryItem["role"] = "user", version = "v1"): HistoryItem {
   return { id, turn_id: "turn-one", kind: role === "user" ? "userMessage" : "agentMessage", role, text, version, order: Number(id.slice(-1)) || 0,
     timestamp_ms: 1, data: { type: role === "user" ? "userMessage" : "agentMessage", text }, assets: [] };
@@ -41,9 +40,9 @@ async function open(directory: string) {
   const models = createModels(); const faux = fauxProvider({ provider: "openai", models: [{ id: "fixture" }], tokensPerSecond: 1_000_000 }); models.setProvider(faux.provider);
   const registry = createRegistry();
   const session = await Harness.open(storage, { models, registry, identity: { attribution: null } }, BACKGROUND_CONTEXT);
-  const imported = new HistoryStore(session, join(directory, "assets")); const tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(imported);
+  const imported = new HistoryStore(session, join(directory, "assets"), storage); const tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(imported);
   const executions = new Executions(); const tools = createAppTools(tasks, executions);
-  registry.install(tools.main); registry.install(tools.worker); registry.install(tools.host);
+  registry.install(tools.main); registry.install(tools.host);
   return { session, storage, imported, tasks, faux, executions, tools, registry };
 }
 
@@ -367,88 +366,7 @@ test("generated images retain their original evidence without indexing binary pr
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
-test("adoption reuses the historical Pi conversation and activates only the new instruction under current rules", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-adopt-")); const app = await open(directory);
-  try {
-    const old = item("item1", "The old quote named a violet capacitor.");
-    old.data = { type: "functionCall", name: "exec", arguments: { program: "must-never-execute", old_system: "Obsolete authority" } };
-    const imported = await app.imported.import(batch([old, item("item2", "The quote remained unresolved.", "assistant")]));
-    const input = { id: randomUUID(), outcome: "Resolve the current quote", model: fixtureModel, evidence: "The old quote named a violet capacitor." };
-    const [first, duplicate] = await Promise.all([app.tasks.adopt(imported.conversation.conversation_id, input),
-      app.tasks.adopt(imported.conversation.conversation_id, { ...input, id: randomUUID() })]);
-    assert.equal(first.id, duplicate.id); assert.equal(first.conversation_id, imported.conversation.conversation_id);
-    assert.equal(first.worker.state, "unassigned"); assert.equal((await app.tasks.list()).length, 1); assert.equal(app.faux.state.callCount, 0);
-    await app.tasks.enqueue(first.id, "Current authorized request");
-    await app.tasks.dispatch(first.id, host, async () => ({ type: "spawned", binding }));
-    const bound = await app.tasks.get(first.id); assert.ok(bound.worker.state === "bound");
-    app.faux.setResponses([fauxAssistantMessage("Current request completed.")]);
-    await app.tasks.run({ type: "run_task", task_id: first.id, allocation_id: bound.worker.allocation_id, binding,
-      instructions: "Current rules only", model: fixtureModel, cwd: host.cwd }, () => () => {});
-    assert.equal(app.faux.state.callCount, 1);
-    const conversation = await app.tasks.conversation(first.conversation_id); const context = await conversation.context(BACKGROUND_CONTEXT);
-    const users = context.messages.filter((message) => message.role === "user").flatMap((message) => typeof message.content === "string" ? [message.content]
-      : message.content.flatMap((part) => part.type === "text" ? [part.text] : []));
-    assert.deepEqual(users, ["Current authorized request"]);
-    const visible = (await history(conversation, null, app.session)).flatMap((frame) => frame.messages);
-    assert.ok(visible.some((message) => message.text === old.text)); assert.ok(visible.some((message) => message.text === "Current request completed."));
-  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("native tools search and inspect several historical candidates before explicitly adopting only the chosen conversation", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-history-tools-")); const app = await open(directory);
-  try {
-    const chosen = await app.imported.import(batch([item("item1", "Supplier approved the violet component.")]));
-    const otherBatch = batch([item("item1", "Another unresolved violet component quote.")]); otherBatch.thread.id = "native-two";
-    const other = await app.imported.import(otherBatch); const entry = chosen.entry_ids.at(-1); assert.ok(entry);
-    const root = await app.session.root(BACKGROUND_CONTEXT); let creates = 0; let resumes = 0; let queries = 0;
-    const modes: SearchMode[] = [];
-    const candidates = [chosen, other].map((result) => ({ conversation_id: result.conversation.conversation_id, score: 1,
-      matches: [{ entry_id: result.entry_ids.at(-1)!, text: "Related historical quote", source_refs: [] }] }));
-    const unbind = app.executions.bind(root.id.toString(), { cwd: host.cwd, hosts: [host], model: fixtureModel,
-      async search(_query, _refs, _limit, mode = "semantic") { queries += 1; modes.push(mode); return { candidates, gaps: [] }; }, async call(command) {
-        if (command.type === "spawn_worker") { creates += 1; return { type: "spawned", binding }; }
-        assert.equal(command.type, "resume_worker"); resumes += 1; return { type: "written" };
-      } });
-    const lastResult = (context: TranscriptContext): unknown => {
-      const result = context.messages.findLast((message) => message.role === "toolResult");
-      assert.ok(result?.role === "toolResult"); const text = result.content.filter((part) => part.type === "text").map((part) => part.text).join("");
-      return JSON.parse(text);
-    };
-    await app.tasks.inference.configure(root, fixtureModel, { instructions: "Use current instructions and inspect historical evidence", cwd: host.cwd, extensions: [app.tools.main] });
-    app.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("search_tasks", { query: "Continue the approved part quote", mode: "keyword" }), { stopReason: "toolUse" }),
-      async (context) => {
-        const result = lastResult(context); assert.ok(result !== null && typeof result === "object" && "matches" in result && Array.isArray(result.matches));
-        assert.equal(result.matches.length, 2); assert.deepEqual(await app.tasks.list(), []); assert.equal(creates, 0);
-        return fauxAssistantMessage(fauxToolCall("read_task", { conversation_id: chosen.conversation.conversation_id, entry_ids: [entry] }), { stopReason: "toolUse" });
-      },
-      async (context) => {
-        const result = lastResult(context); assert.ok(result !== null && typeof result === "object" && "originals" in result && Array.isArray(result.originals));
-        const original: unknown = result.originals[0]; assert.ok(original !== null && typeof original === "object" && "data" in original && typeof original.data === "string");
-        assert.deepEqual(JSON.parse(original.data), { type: "userMessage", text: "Supplier approved the violet component." });
-        return fauxAssistantMessage(fauxToolCall("delegate_task", { input: "Continue the approved quote" }), { stopReason: "toolUse" });
-      },
-      async (context) => {
-        const result = lastResult(context); assert.ok(result !== null && typeof result === "object" && "related_conversations" in result);
-        assert.equal(creates, 0); assert.deepEqual(await app.tasks.list(), []);
-        return fauxAssistantMessage(fauxToolCall("delegate_task", { conversation_id: chosen.conversation.conversation_id, input: "Continue the approved quote" }), { stopReason: "toolUse" });
-      },
-      fauxAssistantMessage("Continued the selected historical quote."),
-      fauxAssistantMessage(fauxToolCall("delegate_task", { conversation_id: chosen.conversation.conversation_id, input: "Check the same quote again" }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("The existing task has the follow-up."),
-    ]);
-    await (await root.submit({ type: "input", content: "Continue the related quote" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
-    const task = (await app.tasks.list())[0]; assert.ok(task); assert.equal(task.conversation_id, chosen.conversation.conversation_id);
-    assert.equal(creates, 1); assert.equal(queries, 3); assert.equal((await app.imported.get("native-two"))?.adopted_task_id, null);
-    assert.deepEqual(modes, ["keyword", "semantic", "semantic"]);
-    await (await root.submit({ type: "input", content: "And check the same one again" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
-    assert.equal(creates, 1); assert.equal(resumes, 1); assert.equal((await app.tasks.list()).length, 1);
-    assert.deepEqual(modes, ["keyword", "semantic", "semantic"], "An explicit task ID needs no additional search");
-    assert.equal((await app.tasks.get(task.id)).pending.length, 2); unbind();
-  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("live indexing includes full visible text while excluding system instructions, reasoning and notice metadata", async () => {
+test("Pi chat entries stay out of Codex search", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-live-history-index-")); const app = await open(directory);
   try {
     const root = await app.session.root(BACKGROUND_CONTEXT);
@@ -459,13 +377,12 @@ test("live indexing includes full visible text while excluding system instructio
       fauxAssistantMessage([fauxThinking("Provider thinking must not be search evidence"), { type: "text", text: "A visible reply" }]),
     ] }), BACKGROUND_CONTEXT);
     const records = []; for await (const record of app.tasks.records(root.id.toString())) records.push(record);
-    assert.equal(records.length, 1); assert.ok(records[0]?.text.endsWith("cobalt connector.\nA visible reply"));
-    assert.equal(records[0]?.text.includes("Instructions must never"), false); assert.equal(records[0]?.text.includes("Provider thinking"), false);
+    assert.deepEqual(records, []);
     assert.equal(app.faux.state.callCount, 0);
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
-test("native source-triage and unknown conversations stay out of search while human histories remain searchable", async () => {
+test("reconciliation drops existing Pi search rows and retains only original Codex entries", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-human-history-index-")); const app = await open(directory);
   const index = new SearchIndex(":memory:");
   try {
@@ -491,7 +408,7 @@ test("native source-triage and unknown conversations stay out of search while hu
     const unknown = await app.session.createConversation({ ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT);
     const root = await app.session.root(BACKGROUND_CONTEXT);
     const task = await app.tasks.create({ title: "Human task", outcome: "Retain human work", model: fixtureModel });
-    const child = await app.tasks.createAgent(task.id, { id: "review", title: "Human review", outcome: "Review the human task", input: "Review", inputId: "review", model: fixtureModel });
+    const child = await retainedChild(app, task.id, { id: "review", title: "Human review", outcome: "Review the human task", input: "Review", inputId: "review", model: fixtureModel });
     for (const [conversation, text] of [[root, "lapisroot visible human request"],
       [await app.tasks.conversation(task.conversation_id), "topaztask visible task request"],
       [await app.tasks.conversation(child.conversation_id), "sapphirereview visible agent evidence"],
@@ -506,13 +423,118 @@ test("native source-triage and unknown conversations stay out of search while hu
       return { space: { id: "synthetic", model_revision: "one", model_digest: "synthetic", dimensions: 3,
         pooling: "last", normalization: "l2", instruction_version: 1 }, vectors: texts.map(() => [1, 0, 0]) };
     };
+    // A previous release indexed Pi chats and Pi continuations of adopted Codex threads.
+    async function* legacyRows() { yield { entry_id: "old", ordinal: 1, text: "lapisroot obsolete", source_refs: [] }; }
+    await index.upsert(root.id.toString(), "old", legacyRows(), embed);
+    const mixed = await app.tasks.conversation(imported.conversation.conversation_id);
+    await mixed.commit(tx => tx.appendEntry(mixed.id, { kind: "fixture.mixed", model: [{ role: "user", content: "amethystpi continuation", timestamp: 2 }] }), BACKGROUND_CONTEXT);
     await index.reconcile(app.imported.inventory(), (id) => app.tasks.records(id), embed);
-    assert.equal(embedded.some((text) => text.includes("noisequantum") || text.includes("noiseunknown")), false);
-    for (const [query, id] of [["lapisroot", root.id.toString()], ["topaztask", task.conversation_id],
-      ["sapphirereview", child.conversation_id], ["zirconiumhistory", imported.conversation.conversation_id]] satisfies Array<[string, string]>) {
-      const result = await index.search(query, embed, [], 8);
-      assert.ok(result.candidates.some((candidate) => candidate.conversation_id === id && candidate.matches.some((match) => match.text.includes(query))));
-      assert.equal(result.candidates.some((candidate) => candidate.conversation_id === internal || candidate.conversation_id === unknown.id.toString()), false);
+    assert.equal(index.checkpoint(root.id.toString()), undefined);
+    for (const token of ["noisequantum", "noiseunknown", "lapisroot", "topaztask", "sapphirereview", "amethystpi"]) {
+      assert.deepEqual((await index.search(token, undefined, [], 8, "keyword")).candidates, []);
     }
+    const kept = await index.search("zirconiumhistory", undefined, [], 8, "keyword");
+    assert.deepEqual(kept.candidates.map(item => item.conversation_id), [mixed.id.toString()]);
+    assert.equal((await app.tasks.get(task.id)).id, task.id);
   } finally { await index.close(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("cold Codex-only search scrubs old mixed rows without an embedding host and preserves offline native vectors", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-search-cutover-")), app = await open(directory);
+  const path = join(directory, "search.sqlite");
+  const index = new SearchIndex(path);
+  let retrieval: Retrieval | undefined;
+  try {
+    const batchOne = batch([item("item1", "zirconiumcached")], { complete: false, next_cursor: "offline-host-cursor" });
+    const source = await app.imported.import(batchOne);
+    const chat = await app.tasks.conversation(source.conversation.conversation_id);
+    const adopted = await app.tasks.adopt(chat.id.toString(), { id: randomUUID(), outcome: "Continue the task", evidence: "Original user request", model: fixtureModel });
+    const pi = await chat.commit(tx => tx.appendEntry(chat.id, { kind: "fixture.model", model: [{ role: "user", content: "legacyamethyst", timestamp: 2 }] }), BACKGROUND_CONTEXT);
+    const ordinary = await app.tasks.create({ title: "Old task", outcome: "Ignore its conversation" });
+    const embed: Embed = async texts => ({ space: { id: "local", model_revision: "one", model_digest: "synthetic", dimensions: 3,
+      pooling: "last", normalization: "l2", instruction_version: 1 }, vectors: texts.map(() => [1, 0, 0]) });
+    async function* mixedRows() {
+      for await (const record of app.tasks.records(chat.id.toString())) if (record.entry_id !== pi.id.toString()) yield record;
+      yield { entry_id: pi.id.toString(), ordinal: pi.id, text: "legacyamethyst", source_refs: [] };
+    }
+    async function* ordinaryRows() { yield { entry_id: "prior", ordinal: 1, text: "legacyordinary", source_refs: [] }; }
+    await index.upsert(chat.id.toString(), pi.id.toString(), mixedRows(), embed);
+    await index.upsert(ordinary.conversation_id, "prior", ordinaryRows(), embed);
+    await index.close();
+    const database = new DatabaseSync(path);
+    const ids = () => database.prepare("SELECT id FROM chunks WHERE text LIKE '%zirconiumcached%' ORDER BY id").all();
+    const previous = ids(); assert.ok(previous.length);
+    database.prepare("UPDATE metadata SET value=? WHERE key='source_projection'").run("observed-source-revisions-v2");
+    const first = new Retrieval(app.session, app.imported, app.tasks, path); retrieval = first;
+    const offline = async () => { throw new Error("embedding host is offline"); };
+    const cold = await first.search("legacyamethyst", [], 10, offline, false, "keyword");
+    assert.deepEqual(cold.candidates, []);
+    for (let i = 0; i < 200; i++) {
+      const result = await first.search("zirconiumcached", [], 10, offline, false, "keyword");
+      if (result.candidates.length) break;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const kept = await first.search("zirconiumcached", [], 10, offline, false, "keyword");
+    assert.deepEqual(kept.candidates.map(candidate => candidate.conversation_id), [adopted.conversation_id]);
+    assert.deepEqual((await first.search("legacyamethyst OR legacyordinary", [], 10, offline, false, "keyword")).candidates, []);
+    assert.deepEqual(database.prepare("SELECT id FROM conversations WHERE id=?").all(ordinary.conversation_id), []);
+    assert.deepEqual(ids(), previous); database.close();
+    const documents = await app.storage.findDocument({ kind: "agent.history.conversations", scope: { kind: "session" }, key: ordinary.conversation_id }, "current", BACKGROUND_CONTEXT);
+    assert.equal(documents, undefined);
+  } finally { await retrieval?.close(); await index.close(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("Codex cutover purges Pi staging and retains the verified native cache even when the owner never published", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-search-staging-")), app = await open(directory);
+  const path = join(directory, "search.sqlite");
+  let index = new SearchIndex(path), retrieval: Retrieval | undefined, database: DatabaseSync | undefined;
+  try {
+    const source = await app.imported.import(batch([item("item1", "native staged quartz")]));
+    const owner = source.conversation.conversation_id, chat = await app.tasks.conversation(owner);
+    const native: SearchRecord[] = [];
+    for await (const record of app.tasks.records(owner)) native.push(record);
+    assert.ok(native.length && native.length < 16);
+    const pi = await chat.commit(async tx => {
+      const records = [];
+      for (let i = native.length; i < 80; i++) {
+        const text = "pistaged " + i;
+        const entry = await tx.appendEntry(chat.id, { kind: "fixture.pi", model: [{ role: "user", content: text, timestamp: i }] });
+        records.push({ entry_id: entry.id.toString(), text, ordinal: entry.id, source_refs: [] });
+      }
+      return records;
+    }, BACKGROUND_CONTEXT);
+    async function* interrupted() { yield* native; yield* pi; throw new Error("source interrupted"); }
+    const embed: Embed = async texts => ({ space: { id: "local", model_revision: "one", model_digest: "synthetic", dimensions: 3,
+      pooling: "last", normalization: "l2", instruction_version: 1 }, vectors: texts.map(() => [1, 0, 0]) });
+    await assert.rejects(index.upsert(owner, "unfinished", interrupted(), embed), /source interrupted/);
+    await index.close();
+    database = new DatabaseSync(path);
+    const staged = database.prepare("SELECT entry_id, embedding FROM staging WHERE conversation_id=? AND text NOT LIKE 'pistaged %' ORDER BY entry_id");
+    const piCount = database.prepare("SELECT count(*) AS count FROM staging WHERE conversation_id=? AND text LIKE 'pistaged %'");
+    const originals = staged.all(owner);
+    assert.equal(originals.length, native.length);
+    assert.equal(piCount.get(owner)?.count, pi.length);
+    assert.equal(database.prepare("SELECT count(*) AS count FROM chunks WHERE conversation_id=?").get(owner)?.count, 0);
+    database.prepare("UPDATE metadata SET value=? WHERE key='source_projection'").run("codex-source-revisions-v4");
+
+    const first = new Retrieval(app.session, app.imported, app.tasks, path); retrieval = first;
+    const offline = async () => { throw new Error("embedding host is offline"); };
+    for (let i = 0; i < 200; i++) {
+      const result = await first.search("pistaged", [], 8, offline, false, "keyword");
+      assert.deepEqual(result.candidates, []);
+      if (!result.gaps.some(gap => gap.includes("Verifying the Codex-only search index"))) break;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(database.prepare("SELECT count(*) AS count FROM metadata WHERE key='codex_scope_pending'").get()?.count, 0);
+    assert.equal(piCount.get(owner)?.count, 0, "The completed migration must remove unpublished Pi text and vectors");
+    assert.deepEqual(staged.all(owner), originals);
+    await retrieval.close();
+    index = new SearchIndex(path);
+    await index.upsert(owner, "current", app.tasks.records(owner), offline);
+    assert.equal((await index.search("quartz", undefined, [], 8, "keyword")).candidates[0]?.conversation_id, owner);
+    assert.deepEqual((await index.search("pistaged", undefined, [], 8, "keyword")).candidates, []);
+  } finally {
+    database?.close(); await retrieval?.close(); await index.close(); await app.session.close(BACKGROUND_CONTEXT);
+    await rm(directory, { recursive: true, force: true });
+  }
 });

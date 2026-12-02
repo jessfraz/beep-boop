@@ -12,7 +12,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::rex::{RexClient, read_failure};
+use crate::rex::RexClient;
 
 const BEGIN: &[u8] = b"-- BEGIN agent Messages (managed by agent rex install)";
 const END: &[u8] = b"-- END agent Messages";
@@ -129,7 +129,6 @@ async fn install_at(
                 "--json".into(),
             ])
             .await
-            .map_err(read_failure)
             .context(
                 "Rex rejected the candidate configuration; inspect it with rex config check",
             )?;
@@ -150,7 +149,6 @@ async fn install_at(
         client
             .run(vec!["config".into(), "reload".into(), "--json".into()])
             .await
-            .map_err(read_failure)
             .context(
                 "Rex could not reload its local configuration; ensure the local server is running",
             )?;
@@ -196,7 +194,6 @@ async fn verify_actions(client: &RexClient, expected_identity: &str) -> Result<(
     let output = client
         .run(vec!["actions".into(), "--json".into()])
         .await
-        .map_err(read_failure)
         .context("Could not verify the local Rex Messages actions")?;
     let catalog: Catalog =
         serde_json::from_slice(&output).context("Rex returned an invalid action catalog")?;
@@ -217,7 +214,6 @@ async fn verify_actions(client: &RexClient, expected_identity: &str) -> Result<(
             "--json".into(),
         ])
         .await
-        .map_err(read_failure)
         .context("Could not verify the loaded Rex Messages module identity")?;
     let identity: Identity = serde_json::from_slice(&output)
         .context("Rex returned an invalid Messages module identity")?;

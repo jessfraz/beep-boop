@@ -204,6 +204,7 @@ pub enum BackgroundTriggerKey {
 pub enum BuiltinTrigger {
     Sources,
     SourceTriage,
+    Notices,
     Resources,
     History,
 }
@@ -213,6 +214,7 @@ pub enum BuiltinTrigger {
 pub enum BackgroundWork {
     Sources,
     SourceTriage,
+    Notices,
     Resources,
     History,
     Job {

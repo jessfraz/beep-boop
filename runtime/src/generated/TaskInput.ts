@@ -7,6 +7,10 @@ import type { TaskMessageSender } from "./TaskMessageSender.js";
 
 export type TaskInput = {
 /**
+ * Root journal entry admitted for delivery to the native inbox.
+ */
+notice_entry?: string,
+/**
  * Direct transport metadata retained in the durable task outbox.
  */
 origin?: InputOrigin, sender?: TaskMessageSender, id: string, content: string, mode?: InputMode, attachments?: Array<AttachmentRef>, scheduled?: ScheduledOccurrence, };

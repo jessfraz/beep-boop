@@ -11,8 +11,7 @@ use std::{
 use agent_cli::{
     background::{BackgroundStatus, JobRunReceipt, JobSyncReport, ScheduledJobStatus},
     jobs::{JobId, ScheduleId, TimezoneId, UtcMillis},
-    native::{self, NativeRequest, Operation},
-    protocol::{InputMode, RuntimeCommand, RuntimeEventKind, TaskRecord},
+    protocol::{RuntimeCommand, RuntimeEventKind, TaskRecord},
 };
 use serde::{Deserialize, Serialize};
 
@@ -456,7 +455,7 @@ fn fixture_waits_for_delayed_real_coordinator_startup() {
     let mut server = fixture.start();
     let status = fixture.status();
     assert_eq!(status.jobs, 0);
-    assert_eq!(status.triggers, 4);
+    assert_eq!(status.triggers, 5);
     assert!(status.errors.is_empty(), "{:?}", status.errors);
     server.stop();
     assert!(!fixture.state.join("agent.sock").exists());
@@ -518,92 +517,6 @@ fn real_cli_source_diagnostics_keep_account_errors_and_check_times_visible() {
         if sources.iter().any(|source| source.source.account == "mail.fixture" && source.checked_at > 0 && matches!(source.coverage, SourceCoverage::Unavailable { .. })))));
     assert!(!fixture.directory.path().join("external-calls").exists());
     server.stop();
-}
-
-#[test]
-fn direct_task_messages_survive_offline_delivery_and_never_post_to_main() {
-    let fixture = Fixture::new();
-    let mut server = fixture.start();
-    fs::write(
-        fixture.jobs.join("review.toml"),
-        definition("Review the saved evidence.", 9),
-    )
-    .unwrap();
-    fixture.sync();
-    let run = fixture.run(&["jobs", "run", JOB_ID]);
-    let input_id = "11111111-1111-4111-8111-111111111111";
-    let message = "Continue with the newly retained evidence.";
-    let task_id = run.task_id.to_string();
-    let args = [
-        "tasks",
-        "send",
-        task_id.as_str(),
-        message,
-        "--mode",
-        "queue",
-        "--input-id",
-        input_id,
-    ];
-    for _ in 0..2 {
-        let output = fixture.cli(&args);
-        assert!(
-            !output.status.success(),
-            "Offline dispatch cannot claim delivery"
-        );
-        let events: Vec<RuntimeEventKind> = output
-            .stdout
-            .split(|byte| *byte == b'\n')
-            .filter(|line| !line.is_empty())
-            .map(|line| serde_json::from_slice(line).unwrap())
-            .collect();
-        assert!(events.iter().any(|event| matches!(event,
-            RuntimeEventKind::InputAccepted { input_id: accepted, .. } if accepted == input_id)));
-        let tasks = fixture.assert_run_actors(&[&run]);
-        let actor = tasks.iter().find(|task| task.id == run.task_id).unwrap();
-        let retained: Vec<_> = actor
-            .pending
-            .iter()
-            .filter(|input| input.id == input_id)
-            .collect();
-        assert_eq!(retained.len(), 1);
-        assert_eq!(retained[0].content, message);
-        assert_eq!(retained[0].mode, Some(InputMode::FollowUp));
-        assert!(
-            matches!(
-                retained[0].origin,
-                Some(agent_cli::protocol::InputOrigin::Cli)
-            ),
-            "The actual tasks-send CLI origin survives offline admission and retry"
-        );
-    }
-    server.stop();
-    let _reopened = fixture.start();
-    let tasks = fixture.assert_run_actors(&[&run]);
-    let actor = tasks.iter().find(|task| task.id == run.task_id).unwrap();
-    assert_eq!(
-        actor
-            .pending
-            .iter()
-            .filter(|input| input.id == input_id)
-            .count(),
-        1
-    );
-    let root = fixture.rpc(RuntimeCommand::ReadConversation {
-        conversation_id: "1".into(),
-        cursor: None,
-    });
-    let mut pages = 0;
-    for event in root {
-        if let RuntimeEventKind::History { messages, .. } = event {
-            pages += 1;
-            assert!(
-                messages.is_empty(),
-                "Maintenance input must not appear in main history"
-            );
-        }
-    }
-    assert!(pages > 0);
-    assert!(!fixture.directory.path().join("external-calls").exists());
 }
 
 #[test]
@@ -681,7 +594,7 @@ fn manual_job_runs_admit_durably_without_moving_timers_and_reject_invalid_select
     fixture.assert_run_actors(&[&first, &neutral]);
 
     let second = fixture.run(&["jobs", "run", JOB_ID, "--schedule", "Evening.v1"]);
-    let third = fixture.run(&["chat", "/run-job Daily_Review.v2 --schedule Morning.v1"]);
+    let third = fixture.run(&["jobs", "run", JOB_ID, "--schedule", "Morning.v1"]);
     assert_eq!(second.schedule_id.as_str(), "Evening.v1");
     assert_eq!(third.schedule_id.as_str(), "Morning.v1");
     assert_ne!(first.task_id, second.task_id);
@@ -778,65 +691,6 @@ fn manual_job_runs_admit_durably_without_moving_timers_and_reject_invalid_select
 }
 
 #[test]
-fn native_job_input_replay_reaches_one_durable_admission_after_restart() {
-    let fixture = Fixture::new();
-    let mut server = fixture.start();
-    fs::write(
-        fixture.jobs.join("review.toml"),
-        definition("Review the saved fixture evidence.", 9),
-    )
-    .unwrap();
-    fixture.sync();
-    let input_id = uuid::Uuid::new_v4().to_string();
-    let produce = |text: &str| {
-        let Operation::Runtime(command) = native::prepare(NativeRequest::Submit {
-            origin: None,
-            attachments: None,
-            input_id: input_id.clone(),
-            text: text.to_owned(),
-            mode: InputMode::Steer,
-        })
-        .unwrap() else {
-            panic!("Native manual control must reach the job controller");
-        };
-        *command
-    };
-    let control = "/run-job Daily_Review.v2";
-    let first = admitted_run(fixture.rpc(produce(control)));
-    assert_eq!(first.request_id, format!("native-job:{input_id}"));
-    assert_eq!(admitted_run(fixture.rpc(produce(control))), first);
-    let admitted = fixture.assert_run_actors(&[&first]);
-    let conversation = admitted
-        .iter()
-        .find(|task| task.id == first.task_id)
-        .unwrap()
-        .conversation_id
-        .clone();
-    assert!(
-        fixture
-            .rpc(produce("/run-job Daily_Review.v2 --schedule Different.v1"))
-            .iter()
-            .any(|event| matches!(event, RuntimeEventKind::Failure { .. }))
-    );
-    fixture.assert_run_actors(&[&first]);
-    server.stop();
-    server = fixture.start();
-    assert_eq!(admitted_run(fixture.rpc(produce(control))), first);
-    let tasks = fixture.assert_run_actors(&[&first]);
-    assert_eq!(
-        tasks
-            .iter()
-            .find(|task| task.id == first.task_id)
-            .unwrap()
-            .conversation_id,
-        conversation,
-        "Native replay after restart keeps the exact original run conversation"
-    );
-    assert!(!fixture.directory.path().join("external-calls").exists());
-    server.stop();
-}
-
-#[test]
 fn real_cli_reconciles_files_preserves_builtins_and_reopens_durable_deadlines() {
     let fixture = Fixture::new();
     let mut server = fixture.start();
@@ -844,8 +698,8 @@ fn real_cli_reconciles_files_preserves_builtins_and_reopens_durable_deadlines() 
     let baseline = fixture.status();
     assert_eq!(baseline.jobs, 0);
     assert_eq!(
-        baseline.triggers, 4,
-        "Source polling, judgment, history and resources retain native triggers even with external sources disabled"
+        baseline.triggers, 5,
+        "Source polling, judgment, history, resources and inbox delivery retain native triggers even with external sources disabled"
     );
 
     let file = fixture.jobs.join("review.toml");
@@ -906,9 +760,6 @@ fn real_cli_reconciles_files_preserves_builtins_and_reopens_durable_deadlines() 
     assert!(String::from_utf8_lossy(&output.stderr).contains("Duplicate schedule ID"));
     assert_eq!(fixture.get().job.revision, updated.job.revision);
     fs::write(&file, &edited).unwrap();
-
-    let slash = fixture.events(&["chat", "/jobs"]);
-    assert!(slash.iter().any(|event| matches!(event, RuntimeEventKind::ScheduledJobs { jobs } if jobs.len() == 1 && jobs[0].job.id.as_str() == JOB_ID)));
 
     server.stop();
     assert!(!fixture.state.join("agent.sock").exists());

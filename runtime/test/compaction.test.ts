@@ -9,7 +9,6 @@ import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-work
 import { CompactionEntry, createRegistry, Harness, LiveDoc } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { activity, history, transcript } from "../src/transcript.js";
-import { validEvent } from "../src/protocol.js";
 import type { ModelActivity } from "../src/generated/ModelActivity.js";
 import type { HistoryMessage } from "../src/generated/HistoryMessage.js";
 
@@ -29,7 +28,6 @@ async function open() {
   return { directory, session, root, faux, async close() { await session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); } };
 }
 function record(events: ModelActivity[], event: ModelActivity): void {
-  assert.ok(validEvent({ version: 1, id: 1, event: { type: "activity", activity: event } }), "Actual native activity must satisfy the Rust-owned wire schema");
   events.push(event);
 }
 

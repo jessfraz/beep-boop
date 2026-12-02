@@ -174,6 +174,17 @@ export class WorkflowProgress {
     this.reconciles = reconciles;
     this.prepareReceipts = prepare;
   }
+  async ownsRecoveryIn(tx: Tx, task: TaskRecord, input: { id: string; content: string }): Promise<boolean> {
+    const run = (await tx.doc(Runs, task.id, null)).run;
+    if (!run?.active || !run.recovery) return false;
+    const saved = await tx.task(run.recovery.task);
+    if (saved?.kind !== "agent.workflow_progress_recovery" || saved.conversationId.toString() !== task.conversation_id) return false;
+    const value = saved.input;
+    if (!value || typeof value !== "object" || Array.isArray(value) || value.id !== task.id) return false;
+    const recovery = value.recovery;
+    return !!recovery && typeof recovery === "object" && !Array.isArray(recovery) && recovery.kind === "continue" &&
+      recovery.identity === run.recovery.identity && recovery.input_id === input.id && recovery.content === input.content;
+  }
   async ownsLegacy(task: TaskRecord): Promise<boolean> {
     const run = (await this.session.snapshot(Runs, task.id, BACKGROUND_CONTEXT))?.run;
     return run != null && run.active && run.conversation_id === task.conversation_id &&
@@ -307,12 +318,14 @@ export class WorkflowProgress {
       const task = await this.tasks.findIn(tx, id), conversationId = nativeConversation(run.conversation_id);
       const live = await tx.doc(LiveDoc, conversationId), inbox = await tx.doc(InboxDoc, conversationId);
       const native = run.input_id === null ? undefined : await tx.submissionByRequest(conversationId, run.input_id);
+      const codex = run.input_id === null ? null : await this.tasks.codex?.turnIn(tx, id, run.input_id);
+      const completed = codex?.status === "completed" ? codex.turn_id : native?.type === "input" && native.status === "done" ? native.id.toString() : null;
       const failureInputs = live.runFailure === undefined ? [] : await Promise.all(live.runFailure.inputs.map(input => tx.submission(input)));
       const entries = await tx.scanEntries({ conversationId, order: "descending", ...(run.latest_entry === null ? {} : { minEntryId: run.latest_entry }) }, 16);
       const aggregate = await tx.doc(Jobs, run.job_id, null); aggregate.checked_at = observedAt;
-      const busy = live.run !== undefined || inbox.items.some(item => item.mode !== "write");
+      const busy = this.tasks.codex?.running(id) === true || live.run !== undefined || inbox.items.some(item => item.mode !== "write");
       if (task !== undefined && task.state.state === "resolved" && !busy && await this.tasks.canReleaseIn(tx, id) &&
-          (native?.type === "input" && native.status === "done" || run.input_id !== null && native?.status === "unanswered" &&
+          (completed != null || run.input_id !== null && native?.status === "unanswered" &&
             await this.reconciles?.(tx, id, conversationId, run.input_id) === true)) {
         aggregate.pending--; if (run.status === "overdue") aggregate.overdue--; if (run.status === "unavailable") aggregate.unavailable--;
         run.active = false; clearIncident(aggregate); await this.scheduleIn(tx, run, observedAt); return;
@@ -343,7 +356,7 @@ export class WorkflowProgress {
         if (wait > observedAt) { await this.scheduleIn(tx, run, wait); return; }
         // The ordinary follow-up becomes eligible at next_check. Give it the
         // normal progress window before treating a missed dispatch as stalled.
-        if (live.runFailure === undefined && native?.type === "input" && native.status === "done") {
+        if (live.runFailure === undefined && completed != null) {
           deadline = Math.max(deadline, wait + timeout(run));
         }
       }
@@ -361,7 +374,7 @@ export class WorkflowProgress {
         : live.runFailure !== undefined ? `Its native input is unanswered (${live.runFailure.reason})` +
           (live.runFailure.detail === undefined ? "" : ": " + live.runFailure.detail.slice(0, 320))
         : busy ? "Its native work has made no verified progress before its deadline"
-        : task.pending.length > 0 || native === undefined ? "Its admitted input has not completed dispatch"
+        : task.pending.length > 0 || native === undefined && !codex ? "Its admitted input has not completed dispatch"
         : task.state.state === "waiting" ? "Its waiting state has no future recovery check"
         : "Its native turn ended without verified task resolution";
       aggregate.blocker = run.blocker;
@@ -378,12 +391,12 @@ export class WorkflowProgress {
             ["interrupted", "restart_limit", "faulted", "orphaned"].includes(live.runFailure.reason)) {
           recovery = { kind: "resume", identity: "native:" + originalFailure.id };
         } else if (task.pending[0] !== undefined) recovery = { kind: "wake", identity: "pending:" + task.pending[0].id };
-        else if (native?.type === "input" && native.status === "done") {
-          const identity = Number.isFinite(wait) ? "wait:" + wait : "completed:" + native.id;
+        else if (completed != null) {
+          const identity = Number.isFinite(wait) ? "wait:" + wait : "completed:" + completed;
           recovery = { kind: "continue", identity, fingerprint: run.fingerprint, input_id: "workflow-reconcile:" + id + ":" + identity,
             content: "This owned workflow reached its recorded progress deadline without verified resolution. " +
               "Inspect its exact retained input, completed tool receipts and current provider evidence. Continue only unfinished authorized work; never repeat uncertain effects. " +
-              "Preserve user decisions and future waiting checks. Use record_task with verified evidence and the actual resolved or waiting state before finishing." };
+              "Preserve user decisions and future waiting checks. Conclude with the verified evidence and actual state in the requested structured outcome." };
         }
       }
       if (recovery !== undefined && run.recovery?.identity !== recovery.identity) {

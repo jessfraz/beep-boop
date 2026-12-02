@@ -105,6 +105,35 @@ test("host progress advances before waiting for the next host's paged inventory"
   } finally { release(); await pending?.catch(() => {}); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("missing chats on other hosts are retained before a saved chat refresh", async (t) => {
+  for (const previous of [coordinator, laptop]) await t.test(`saved on ${previous.name}`, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "agent-import-missing-first-")), app = await open(directory);
+    const saved = thread("saved"), changed = { ...saved, version: "native-v2" }, missing = thread("missing", true);
+    try {
+      await app.run((_host, request) => request.type === "list"
+        ? { type: "list", threads: request.archived ? [] : [saved], next_cursor: null }
+        : page(saved, [item("original")]), [previous]);
+      const reads: string[] = [];
+      const result = await app.run(async (host, request) => {
+        if (request.type === "list") {
+          const source = host === coordinator.host_id ? changed : missing;
+          return { type: "list", threads: source.archived === request.archived ? [source] : [], next_cursor: null };
+        }
+        if (request.type !== "read") throw new Error("No media in this fixture");
+        reads.push(request.thread_id);
+        if (request.thread_id === missing.id) return page(missing, [item("new")]);
+        assert.equal((await app.histories.checkpoint(missing.id, laptop.host_id))?.complete, true);
+        return page(changed, [item("original"), item("update")]);
+      }, [coordinator, laptop]);
+      assert.deepEqual(reads, [missing.id, changed.id]);
+      assert.equal(result.phase, "complete");
+      assert.equal(result.threads_seen, 2);
+      assert.equal(result.threads_imported, 2);
+      assert.equal((await originals(app, changed.id)).entries.length, 2);
+    } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+  });
+});
+
 test("large thread progress publishes committed page counters before that thread finishes", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-import-live-progress-")), app = await open(directory);
   const source = thread("large-thread");
@@ -464,12 +493,13 @@ test("failure drains the owned initial host call before request cleanup and rest
   const effects = new Set<Promise<void>>(), owners: number[] = [];
   const sourceCall = native(async (_host, request) => {
     if (request.type === "list") {
-      if (request.archived && closed) failedSourceFinished();
       return { type: "list", threads: request.archived ? [] : [source], next_cursor: null };
     }
     if (request.type !== "read") throw new Error("No media in this fixture");
     if (request.cursor === "unread-page") return page(source, [item("committed-during-index")], "tail-page");
-    assert.equal(request.cursor, "tail-page"); sourceEntered(); await sourceGate; return page(source, [item("uncommitted-tail")]);
+    assert.equal(request.cursor, "tail-page"); sourceEntered(); await sourceGate;
+    if (closed) failedSourceFinished();
+    return page(source, [item("uncommitted-tail")]);
   });
   const requests = new HostRequests((owner, callId, command) => {
     owners.push(owner); if (ownerFinished) callsAfterFinish += 1;

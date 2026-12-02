@@ -8,9 +8,8 @@ import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { watchMainNotices } from "../src/main_observation.js";
 import { history, transcript } from "../src/transcript.js";
-import { annotateTranscript, readTranscriptVisibility, TranscriptVisibility } from "../src/transcript_visibility.js";
+import { annotateTranscript, readTranscriptVisibility } from "../src/transcript_visibility.js";
 
 async function open(directory: string) {
   return Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
@@ -85,25 +84,4 @@ test("annotation validation is atomic, conversation-scoped and respects native f
     assert.equal(visible(await history(root, null, session)).length, 2, "A fork's classification must not hide its parent's original");
     assert.equal(visible(await history(other, null, session)).length, 1);
   } finally { await session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("live notice projection honors the same native classification while leaving useful same-text notices visible", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-transcript-live-")), session = await open(directory);
-  let stop = () => {};
-  try {
-    const root = await session.root(BACKGROUND_CONTEXT), live: string[] = [];
-    stop = await watchMainNotices(session, root, (event) => { if (event.type === "message") live.push(event.message.entry_id); });
-    const saved = await session.commit(async (tx) => {
-      const internal = await tx.appendEntry(root.id, { kind: "agent.user_notice", model: [fauxAssistantMessage("Same native text")] });
-      const useful = await tx.appendEntry(root.id, { kind: "agent.user_notice", model: [fauxAssistantMessage("Same native text")] });
-      (await tx.doc(TranscriptVisibility, root.id)).entries[internal.id.toString()] = "internal_receipt";
-      return { internal, useful };
-    }, BACKGROUND_CONTEXT);
-    assert.deepEqual(live, [saved.useful.id.toString()]);
-    assert.deepEqual(visible(await history(root, null, session)).map((message) => message.entry_id), live);
-    stop();
-    await annotateTranscript(session, root, [{ entry_id: saved.internal.id.toString(), classification: "visible" }]);
-    assert.equal(visible(await history(root, null, session)).length, 2);
-    assert.deepEqual(live, [saved.useful.id.toString()], "Changing visibility never replays an old notice as a new live alert");
-  } finally { stop(); await session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });

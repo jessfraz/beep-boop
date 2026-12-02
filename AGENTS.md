@@ -1,7 +1,7 @@
 # Working on Beep Boop
 
-Keep the application small and use upstream Pi for model and conversation
-machinery. Rust owns application types; generate TypeScript protocol bindings.
+Keep the source service small. Codex owns native chats and worker turns.
+Pi Durable owns the coordinator's source ledger and timers. Rust owns application types; generate TypeScript protocol bindings.
 Use explicit state and ownership transitions, with errors instead of panics.
 
 Use Nix for development. Run formatting, Clippy and relevant behavioral tests.

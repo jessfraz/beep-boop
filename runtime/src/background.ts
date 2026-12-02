@@ -48,6 +48,7 @@ export type BackgroundCallbacks = {
   refreshSources(signal: AbortSignal): Promise<void>;
   triageSources(signal: AbortSignal): Promise<void>;
   collectResources(signal: AbortSignal): Promise<void>;
+  deliverNotices?(signal: AbortSignal): Promise<void>;
   indexHistory(signal: AbortSignal): Promise<void>;
   jobActor?(job: ScheduledJob): Promise<string | undefined>;
   runJob(occurrence: ScheduledOccurrence, signal: AbortSignal, actorId: string): Promise<void>;
@@ -180,6 +181,7 @@ export class BackgroundScheduler {
               case "sources": await callbacks.refreshSources(runtime.signal); break;
               case "source_triage": await callbacks.triageSources(runtime.signal); break;
               case "resources": await callbacks.collectResources(runtime.signal); break;
+              case "notices": await callbacks.deliverNotices?.(runtime.signal); break;
               case "history": await callbacks.indexHistory(runtime.signal); break;
               case "job":
               case "manual_job": {
@@ -395,8 +397,9 @@ export class BackgroundScheduler {
     const old = await this.session.commit(async (tx) => {
       const state = await tx.doc(State), retired: NativeTaskId<null>[] = [];
       const names: Extract<BackgroundTriggerKey, { type: "builtin" }>["name"][] = ["sources", "source_triage", "resources", "history"];
+      if (this.callbacks.deliverNotices) names.push("notices");
       for (const name of names) {
-        const seconds = name === "resources" ? 300 : settings.poll_interval_seconds;
+        const seconds = name === "history" ? 3600 : name === "resources" ? 300 : settings.poll_interval_seconds;
         // Both source callbacks own --no-sources semantics. The judgment timer
         // also resumes admitted work and due checks when polling cannot finish.
         const replaced = await this.replaceIn(tx, state, { type: "builtin", name }, JSON.stringify([seconds, settings.sources]),
@@ -600,15 +603,16 @@ export class BackgroundScheduler {
     let output: string | null = null;
     if (actor !== undefined) {
       const conversation = await this.tasks.conversation(actor.conversation_id);
-      const answer = await this.session.commit(async (tx) => {
+      output = await this.session.commit(async tx => {
+        const turn = await this.tasks.codex?.turnIn(tx, actor.id, reference.request_id);
+        if (turn?.status === "completed") return turn.summary;
         const submission = await tx.submissionByRequest(conversation.id, reference.request_id);
-        return submission?.type === "input" && submission.status === "done" ? tx.entry(submission.answer) : undefined;
+        if (submission?.type !== "input" || submission.status !== "done") return null;
+        const answer = await tx.entry(submission.answer);
+        return answer?.model?.flatMap(message => message.role !== "assistant" ? [] :
+          typeof message.content === "string" ? [message.content] :
+            message.content.flatMap(part => part.type === "text" ? [part.text] : [])).join("\n") ?? null;
       }, BACKGROUND_CONTEXT);
-      if (answer !== undefined) {
-        output = answer.model?.flatMap((message) => message.role !== "assistant" ? []
-          : typeof message.content === "string" ? [message.content]
-            : message.content.flatMap((part) => part.type === "text" ? [part.text] : [])).join("\n") ?? null;
-      }
     }
     const characters = output === null ? [] : Array.from(output);
     const last_run: JobExecution = { schedule_id: reference.schedule_id, scheduled_at: reference.scheduled_at,
@@ -711,11 +715,11 @@ export class BackgroundScheduler {
         if (interrupted && conversation !== undefined) {
           const recoveryId = "scheduled-recovery:" + original.id;
           const recovery = await this.session.commit(tx => tx.submissionByRequest(conversation.id, recoveryId), BACKGROUND_CONTEXT);
-          if (recovery === undefined && !actor.pending.some(input => input.id === recoveryId)) await this.tasks.enqueue(actor.id,
+          if (recovery === undefined && !actor.pending.some(input => input.id === recoveryId)) await this.tasks.enqueueNative(actor.id, { id: recoveryId, content:
             `Continue the unanswered scheduled input ${JSON.stringify(reference.request_id)} after an explicit retry. ` +
             "Its original input and completed tool results remain in this conversation. Inspect prior outcomes and effects before continuing unfinished work; never repeat an uncertain effect. " +
             "Before finishing, use record_task with " + `reconciles_input=${JSON.stringify(reference.request_id)}, a verified summary, and the actual task state.`,
-            recoveryId, undefined, "follow_up");
+            mode: "follow_up" });
         }
         const retired = await this.session.commit(async tx => {
           const current = await tx.doc(State), target = current.lanes.find(item => item.id === JSON.stringify(["job", id]));

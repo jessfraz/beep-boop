@@ -1,5 +1,4 @@
 use std::{
-    collections::HashSet,
     fs,
     future::{Future, pending},
     io,
@@ -12,7 +11,6 @@ use crate::{
     broker::Broker,
     host::effects::{Admission, Capacity, HostEffects},
     protocol::{CoordinatorBootstrap, RuntimeCommand, RuntimeEventKind},
-    runtime::lifecycle::RequestLifecycle,
 };
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
@@ -143,14 +141,7 @@ async fn serve_with_transport(
     let background = bootstrap
         .as_ref()
         .and_then(|value| value.background.clone());
-    let apns = bootstrap
-        .as_ref()
-        .and_then(|value| value.node.as_ref())
-        .and_then(|node| node.launch.config.as_deref())
-        .map(|path| crate::config::load(Some(Path::new(path))))
-        .transpose()?
-        .and_then(|config| config.apns);
-    let owner = Runtime::start_with_notifications(script, state, apns.as_ref())?;
+    let owner = Runtime::start(script, state)?;
     let broker = match Broker::with_tailscale(bootstrap.as_ref(), state, daemon.clone()) {
         Ok(broker) => Arc::new(broker),
         Err(error) => {
@@ -324,128 +315,53 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
         frame = reader.next_frame() => frame?.context("Client sent no command")?,
         _ = runtime.stopping() => return Ok(()),
     };
-    let mut command: RuntimeCommand =
+    let command: RuntimeCommand =
         serde_json::from_slice(&initial).context("Client sent an invalid command")?;
-    let attachment = match &command {
-        RuntimeCommand::Attachment { request } => Some((request.clone(), false)),
-        RuntimeCommand::Native {
-            request: crate::native::NativeRequest::Attachment { request },
-        } => Some((request.clone(), true)),
-        _ => None,
-    };
-    if let Some((mut request, native)) = attachment {
-        // One authenticated owner transfers a file sequentially, without a
-        // new socket or a live main-conversation observer for every chunk.
-        loop {
-            let mut call = runtime
-                .request(RuntimeCommand::Attachment { request })
-                .await?;
-            let mut completed = false;
-            while let Some(event) = call.events.recv().await {
-                let done = matches!(event, RuntimeEventKind::Done);
-                if native {
-                    if let Some(event) = crate::native::project(&event) {
-                        write_client_frame(&mut writer, &event, &runtime).await?;
-                    }
-                } else {
-                    write_client_frame(&mut writer, &event, &runtime).await?;
-                }
-                if done {
-                    completed = true;
-                    break;
-                }
-            }
-            anyhow::ensure!(completed, "Attachment transfer ended without completion");
-            let Some(frame) = (tokio::select! {
-                frame = tokio::time::timeout(std::time::Duration::from_secs(60), reader.next_frame()) => frame??,
-                _ = runtime.stopping() => return Ok(()),
-            }) else {
-                return Ok(());
-            };
-            request = match serde_json::from_slice::<RuntimeCommand>(&frame)? {
-                RuntimeCommand::Attachment { request } if !native => request,
-                RuntimeCommand::Native {
-                    request: crate::native::NativeRequest::Attachment { request },
-                } if native => request,
-                next if matches!(&next, RuntimeCommand::Native { .. }) == native => {
-                    command = next;
-                    break;
-                }
-                _ => anyhow::bail!("An attachment connection must preserve its protocol envelope"),
-            };
-        }
-    }
-    let native = matches!(command, RuntimeCommand::Native { .. });
-    // Older native clients use a closed event enum. Their observation stream
-    // keeps its original wire until the client explicitly requests coverage.
-    let native_sources = matches!(
-        &command,
-        RuntimeCommand::Native {
-            request: crate::native::NativeRequest::Observe {
-                source_status: Some(true),
-                ..
-            }
-        }
-    );
-    let command = match command {
-        RuntimeCommand::Native { request } => {
-            match crate::native::prepare(request).unwrap_or_else(|error| {
-                crate::native::Operation::Local(crate::native::NativeEvent::Failure {
-                    message: error.to_string(),
-                    code: Some(crate::protocol::ErrorCode::InvalidRequest),
-                })
-            }) {
-                crate::native::Operation::Runtime(command) => *command,
-                crate::native::Operation::Local(event) => {
-                    write_client_frame(&mut writer, &event, &runtime).await?;
-                    write_client_frame(&mut writer, &crate::native::NativeEvent::Done, &runtime)
-                        .await?;
-                    return Ok(());
-                }
-            }
-        }
-        command => command,
-    };
     if let RuntimeCommand::ConnectWorker { node } = command {
         return broker.worker(reader, writer, &runtime, node).await;
     }
-    if matches!(command, RuntimeCommand::Watch) {
-        let mut notices = runtime.subscribe();
-        loop {
-            tokio::select! {
-                notice = notices.recv() => match notice {
-                    Ok(notice) => write_client_frame(&mut writer, &notice.event, &runtime).await?,
-                    Err(_) => anyhow::bail!("Live updates were interrupted; saved task updates remain available"),
-                },
-                _ = runtime.stopped() => anyhow::bail!("Coordinator stopped; saved updates remain available"),
-                _ = runtime.stopping() => return Ok(()),
-                input = reader.next_frame() => {
-                    ensure!(input?.is_none(), "A live-update subscriber cannot submit another command");
-                    return Ok(());
-                }
-            }
-        }
-    }
-    let lifecycle = RequestLifecycle::for_command(&command)
-        .context("Control commands require their active chat or login connection")?;
+    let login = matches!(command, RuntimeCommand::Login);
+    // The internal runtime protocol also carries service controls and retained
+    // ledger operations. Only source, job, and administration requests enter
+    // from Unix, SSH, or authenticated tailnet clients.
     ensure!(
-        !lifecycle.is_service_owned(),
-        "Coordinator metadata is owned by its local service"
+        matches!(
+            command,
+            RuntimeCommand::Login
+                | RuntimeCommand::Status
+                | RuntimeCommand::Logout
+                | RuntimeCommand::Usage { .. }
+                | RuntimeCommand::SourceStates
+                | RuntimeCommand::SourceDiagnostics
+                | RuntimeCommand::IngestSource { .. }
+                | RuntimeCommand::TriageSources { .. }
+                | RuntimeCommand::ListNotices { .. }
+                | RuntimeCommand::CodexThreads { .. }
+                | RuntimeCommand::BindCodexThread { .. }
+                | RuntimeCommand::Environment { .. }
+                | RuntimeCommand::SyncJobs { .. }
+                | RuntimeCommand::JobStatus
+                | RuntimeCommand::ListJobs
+                | RuntimeCommand::ReadJob { .. }
+                | RuntimeCommand::RetryJob { .. }
+                | RuntimeCommand::RunJob { .. }
+                | RuntimeCommand::ListResources
+                | RuntimeCommand::CollectResources { .. }
+                | RuntimeCommand::ListTasks
+                | RuntimeCommand::SearchTasks { .. }
+                | RuntimeCommand::ReadTask { .. }
+                | RuntimeCommand::RevokeAllocation { .. }
+                | RuntimeCommand::ReconcileLegacyWorker { .. }
+                | RuntimeCommand::ImportCodex { .. }
+                | RuntimeCommand::ImportStatus
+                | RuntimeCommand::RetryHistoryIndex
+                | RuntimeCommand::SearchHistory { .. }
+        ),
+        "Unsupported coordinator client command"
     );
-    if native && lifecycle.is_view() {
-        write_client_frame(
-            &mut writer,
-            &crate::native::NativeEvent::Commands {
-                commands: crate::native::commands(),
-            },
-            &runtime,
-        )
-        .await?;
-    }
     let mut call = runtime.request(command).await?;
     let mut input_closed = false;
     let mut output_closed = false;
-    let mut host_calls = HashSet::new();
     let mut effects = HostEffects::new(Capacity::Unbounded);
     let result: Result<()> = async {
         loop {
@@ -458,38 +374,22 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
                 event = call.events.recv() => {
                     let event = event.context("Coordinator closed before completing the request")?;
                     if let RuntimeEventKind::HostCall { call_id, command } = &event {
-                        // The named node service owns browser connections and capability checks.
-                        if !lifecycle.delegates_host_call(command) {
-                            let broker = broker.clone(); let command = (**command).clone(); let call_id = call_id.clone();
-                            if let Admission::Rejected(reply) = effects.spawn(call_id, |cancelled| async move {
-                                broker.execute_cancelled(command, cancelled).await
-                            })? {
-                                runtime.reply(call.request_id, reply.call_id, reply.result).await?;
-                            }
-                            continue;
+                        let broker = broker.clone();
+                        let command = (**command).clone();
+                        let call_id = call_id.clone();
+                        if let Admission::Rejected(reply) = effects.spawn(call_id, |cancelled| async move {
+                            broker.execute_cancelled(command, cancelled).await
+                        })? {
+                            runtime.reply(call.request_id, reply.call_id, reply.result).await?;
                         }
-                        if input_closed {
-                            runtime.reply(call.request_id, call_id.clone(), disconnected()).await?;
-                            continue;
-                        }
-                        host_calls.insert(call_id.clone());
+                        continue;
                     }
-                    if let RuntimeEventKind::HostCancel { call_id } = &event
-                        && effects.cancel(call_id) {
+                    if let RuntimeEventKind::HostCancel { call_id } = &event {
+                        effects.cancel(call_id);
                         continue;
                     }
                     let done = matches!(event, RuntimeEventKind::Done);
-                    if native && !native_sources && matches!(event, RuntimeEventKind::Sources { .. }) {
-                        continue;
-                    }
-                    let written = if native {
-                        match crate::native::project(&event) {
-                            Some(event) if !output_closed => write_client_frame(&mut writer, &event, &runtime).await,
-                            _ => Ok(()),
-                        }
-                    } else if !output_closed { write_client_frame(&mut writer, &event, &runtime).await } else { Ok(()) };
-                    if let Err(error) = written {
-                        if lifecycle.is_worker() || lifecycle.is_view() { return Err(error); }
+                    if !output_closed && write_client_frame(&mut writer, &event, &runtime).await.is_err() {
                         input_closed = true;
                         output_closed = true;
                     }
@@ -497,42 +397,22 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
                 }
                 frame = reader.next_frame(), if !input_closed => {
                     let bytes = match frame {
-                        Ok(bytes) => bytes,
-                        Err(_) if !lifecycle.is_worker() && !lifecycle.is_view() => {
-                            // A dropped CLI does not revoke work it already
-                            // admitted. Keep the effect owner alive through its
-                            // real result, as with EOF or a failed output write.
+                        Ok(Some(bytes)) => bytes,
+                        Ok(None) => { input_closed = true; continue; }
+                        Err(_) => {
+                            // The coordinator owns admitted effects across client disconnects.
                             input_closed = true;
                             output_closed = true;
                             continue;
                         }
-                        Err(error) => return Err(error),
                     };
-                    let Some(bytes) = bytes else {
-                        if lifecycle.is_view() { return Ok(()); }
-                        input_closed = true;
-                        if lifecycle.allows(&RuntimeCommand::DetachWorker) {
-                            runtime.worker_control(call.request_id, lifecycle.disconnect_command().context("Missing worker detach control")?).await?;
+                    let control: RuntimeCommand = serde_json::from_slice(&bytes)
+                        .context("Invalid coordinator control")?;
+                    match control {
+                        RuntimeCommand::OAuthCallback { target } if login => {
+                            runtime.callback(call.request_id, target).await?;
                         }
-                        for call_id in host_calls.drain() {
-                            runtime.reply(call.request_id, call_id, disconnected()).await?;
-                        }
-                        continue;
-                    };
-                    let reply: RuntimeCommand = serde_json::from_slice(&bytes)
-                        .context("Execution client sent an invalid host reply")?;
-                    match reply {
-                        RuntimeCommand::HostReply { call_id, result } => {
-                            ensure!(host_calls.remove(&call_id), "Client replied to an unknown host call");
-                            runtime.reply(call.request_id, call_id, result).await?;
-                        }
-                        command if lifecycle.allows(&command) => {
-                            match command {
-                                RuntimeCommand::OAuthCallback { target } => runtime.callback(call.request_id, target).await?,
-                                command => runtime.worker_control(call.request_id, command).await?,
-                            }
-                        }
-                        _ => anyhow::bail!("An active client may only reply to its host calls"),
+                        _ => anyhow::bail!("Unexpected control on a coordinator client connection"),
                     }
                 }
             }
@@ -553,13 +433,6 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
     }
     runtime.detach(call.request_id).await;
     result.and(drained)
-}
-
-fn disconnected() -> crate::protocol::HostResult {
-    crate::protocol::HostResult::Failed {
-        delivery: Some(crate::protocol::HostDelivery::OutcomeUncertain),
-        message: "The execution client disconnected; no command ran on a fallback host.".into(),
-    }
 }
 
 struct SocketOwner {
@@ -615,7 +488,7 @@ mod reset_tests;
 mod tests {
     mod ownership;
     mod startup;
-    use crate::protocol::{AuthStatus, HostResult, InputMode, RuntimeCommand, RuntimeEventKind};
+    use crate::protocol::{AuthStatus, HostResult, RuntimeCommand, RuntimeEventKind};
     use crate::runtime::{FrameReader, Runtime, ShutdownSignal};
     use crate::service::{
         SOCKET_NAME, ShutdownReason, SocketOwner, authenticated, connect, serve_until, write_frame,
@@ -655,26 +528,9 @@ mod tests {
           } else setTimeout(complete,60);
         } else if(typeof command.target==='string') {
           publish('callback.json',JSON.stringify({id,target:command.target}));
-        } else if(command.type==='run_task'&&command.interactive) {
-          emit(id,{type:'task_ready',conversation_id:'persisted-task',title:'Interactive fixture'});
-          emit(id,{type:'worker_idle'});
-        } else if(command.type==='chat') {
-          emit(id,{type:'notice',task_id:null,text:'Chat ready'});
-        } else if(command.type==='observe_main') {
-          emit(id,{type:'sources',sources:[{source:{provider:'google',account:'mail-primary'},checkpoint:null,
-            coverage:{status:'unavailable',message:'Provider read failed'},checked_at:1}]});
-          emit(id,{type:'worker_idle'}); emit(id,{type:'done'});
-        } else if(command.type==='submit_input') {
-          publish('input-'+command.input_id+'.json',JSON.stringify({id,input:command.input,mode:command.mode}));
-          emit(id,{type:'input_accepted',input_id:command.input_id});
-        } else if(command.type==='interrupt') {
-          finish(id);
-        } else if(command.type==='worker_input') {
-          publish('worker-input.json',JSON.stringify({id,input:command.input}));
-          emit(id,{type:'answer',conversation_id:'persisted-task',text:command.input}); emit(id,{type:'worker_idle'});
-        } else if(command.type==='detach_worker') {
-          publish('worker-detached',String(id)); emit(id,{type:'done'});
-        } else if(command.type==='run_task'||command.type==='logout') {
+        } else if(command.type==='list_resources') {
+          emit(id,{type:'notice',task_id:null,text:'Resource lookup started'});
+        } else if(command.type==='logout') {
           emit(id,{type:'host_call',call_id:'11111111-1111-4111-8111-111111111111',command:{
             type:'exec',program:'node',args:['--eval','process.stdout.write("synthetic\\n")'],cwd:'/',timeout_seconds:60}});
         } else if(command.type==='host_reply') {
@@ -683,123 +539,6 @@ mod tests {
         else { finish(id); }
       });
     "#;
-
-    fn attached_command() -> RuntimeCommand {
-        RuntimeCommand::RunTask {
-            task_id: crate::protocol::TaskId::new(),
-            agent_id: None,
-            allocation_id: "fixture".into(),
-            binding: crate::protocol::WorkerRef {
-                host_id: "11111111-1111-4111-8111-111111111111".into(),
-                session_id: "fixture".into(),
-                window_id: "fixture".into(),
-                block_id: "fixture".into(),
-            },
-            instructions: String::new(),
-            model: crate::models::ModelSelection::default(),
-            cwd: "/".into(),
-            interactive: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn submitted_inputs_stay_on_their_active_chat_or_worker_connection() {
-        #[derive(serde::Deserialize)]
-        struct Submitted {
-            id: u32,
-            input: String,
-            mode: InputMode,
-        }
-        let service = Running::start().await;
-        let mut unscoped = service.client().await;
-        write_frame(
-            &mut unscoped,
-            &RuntimeCommand::SubmitInput {
-                origin: None,
-                attachments: None,
-                input_id: "unscoped".into(),
-                input: "Rejected".into(),
-                mode: InputMode::Steer,
-            },
-        )
-        .await
-        .unwrap();
-        let mut bytes = Vec::new();
-        unscoped.read_to_end(&mut bytes).await.unwrap();
-        assert!(bytes.is_empty());
-        assert!(
-            !service
-                .directory
-                .path()
-                .join("input-unscoped.json")
-                .exists()
-        );
-
-        let mut chat = service.client().await;
-        write_frame(
-            &mut chat,
-            &RuntimeCommand::Chat {
-                origin: None,
-                attachments: None,
-                input: "Start chat".into(),
-                input_id: None,
-                instructions: String::new(),
-                model: None,
-                origin_host_id: None,
-                cwd: "/".into(),
-                hosts: vec![],
-            },
-        )
-        .await
-        .unwrap();
-        let (read, mut write) = chat.into_split();
-        let mut chat = FrameReader::new(BufReader::new(read));
-        chat.next_frame().await.unwrap().unwrap();
-        for (input_id, mode) in [("steer", InputMode::Steer), ("queue", InputMode::FollowUp)] {
-            write_frame(
-                &mut write,
-                &RuntimeCommand::SubmitInput {
-                    origin: None,
-                    attachments: None,
-                    input_id: input_id.into(),
-                    input: input_id.into(),
-                    mode,
-                },
-            )
-            .await
-            .unwrap();
-            let event: RuntimeEventKind =
-                serde_json::from_slice(&chat.next_frame().await.unwrap().unwrap()).unwrap();
-            assert!(
-                matches!(event, RuntimeEventKind::InputAccepted { input_id: accepted, .. } if accepted == input_id)
-            );
-        }
-        let read = |name: &str| -> Submitted {
-            serde_json::from_slice(
-                &fs::read(service.directory.path().join(format!("input-{name}.json"))).unwrap(),
-            )
-            .unwrap()
-        };
-        let steer = read("steer");
-        let queue = read("queue");
-        assert_eq!(steer.id, queue.id);
-        assert_eq!(steer.input, "steer");
-        assert_eq!(steer.mode, InputMode::Steer);
-        assert_eq!(queue.mode, InputMode::FollowUp);
-        status(service.client().await).await;
-        write_frame(&mut write, &RuntimeCommand::Interrupt)
-            .await
-            .unwrap();
-        loop {
-            let event: RuntimeEventKind =
-                serde_json::from_slice(&chat.next_frame().await.unwrap().unwrap()).unwrap();
-            if matches!(event, RuntimeEventKind::Done) {
-                break;
-            }
-        }
-        drop((chat, write));
-        service.stop().await;
-    }
 
     struct Running {
         directory: tempfile::TempDir,
@@ -880,167 +619,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn source_coverage_reaches_opted_in_native_observers_and_raw_clients_only() {
-        use crate::native::{NativeEvent, NativeRequest};
-        let service = Running::start().await;
-        for source_status in [None, Some(false), Some(true)] {
-            let mut socket = service.client().await;
-            let command = RuntimeCommand::Native {
-                request: NativeRequest::Observe {
-                    input_ids: vec![],
-                    source_status,
-                },
-            };
-            write_frame(&mut socket, &command).await.unwrap();
-            let mut reader = FrameReader::new(BufReader::new(socket));
-            let mut sources = 0;
-            loop {
-                let bytes = timeout(Duration::from_secs(3), reader.next_frame())
-                    .await
-                    .unwrap()
-                    .unwrap()
-                    .unwrap();
-                match serde_json::from_slice::<NativeEvent>(&bytes).unwrap() {
-                    NativeEvent::Sources { sources: states } => {
-                        sources += 1;
-                        assert_eq!(states.len(), 1);
-                        assert!(matches!(
-                            states[0].coverage,
-                            crate::sources::SourceCoverage::Unavailable { .. }
-                        ));
-                    }
-                    NativeEvent::Done => break,
-                    NativeEvent::Commands { .. } | NativeEvent::Idle => {}
-                    event => panic!("Unexpected observation event: {event:?}"),
-                }
-            }
-            assert_eq!(sources, usize::from(source_status == Some(true)));
-        }
-        let mut socket = service.client().await;
-        write_frame(
-            &mut socket,
-            &RuntimeCommand::ObserveMain { input_ids: vec![] },
-        )
-        .await
-        .unwrap();
-        let mut reader = FrameReader::new(BufReader::new(socket));
-        let bytes = reader.next_frame().await.unwrap().unwrap();
-        assert!(matches!(
-            serde_json::from_slice::<RuntimeEventKind>(&bytes).unwrap(),
-            RuntimeEventKind::Sources { .. }
-        ));
-        drop(reader);
-        service.stop().await;
-    }
-
-    #[tokio::test]
-    async fn real_attachment_store_transfers_multiple_chunks_on_one_socket_and_reads_through_native_envelope()
-     {
-        use crate::attachments::{
-            ATTACHMENT_CHUNK_BYTES, AttachmentRequest, AttachmentResponse, upload_file,
-        };
-        use crate::native::{NativeEvent, NativeRequest};
-        use base64::{Engine, engine::general_purpose::STANDARD};
-        let directory = tempfile::tempdir().unwrap();
-        let script = std::env::var_os("AGENT_RUNTIME_PATH")
-            .map(PathBuf::from)
-            .unwrap_or_else(|| {
-                PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("runtime/dist/src/bridge.js")
-            });
-        let service = Running::start_script(directory, script, ShutdownReason::Requested).await;
-        let bytes = vec![b'a'; ATTACHMENT_CHUNK_BYTES as usize + 11];
-        let source = service.directory.path().join("upload.txt");
-        fs::write(&source, &bytes).unwrap();
-        let stream = service.client().await;
-        let (reader, writer) = stream.into_split();
-        let connection = Arc::new(tokio::sync::Mutex::new((
-            FrameReader::new(BufReader::new(reader)),
-            writer,
-        )));
-        let attachment = upload_file(&source, |request| {
-            let connection = connection.clone();
-            async move {
-                let mut connection = connection.lock().await;
-                let (reader, writer) = &mut *connection;
-                write_frame(writer, &RuntimeCommand::Attachment { request }).await?;
-                let mut response = None;
-                loop {
-                    let frame = reader.next_frame().await?.unwrap();
-                    match serde_json::from_slice::<RuntimeEventKind>(&frame)? {
-                        RuntimeEventKind::Attachment { response: received } => {
-                            response = Some(received)
-                        }
-                        RuntimeEventKind::Done => {
-                            return response
-                                .ok_or_else(|| anyhow::anyhow!("Missing attachment response"));
-                        }
-                        RuntimeEventKind::Failure { message, .. } => anyhow::bail!(message),
-                        _ => anyhow::bail!("Unexpected transfer event"),
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(attachment.size_bytes as usize, bytes.len());
-        drop(connection);
-        let mut native = service.client().await;
-        write_frame(
-            &mut native,
-            &RuntimeCommand::Native {
-                request: NativeRequest::Attachment {
-                    request: AttachmentRequest::Download {
-                        id: attachment.id,
-                        offset: ATTACHMENT_CHUNK_BYTES,
-                        limit: 32,
-                    },
-                },
-            },
-        )
-        .await
-        .unwrap();
-        let (native_read, mut native_write) = native.into_split();
-        let mut reader = FrameReader::new(BufReader::new(native_read));
-        let event: NativeEvent =
-            serde_json::from_slice(&reader.next_frame().await.unwrap().unwrap()).unwrap();
-        assert!(
-            matches!(event, NativeEvent::Attachment { response: AttachmentResponse::Download { data_base64, next_offset: None } } if STANDARD.decode(&data_base64).unwrap() == bytes[ATTACHMENT_CHUNK_BYTES as usize..])
-        );
-        assert!(matches!(
-            serde_json::from_slice::<NativeEvent>(&reader.next_frame().await.unwrap().unwrap())
-                .unwrap(),
-            NativeEvent::Done
-        ));
-        write_frame(
-            &mut native_write,
-            &RuntimeCommand::Native {
-                request: NativeRequest::Submit {
-                    origin: None,
-                    input_id: uuid::Uuid::new_v4().to_string(),
-                    text: "/help".into(),
-                    mode: InputMode::Steer,
-                    attachments: None,
-                },
-            },
-        )
-        .await
-        .unwrap();
-        assert!(matches!(
-            serde_json::from_slice::<NativeEvent>(&reader.next_frame().await.unwrap().unwrap())
-                .unwrap(),
-            NativeEvent::Notice { .. }
-        ));
-        assert!(matches!(
-            serde_json::from_slice::<NativeEvent>(&reader.next_frame().await.unwrap().unwrap())
-                .unwrap(),
-            NativeEvent::Done
-        ));
-        drop(reader);
-        drop(native_write);
-        service.stop().await;
-    }
-
-    #[tokio::test]
     async fn signal_shutdown_records_exact_intent_before_stopping_active_requests() {
         #[derive(serde::Deserialize)]
         #[serde(tag = "event", rename_all = "snake_case")]
@@ -1077,22 +655,9 @@ mod tests {
         for signal in [ShutdownSignal::Sigint, ShutdownSignal::Sigterm] {
             let service = Running::start_with_shutdown(ShutdownReason::Signal(signal)).await;
             let mut client = service.client().await;
-            write_frame(
-                &mut client,
-                &RuntimeCommand::Chat {
-                    origin: None,
-                    attachments: None,
-                    input: "Keep this synthetic request active".into(),
-                    input_id: None,
-                    instructions: String::new(),
-                    model: None,
-                    origin_host_id: None,
-                    cwd: "/".into(),
-                    hosts: vec![],
-                },
-            )
-            .await
-            .unwrap();
+            write_frame(&mut client, &RuntimeCommand::ListResources)
+                .await
+                .unwrap();
             let mut client = FrameReader::new(BufReader::new(client));
             let event: RuntimeEventKind =
                 serde_json::from_slice(&client.next_frame().await.unwrap().unwrap()).unwrap();
@@ -1251,259 +816,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn interactive_input_and_eof_stay_on_the_attached_request_and_release_it() {
-        let service = Running::start().await;
-        let mut client = service.client().await;
-        let mut command = attached_command();
-        if let RuntimeCommand::RunTask { interactive, .. } = &mut command {
-            *interactive = Some(true);
-        }
-        write_frame(&mut client, &command).await.unwrap();
-        let (reader, mut writer) = client.into_split();
-        let mut reader = FrameReader::new(BufReader::new(reader));
-        let ready: RuntimeEventKind =
-            serde_json::from_slice(&reader.next_frame().await.unwrap().unwrap()).unwrap();
-        assert!(
-            matches!(ready, RuntimeEventKind::TaskReady { conversation_id, .. } if conversation_id == "persisted-task")
-        );
-        reader.next_frame().await.unwrap().unwrap();
-        write_frame(
-            &mut writer,
-            &RuntimeCommand::WorkerInput {
-                attachments: None,
-                input_id: "input-one".into(),
-                input: "A reply in the existing tab".into(),
-            },
-        )
-        .await
-        .unwrap();
-        let answer: RuntimeEventKind =
-            serde_json::from_slice(&reader.next_frame().await.unwrap().unwrap()).unwrap();
-        assert!(
-            matches!(answer, RuntimeEventKind::Answer { conversation_id, text, .. } if conversation_id == "persisted-task" && text == "A reply in the existing tab")
-        );
-        reader.next_frame().await.unwrap().unwrap();
-        writer.shutdown().await.unwrap();
-        let done = timeout(Duration::from_secs(1), reader.next_frame())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(matches!(
-            serde_json::from_slice::<RuntimeEventKind>(&done).unwrap(),
-            RuntimeEventKind::Done
-        ));
-        #[derive(serde::Deserialize)]
-        struct Input {
-            id: u32,
-            input: String,
-        }
-        let admitted: Input =
-            serde_json::from_slice(&fs::read(service.wait_for("worker-input.json").await).unwrap())
-                .unwrap();
-        assert_eq!(admitted.input, "A reply in the existing tab");
-        assert_eq!(
-            fs::read_to_string(service.wait_for("worker-detached").await).unwrap(),
-            admitted.id.to_string()
-        );
-        status(service.client().await).await;
-        drop((reader, writer));
-        service.stop().await;
-    }
-
-    #[tokio::test]
-    async fn attached_browser_requests_use_the_registered_host_and_keep_ordinary_calls() {
-        use crate::browser::{BrowserAction, BrowserRequest, BrowserResponse, BrowserUserTab};
-        use crate::protocol::HostCommand;
-
-        let directory = tempfile::tempdir().unwrap();
-        let script = directory.path().join("browser-routing.mjs");
-        fs::write(&script, r#"
-          import {createInterface} from 'node:readline';
-          import {readFileSync,writeFileSync} from 'node:fs';
-          import {join} from 'node:path';
-          const emit=(id,event)=>process.stdout.write(JSON.stringify({version:1,id,event})+'\n');
-          const calls=new Map();
-          function next(id) {
-            const call=calls.get(id);
-            if(call.results.length===call.commands.length) {
-              writeFileSync(join(process.argv[2],'browser-replies.json'),JSON.stringify(call.results));
-              calls.delete(id);emit(id,{type:'done'});return;
-            }
-            emit(id,{type:'host_call',call_id:'step-'+call.results.length,command:call.commands[call.results.length]});
-          }
-          createInterface({input:process.stdin}).on('line',line=>{
-            const {id,command}=JSON.parse(line);
-            if(command.type==='run_task') {
-              calls.set(id,{commands:JSON.parse(readFileSync(join(process.argv[2],'browser-commands.json'),'utf8')),results:[]});
-              emit(id,{type:'task_ready',conversation_id:'fixture',title:'Browser routing'});next(id);
-            } else if(command.type==='host_reply') {calls.get(id).results.push(command.result);next(id);}
-            else if(command.type==='detach_worker'||command.type==='interrupt') {}
-            else {emit(id,{type:'configured'});emit(id,{type:'done'});}
-          });
-        "#).unwrap();
-        let legacy = "11111111-1111-4111-8111-111111111111";
-        let missing = "22222222-2222-4222-8222-222222222222";
-        let session_id = uuid::Uuid::new_v4();
-        let original_session = uuid::Uuid::new_v4();
-        let browser = |host: &str, session_id, operation: &str, action| HostCommand::Browser {
-            host_id: host.into(),
-            request: BrowserRequest {
-                owner_id: "fixture-owner".into(),
-                session_id,
-                operation_id: operation.into(),
-                action,
-            },
-        };
-        let commands = vec![
-            browser(legacy, session_id, "discover", BrowserAction::ListUserTabs),
-            browser(
-                legacy,
-                session_id,
-                "claim",
-                BrowserAction::ClaimUserTab {
-                    tab: BrowserUserTab {
-                        target_id: "fixture-target".into(),
-                        url: "https://example.com/account".into(),
-                        title: "Fixture account".into(),
-                    },
-                },
-            ),
-            browser(
-                legacy,
-                original_session,
-                "original-status",
-                BrowserAction::Status,
-            ),
-            browser(missing, session_id, "missing-host", BrowserAction::Status),
-            HostCommand::ReadFile {
-                path: "/example/attached-only".into(),
-                offset: 0,
-                limit: 100,
-            },
-        ];
-        fs::write(
-            directory.path().join("browser-commands.json"),
-            serde_json::to_vec(&commands).unwrap(),
-        )
-        .unwrap();
-        let service = Running::start_script(directory, script, ShutdownReason::Requested).await;
-        let mut worker = service.client().await;
-        // Exact legacy registration: it advertises Browser, with no user-tab capability.
-        worker.write_all(br#"{"type":"connect_worker","node":{"host_id":"11111111-1111-4111-8111-111111111111","name":"legacy-fixture","rex_server":null,"agent_program":"/example/agent","home_directory":"/example","coordinator":"tailscale://100.64.0.10","launch":{"model":null,"state_dir":null,"runtime":null,"config":null,"instructions":null},"machine":null,"capabilities":{"resume_agent":true,"browser":true}}}"#).await.unwrap();
-        worker.write_all(b"\n").await.unwrap();
-        let (worker_read, mut worker_write) = worker.into_split();
-        let mut worker_read = FrameReader::new(BufReader::new(worker_read));
-        let ready: RuntimeEventKind =
-            serde_json::from_slice(&worker_read.next_frame().await.unwrap().unwrap()).unwrap();
-        assert!(matches!(ready, RuntimeEventKind::WorkerReady { .. }));
-
-        let mut client = service.client().await;
-        let mut command = attached_command();
-        if let RuntimeCommand::RunTask { interactive, .. } = &mut command {
-            *interactive = Some(true);
-        }
-        write_frame(&mut client, &command).await.unwrap();
-        let (client_read, mut client_write) = client.into_split();
-        let mut client_read = FrameReader::new(BufReader::new(client_read));
-        let ready: RuntimeEventKind =
-            serde_json::from_slice(&client_read.next_frame().await.unwrap().unwrap()).unwrap();
-        assert!(matches!(ready, RuntimeEventKind::TaskReady { .. }));
-        let (from_worker, first) = timeout(Duration::from_secs(3), async {
-            tokio::select! {
-                frame = worker_read.next_frame() => (true, frame),
-                frame = client_read.next_frame() => (false, frame),
-            }
-        })
-        .await
-        .unwrap();
-        let first: RuntimeEventKind = serde_json::from_slice(&first.unwrap().unwrap()).unwrap();
-        if !from_worker {
-            drop((worker_read, worker_write, client_read, client_write));
-            service.stop().await;
-            panic!("Explicit browser requests must not reach the attached client: {first:?}");
-        }
-        let RuntimeEventKind::HostCall { call_id, command } = first else {
-            panic!("Expected the original browser connection's status");
-        };
-        let HostCommand::Browser { host_id, request } = *command else {
-            panic!("Expected browser status on its named host");
-        };
-        assert_eq!(host_id, legacy);
-        assert_eq!(request.owner_id, "fixture-owner");
-        assert_eq!(request.session_id, original_session);
-        assert_eq!(request.operation_id, "original-status");
-        assert!(matches!(request.action, BrowserAction::Status));
-        write_frame(
-            &mut worker_write,
-            &RuntimeCommand::HostReply {
-                call_id,
-                result: HostResult::Browser {
-                    response: BrowserResponse::Disconnected {
-                        session_id: original_session,
-                        message: "Original connection is unavailable; inspect before continuing."
-                            .into(),
-                    },
-                },
-            },
-        )
-        .await
-        .unwrap();
-
-        let ordinary: RuntimeEventKind =
-            serde_json::from_slice(&client_read.next_frame().await.unwrap().unwrap()).unwrap();
-        let RuntimeEventKind::HostCall { call_id, command } = ordinary else {
-            panic!("Expected the ordinary attached call to survive");
-        };
-        assert!(
-            matches!(*command, HostCommand::ReadFile { path, .. } if path == "/example/attached-only")
-        );
-        write_frame(
-            &mut client_write,
-            &RuntimeCommand::HostReply {
-                call_id,
-                result: HostResult::File {
-                    content: "from attached client".into(),
-                    truncated: false,
-                },
-            },
-        )
-        .await
-        .unwrap();
-        let done: RuntimeEventKind =
-            serde_json::from_slice(&client_read.next_frame().await.unwrap().unwrap()).unwrap();
-        assert!(matches!(done, RuntimeEventKind::Done));
-        let replies: Vec<HostResult> = serde_json::from_slice(
-            &fs::read(service.wait_for("browser-replies.json").await).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(replies.len(), 5);
-        for reply in &replies[..2] {
-            assert!(
-                matches!(reply, HostResult::Browser { response: BrowserResponse::Failed { session_id: actual, message } }
-                if *actual == session_id && message.contains("Update Beep Boop"))
-            );
-        }
-        assert!(
-            matches!(&replies[2], HostResult::Browser { response: BrowserResponse::Disconnected { session_id, .. } } if *session_id == original_session)
-        );
-        assert!(
-            matches!(&replies[3], HostResult::Failed { message, .. } if message.contains("no fallback host"))
-        );
-        assert!(
-            matches!(&replies[4], HostResult::File { content, .. } if content == "from attached client")
-        );
-        assert!(
-            timeout(Duration::from_millis(25), worker_read.next_frame())
-                .await
-                .is_err(),
-            "No new browser session or replay may follow an unavailable original handle"
-        );
-        drop((worker_read, worker_write, client_read, client_write));
-        service.stop().await;
-    }
-
-    #[tokio::test]
     async fn ordinary_requests_execute_owned_effects_without_delegating_to_the_sending_cli() {
         let service = Running::start().await;
         let mut client = service.client().await;
@@ -1529,53 +841,28 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ordinary_clients_cannot_mutate_authoritative_node_connectivity() {
+    async fn legacy_chat_and_service_controls_never_reach_the_runtime() {
         let service = Running::start().await;
-        let mut client = service.client().await;
-        write_frame(
-            &mut client,
-            &RuntimeCommand::SetConnectedNodes {
-                host_ids: vec!["forged".into()],
-            },
-        )
-        .await
-        .unwrap();
-        let mut reader = FrameReader::new(BufReader::new(client));
-        assert!(reader.next_frame().await.unwrap().is_none());
-        assert!(!service.directory.path().join("admitted").exists());
-        drop(reader);
-        service.stop().await;
-    }
-
-    #[tokio::test]
-    async fn host_replies_are_scoped_to_their_own_client() {
-        let service = Running::start().await;
-        let mut first = service.client().await;
-        let mut second = service.client().await;
-        write_frame(&mut first, &attached_command()).await.unwrap();
-        write_frame(&mut second, &attached_command()).await.unwrap();
-        let (first_read, mut first_write) = first.into_split();
-        let (second_read, mut second_write) = second.into_split();
-        let mut first_read = FrameReader::new(BufReader::new(first_read));
-        let mut second_read = FrameReader::new(BufReader::new(second_read));
-        first_read.next_frame().await.unwrap().unwrap();
-        second_read.next_frame().await.unwrap().unwrap();
-        let reply = || RuntimeCommand::HostReply {
-            call_id: "11111111-1111-4111-8111-111111111111".into(),
-            result: HostResult::Written,
-        };
-        write_frame(&mut first_write, &reply()).await.unwrap();
-        first_read.next_frame().await.unwrap().unwrap();
-        first_read.next_frame().await.unwrap().unwrap();
-        assert!(
-            timeout(Duration::from_millis(20), second_read.next_frame())
+        for wire in [
+            r#"{"type":"set_connected_nodes","host_ids":["forged"]}"#,
+            r#"{"type":"attach_main"}"#,
+            r#"{"type":"main_interrupt"}"#,
+            r#"{"type":"watch"}"#,
+            r#"{"type":"read_feedback","id":null}"#,
+            r#"{"type":"read_conversation","conversation_id":"1","cursor":null}"#,
+            r#"{"type":"run_task","task_id":"22222222-2222-4222-8222-222222222222","agent_id":null,"allocation_id":"fixture","binding":{"host_id":"11111111-1111-4111-8111-111111111111","session_id":"fixture","window_id":"fixture","block_id":"fixture"},"instructions":"","model":{"provider":"openai","model_id":"fixture","reasoning":null,"fast":false},"cwd":"/","interactive":null}"#,
+            r#"{"type":"chat","origin":null,"attachments":null,"input":"ignored","input_id":null,"instructions":"","model":null,"origin_host_id":null,"cwd":"/","hosts":[]}"#,
+        ] {
+            let mut client = service.client().await;
+            client
+                .write_all(format!("{wire}\n").as_bytes())
                 .await
-                .is_err()
-        );
-        write_frame(&mut second_write, &reply()).await.unwrap();
-        second_read.next_frame().await.unwrap().unwrap();
-        second_read.next_frame().await.unwrap().unwrap();
-        drop((first_read, first_write, second_read, second_write));
+                .unwrap();
+            let mut reader = FrameReader::new(BufReader::new(client));
+            assert!(reader.next_frame().await.unwrap().is_none());
+        }
+        assert!(!service.directory.path().join("admitted").exists());
+        status(service.client().await).await;
         service.stop().await;
     }
 
@@ -1606,42 +893,6 @@ mod tests {
         );
         assert!(!directory.path().join(SOCKET_NAME).exists());
         assert!(directory.path().join("writer.lock").is_file());
-    }
-
-    #[tokio::test]
-    async fn notices_reach_watchers_without_finishing_the_worker_request() {
-        let service = Running::start().await;
-        let mut watcher = service.client().await;
-        write_frame(&mut watcher, &RuntimeCommand::Watch)
-            .await
-            .unwrap();
-        let mut watcher = FrameReader::new(BufReader::new(watcher));
-        let mut worker = service.client().await;
-        write_frame(&mut worker, &RuntimeCommand::Login)
-            .await
-            .unwrap();
-        let mut worker = FrameReader::new(BufReader::new(worker));
-        let frame = timeout(Duration::from_secs(3), watcher.next_frame())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        let event: RuntimeEventKind = serde_json::from_slice(&frame).unwrap();
-        assert!(matches!(event, RuntimeEventKind::Notice { .. }));
-        let mut notice_count = 0;
-        let mut answer_count = 0;
-        loop {
-            let frame = worker.next_frame().await.unwrap().unwrap();
-            match serde_json::from_slice::<RuntimeEventKind>(&frame).unwrap() {
-                RuntimeEventKind::Notice { .. } => notice_count += 1,
-                RuntimeEventKind::AuthStatus { .. } => answer_count += 1,
-                RuntimeEventKind::Done => break,
-                _ => panic!("Unexpected worker event"),
-            }
-        }
-        assert_eq!((notice_count, answer_count), (1, 1));
-        drop((watcher, worker));
-        service.stop().await;
     }
 
     #[tokio::test]
@@ -1775,7 +1026,9 @@ mod tests {
         assert_eq!(results, 1);
         fs::remove_file(callback).unwrap();
         let mut other = service.client().await;
-        write_frame(&mut other, &attached_command()).await.unwrap();
+        write_frame(&mut other, &RuntimeCommand::ListResources)
+            .await
+            .unwrap();
         let (other_read, mut other_write) = other.into_split();
         let mut other = FrameReader::new(BufReader::new(other_read));
         other.next_frame().await.unwrap().unwrap();
@@ -1788,28 +1041,9 @@ mod tests {
         )
         .await
         .unwrap();
-        service.wait_for("reply.json").await;
+        assert!(other.next_frame().await.unwrap().is_none());
         assert!(!service.directory.path().join("callback.json").exists());
         drop((login, other, other_write));
-        service.stop().await;
-    }
-
-    #[tokio::test]
-    async fn disconnected_executor_gets_no_fallback_host_execution() {
-        let service = Running::start().await;
-        let mut client = service.client().await;
-        write_frame(&mut client, &attached_command()).await.unwrap();
-        let mut reader = FrameReader::new(BufReader::new(client));
-        let event: RuntimeEventKind =
-            serde_json::from_slice(&reader.next_frame().await.unwrap().unwrap()).unwrap();
-        assert!(matches!(event, RuntimeEventKind::HostCall { .. }));
-        drop(reader);
-        let path = service.wait_for("reply.json").await;
-        let reply: HostResult = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
-        assert!(
-            matches!(reply, HostResult::Failed { message, .. } if message.contains("disconnected"))
-        );
-        status(service.client().await).await;
         service.stop().await;
     }
 

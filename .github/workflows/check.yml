@@ -53,7 +53,7 @@ jobs:
       - name: Check Rust and runtime
         run: nix develop .#ci --command make check-prepared
       - name: Check native Codex history
-        run: nix develop .#ci --command cargo test --locked --lib history::codex::tests::installed_codex_ -- --ignored
+        run: nix develop .#ci --command cargo test --locked --lib history::codex -- --ignored
       - name: Check generated bindings
         run: git diff --exit-code
       - name: Evaluate flake

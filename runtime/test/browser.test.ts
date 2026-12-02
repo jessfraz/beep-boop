@@ -1,24 +1,18 @@
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
-import { createRegistry, Harness, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { BrowserStore, createBrowserTools } from "../src/browser.js";
 import type { BrowserRequest } from "../src/generated/BrowserRequest.js";
 import type { HostCommand } from "../src/generated/HostCommand.js";
 import type { HostResult } from "../src/generated/HostResult.js";
-import type { RuntimeCommand } from "../src/generated/RuntimeCommand.js";
-import type { RuntimeEvent } from "../src/generated/RuntimeEvent.js";
-import { DEFAULT_MODEL } from "../src/models.js";
-import { protocolLines, validEvent } from "../src/protocol.js";
 import { Executions, type Execution } from "../src/tools.js";
 
 const hostId = "11111111-1111-4111-8111-111111111111";
@@ -323,83 +317,6 @@ for (const tool of ["browser_open", "browser_user_tabs"]) {
     } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
   });
 }
-
-test("real bridge emits browser scripts through the generated event contract and consumes their host replies", { timeout: 10_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-browser-wire-")), queue = join(directory, "responses.json");
-  const code = "async (page) => { return await page.locator('[data-custom=entry]').count(); }";
-  const scriptOutput = JSON.stringify({ result: "Synthetic script value reached the model" });
-  await writeFile(queue, JSON.stringify({ "browser-wire": [
-    { tool: "browser_open", args: { url: "https://example.com/" } },
-    { tool: "browser_run_code", args: { tab_id: 7, code } },
-    { tool: "browser_release", args: {} },
-    { text: "Browser script completed." },
-  ] }));
-  const child = spawn(process.execPath, ["--no-warnings", fileURLToPath(new URL("./fixtures/coordinator-runtime.js", import.meta.url)), directory],
-    { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, OPENAI_API_KEY: "sk-synthetic-fixture", AGENT_TEST_MODEL_QUEUE: queue } });
-  const closed = new Promise<number | null>((resolve, reject) => { child.once("close", resolve); child.once("error", reject); });
-  const watchdog = setTimeout(() => child.kill(), 8000); watchdog.unref();
-  const frames: RuntimeEvent[] = [], effects: BrowserRequest[] = [], changes = new Set<() => void>();
-  let errors = "";
-  child.stderr.setEncoding("utf8").on("data", (value: string) => { errors += value; });
-  const send = (id: number, command: RuntimeCommand) => child.stdin.write(JSON.stringify({ version: 1, id, command }) + "\n");
-  const done = (id: number) => Promise.race([
-    new Promise<void>(resolve => {
-      const check = () => { if (frames.some(frame => frame.id === id && frame.event.type === "done")) { changes.delete(check); resolve(); } };
-      changes.add(check); check();
-    }),
-    closed.then(() => { throw new Error("Browser bridge exited before its reply: " + errors); }),
-  ]);
-  const reader = (async () => {
-    for await (const line of protocolLines(child.stdout)) {
-      const frame: unknown = JSON.parse(line);
-      assert.ok(validEvent(frame), "Browser script host calls must pass the production runtime event validator");
-      frames.push(frame); for (const changed of changes) changed();
-      if (frame.event.type !== "host_call") continue;
-      let command = frame.event.command; while (command.type === "on_node") command = command.command;
-      let result: HostResult;
-      if (command.type === "browser") {
-        const operation = request(command); effects.push(operation);
-        result = operation.action.type === "release" ? { type: "browser", response: { type: "closed",
-          session_id: operation.session_id, tabs: [], output: "Owned browser fixture released" } }
-          : ready(operation, operation.action.type === "run_code" ? scriptOutput : "Owned browser fixture ready");
-      } else if (command.type === "reload_guidance") result = { type: "shared_guidance", global: { text: "", sources: [] },
-        workflow_policy: "", context_repositories: [], context_sources: [] };
-      else if (command.type === "project_guidance") result = { type: "project_guidance", snapshot: { text: "", sources: [] } };
-      else result = { type: "failed", message: "Synthetic retrieval disabled" };
-      send(frame.id, { type: "host_reply", call_id: frame.event.call_id, result });
-    }
-  })();
-  void reader.catch(() => {});
-  try {
-    send(1, { type: "configure_coordinator", bootstrap: { node: { host_id: hostId, name: "fixture", home_directory: "/example",
-      agent_program: "/example/agent", rex_server: null, coordinator: null,
-      launch: { model: null, state_dir: null, runtime: null, config: null, instructions: null } },
-      settings: { model: DEFAULT_MODEL, instructions: "", context_repositories: [], sources: [] } } }); await done(1);
-    send(2, { type: "set_connected_nodes", host_ids: [hostId] }); await done(2);
-    send(3, { type: "chat", input: "browser-wire", instructions: "", model: null, origin_host_id: hostId, cwd: host.cwd, hosts: [host] });
-    await done(3);
-    const failure = frames.find(frame => frame.id === 3 && frame.event.type === "failure");
-    assert.equal(failure, undefined, JSON.stringify(failure));
-    const requests = (await readFile(queue + ".requests", "utf8")).trim().split("\n").map((line): unknown => JSON.parse(line));
-    const toolOutputs = requests.flatMap(value => {
-      if (typeof value !== "object" || value === null || !("body" in value)) return [];
-      const body = value.body;
-      if (typeof body !== "object" || body === null || !("input" in body) || !Array.isArray(body.input)) return [];
-      return body.input.filter((item: unknown) => typeof item === "object" && item !== null && "type" in item && item.type === "function_call_output");
-    });
-    assert.deepEqual(effects.map(operation => operation.action.type), ["open", "run_code", "release"],
-      "The real bridge must emit the unrestricted script instead of rejecting its event schema: " + JSON.stringify(toolOutputs));
-    assert.deepEqual(effects[1]?.action, { type: "run_code", tab_id: 7, code });
-    assert.equal(effects[0]?.owner_id, ROOT_CONVERSATION_ID.toString());
-    assert.ok(effects.every(operation => operation.owner_id === effects[0]?.owner_id && operation.session_id === effects[0]?.session_id));
-    assert.ok(frames.some(frame => frame.id === 3 && frame.event.type === "answer" && frame.event.text === "Browser script completed."));
-    const scriptResultReachedModel = toolOutputs.some(item => JSON.stringify(item).includes("Synthetic script value reached the model"));
-    assert.ok(scriptResultReachedModel, "The actual Responses producer must receive the browser host's script result");
-    child.stdin.end(); assert.equal(await closed, 0, errors); await reader;
-  } finally {
-    clearTimeout(watchdog); child.kill(); await closed; await reader.catch(() => {}); await rm(directory, { recursive: true, force: true });
-  }
-});
 
 test("a real Pi turn automatically releases disposable browser tabs after its final answer", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-browser-yield-")); const app = await open(directory);

@@ -4,7 +4,9 @@ import { fileURLToPath } from "node:url";
 
 const directory = new URL("../dist/test/", import.meta.url);
 const browser = "browser-host.test.js";
-const files = (await readdir(directory)).filter(name => name.endsWith(".test.js")).sort();
+const sources = new URL("../test/", import.meta.url);
+const files = (await readdir(sources)).filter(name => name.endsWith(".test.ts"))
+  .map(name => name.slice(0, -3) + ".js").sort();
 if (!files.includes(browser)) throw new Error("Build the runtime tests before running them");
 
 // Real Chrome keeps its concurrent-owner assertions and deadlines, without

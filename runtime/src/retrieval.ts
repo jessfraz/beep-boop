@@ -1,7 +1,6 @@
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import type { HostCall, TaskStore } from "./tasks.js";
-import type { HistoryStore } from "./history.js";
+import { isHistoryEntry, type HistoryStore } from "./history.js";
 import { SearchIndex, type Embed, type SearchResult } from "./search.js";
 import type { SearchMode } from "./generated/SearchMode.js";
 
@@ -13,10 +12,12 @@ export class Retrieval {
   private readonly unsubscribe: () => void;
   private syncing = Promise.resolve();
   private pendingSyncs = 0;
+  private scopeCheck: Promise<void> | undefined;
+  private scopeError: string | undefined;
   private closing: Promise<void> | undefined;
   constructor(session: Harness, private readonly histories: HistoryStore, private readonly tasks: TaskStore, private readonly path: string) {
     const observation = session.observeCommits({ advance: (publication) => {
-      for (const change of publication.changes) if (change.type === "entry") {
+      for (const change of publication.changes) if (change.type === "entry" && (isHistoryEntry(change.value) || change.value.kind === "agent.source_links")) {
         this.dirty.set(change.value.conversationId.toString(), change.value.id.toString());
       }
     }, end: () => {} });
@@ -28,7 +29,7 @@ export class Retrieval {
     // Retire the workers before draining callbacks. Queued callbacks observe
     // closure before opening an index; active effects keep their real owner.
     const queued = this.syncing;
-    return this.closing = (async () => { await this.index?.close(); await queued; })();
+    return this.closing = (async () => { await this.index?.close(); await this.scopeCheck?.catch(() => {}); await queued; })();
   }
   private assertOpen(): void {
     if (this.closing !== undefined) throw new Error("History retrieval is closed");
@@ -61,22 +62,28 @@ export class Retrieval {
     const index = this.open(), embed = this.embed(call, signal);
     for (const [id, queued] of [...this.dirty]) {
       this.assertOpen(); signal?.throwIfAborted();
+      if (!await this.histories.byConversation(id)) { if (this.dirty.get(id) === queued) this.dirty.delete(id); continue; }
       const checkpoint = index.checkpoint(id);
       if (checkpoint?.watermark === queued && !checkpoint.dirty) {
         if (this.dirty.get(id) === queued) this.dirty.delete(id);
         continue;
       }
-      const conversation = await this.tasks.conversation(id);
-      const tail = await conversation.entries({ order: "descending" }, 1, undefined, BACKGROUND_CONTEXT);
-      const watermark = tail.items[0]?.id.toString() ?? "empty";
-      await index.upsert(id, watermark, this.scan(this.tasks.records(id), signal), embed);
-      if (this.dirty.get(id) === watermark) this.dirty.delete(id);
+      await index.upsert(id, queued, this.scan(this.tasks.records(id), signal), embed);
+      if (this.dirty.get(id) === queued) this.dirty.delete(id);
     }
+  }
+  private scope(): Promise<void> | undefined {
+    const index = this.open();
+    if (!index.needsScopeCheck()) return;
+    return this.scopeCheck ??= index.restrictToCodex(this.scan(this.histories.inventory()), (id, entries) => this.histories.importedEntries(id, entries))
+      .then(() => { this.scopeError = undefined; }, error => { this.scopeError = error instanceof Error ? error.message : "Codex history validation failed"; throw error; })
+      .finally(() => { this.scopeCheck = undefined; });
   }
   /** Full catchup keeps the explicit import request's host-call ownership. */
   sync(call: HostCall, all = false, signal?: AbortSignal): Promise<void> {
     return this.queue(async () => {
       signal?.throwIfAborted();
+      await this.scope();
       if (!this.ready || all) {
         await this.open().reconcile(this.scan(this.histories.inventory(), signal),
           (id) => this.scan(this.tasks.records(id), signal), this.embed(call, signal));
@@ -89,8 +96,9 @@ export class Retrieval {
   async snapshot(query: string, sources: string[], limit: number): Promise<SearchResult> {
     const coverage = "Automatic context includes published keyword matches and current task metadata only. Use search_tasks for semantic lookup before starting separate work when this context is insufficient.";
     try {
+      void this.scope()?.catch(() => {});
       const result = await this.open().search(query, undefined, sources, limit, "keyword");
-      return { candidates: result.candidates, gaps: [coverage, ...result.gaps] };
+      return { candidates: result.candidates, gaps: [coverage, ...result.gaps, ...(this.scopeError ? [this.scopeError] : [])] };
     } catch (error) {
       return { candidates: [], gaps: [coverage, error instanceof Error ? error.message : "History search is unavailable"] };
     }
@@ -104,8 +112,9 @@ export class Retrieval {
     else if (this.dirty.size > 0) gaps.push("History changes await indexing; results use the published index");
     else if (!this.ready) gaps.push("History index freshness is unverified; results use the published index");
     try {
+      void this.scope()?.catch(() => {});
       const result = await this.open().search(query, this.embed(call), sources, limit, mode);
-      return { candidates: result.candidates, gaps: [...gaps, ...result.gaps] };
+      return { candidates: result.candidates, gaps: [...gaps, ...result.gaps, ...(this.scopeError ? [this.scopeError] : [])] };
     } catch (error) { return { candidates: [], gaps: [...gaps, error instanceof Error ? error.message : "History search is unavailable"] }; }
   }
 }

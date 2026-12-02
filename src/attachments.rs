@@ -1,7 +1,7 @@
-//! One bounded attachment transfer contract for native, terminal and worker clients.
+//! Attachment references and host-side materialization for retained source data.
 use std::path::Path;
 
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -55,115 +55,6 @@ pub enum AttachmentResponse {
         next_offset: Option<u32>,
     },
     Discarded,
-}
-
-/// The caller owns its authenticated transfer connection for the entire file.
-pub async fn upload_file<F, Fut>(path: &Path, mut transfer: F) -> Result<AttachmentRef>
-where
-    F: FnMut(AttachmentRequest) -> Fut + Send,
-    Fut: std::future::Future<Output = Result<AttachmentResponse>> + Send,
-{
-    use tokio::io::AsyncReadExt;
-    let file = tokio::fs::File::open(path)
-        .await
-        .context("Could not open attachment")?;
-    ensure!(
-        file.metadata().await?.is_file(),
-        "Attachments must be regular files"
-    );
-    let mut bytes = Vec::new();
-    file.take(u64::from(MAX_ATTACHMENT_BYTES) + 1)
-        .read_to_end(&mut bytes)
-        .await?;
-    ensure!(
-        bytes.len() <= MAX_ATTACHMENT_BYTES as usize,
-        "Attachments must be at most 16 MiB"
-    );
-    let name = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .context("Attachment needs a UTF-8 filename")?
-        .to_owned();
-    let media_type = media_type(path, &bytes).to_owned();
-    ensure!(
-        name.len() <= MAX_ATTACHMENT_NAME_BYTES,
-        "Attachment filename must be at most {MAX_ATTACHMENT_NAME_BYTES} UTF-8 bytes"
-    );
-    use sha2::{Digest, Sha256};
-    let sha256 = hex::encode(Sha256::digest(&bytes));
-    let id = uuid::Uuid::new_v4().to_string();
-    let size_bytes = u32::try_from(bytes.len())?;
-    let mut offset = 0;
-    loop {
-        let end = (offset + ATTACHMENT_CHUNK_BYTES).min(size_bytes);
-        let response = transfer(AttachmentRequest::Upload {
-            id: id.clone(),
-            name: name.clone(),
-            media_type: media_type.clone(),
-            size_bytes,
-            offset,
-            data_base64: STANDARD.encode(&bytes[offset as usize..end as usize]),
-            complete: end == size_bytes,
-        })
-        .await?;
-        match response {
-            AttachmentResponse::Uploaded {
-                next_offset,
-                attachment,
-            } if next_offset == end => {
-                if let Some(attachment) = attachment {
-                    ensure!(
-                        end == size_bytes
-                            && attachment.id == id
-                            && attachment.size_bytes == size_bytes
-                            && attachment.name == name
-                            && attachment.media_type == media_type
-                            && attachment.sha256 == sha256,
-                        "Attachment receipt does not match the upload"
-                    );
-                    return Ok(attachment);
-                }
-                ensure!(
-                    end < size_bytes,
-                    "Attachment upload completed without a receipt"
-                );
-                offset = end;
-            }
-            _ => bail!("The coordinator returned an invalid attachment receipt"),
-        }
-    }
-}
-
-fn media_type(path: &Path, bytes: &[u8]) -> &'static str {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return "image/png";
-    }
-    if bytes.starts_with(b"\xff\xd8\xff") {
-        return "image/jpeg";
-    }
-    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return "image/gif";
-    }
-    if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        return "image/webp";
-    }
-    if bytes.starts_with(b"%PDF-") {
-        return "application/pdf";
-    }
-    match path
-        .extension()
-        .and_then(|ext| ext.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
-        Some("txt" | "log") => "text/plain",
-        Some("md") => "text/markdown",
-        Some("html" | "htm") => "text/html",
-        Some("json") => "application/json",
-        Some("csv") => "text/csv",
-        Some("zip") => "application/zip",
-        _ => "application/octet-stream",
-    }
 }
 
 /// Cached copies are private to the execution host. Originals stay on the coordinator.
@@ -376,10 +267,7 @@ fn write_chunk(
 
 #[cfg(test)]
 mod tests {
-    use crate::attachments::{
-        ATTACHMENT_CHUNK_BYTES, AttachmentRef, AttachmentRequest, AttachmentResponse,
-        MAX_ATTACHMENT_BYTES, upload_file, write_chunk,
-    };
+    use crate::attachments::{AttachmentRef, MAX_ATTACHMENT_BYTES, write_chunk};
     use crate::protocol::HostResult;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use sha2::{Digest, Sha256};
@@ -393,124 +281,6 @@ mod tests {
             size_bytes: bytes.len().try_into().unwrap(),
             sha256: hex::encode(Sha256::digest(bytes)),
         }
-    }
-
-    #[tokio::test]
-    async fn fixed_sha256_receipt_survives_upload_and_durable_cache_replay() {
-        let source = tempfile::tempdir().unwrap();
-        let cache = tempfile::tempdir().unwrap();
-        let path = source.path().join("receipt.txt");
-        let bytes = b"286";
-        let expected = "00328ce57bbc14b33bd6695bc8eb32cdf2fb5f3a7d89ec14a42825e15d39df60";
-        fs::write(&path, bytes).unwrap();
-        let receipt = upload_file(&path, |request| {
-            let AttachmentRequest::Upload {
-                id,
-                name,
-                media_type,
-                size_bytes,
-                offset,
-                data_base64,
-                complete,
-            } = request
-            else {
-                panic!("Unexpected request")
-            };
-            assert_eq!(STANDARD.decode(&data_base64).unwrap(), bytes);
-            assert!(complete);
-            let attachment = AttachmentRef {
-                id,
-                name,
-                media_type,
-                size_bytes,
-                sha256: expected.into(),
-            };
-            let HostResult::AttachmentWritten {
-                next_offset,
-                path: Some(stored),
-            } = write_chunk(cache.path(), &attachment, offset, &data_base64, complete).unwrap()
-            else {
-                panic!("Missing durable attachment")
-            };
-            assert_eq!(fs::read(stored).unwrap(), bytes);
-            std::future::ready(Ok(AttachmentResponse::Uploaded {
-                next_offset,
-                attachment: Some(attachment),
-            }))
-        })
-        .await
-        .unwrap();
-        assert_eq!(receipt.sha256, expected);
-        let saved: AttachmentRef = serde_json::from_slice(
-            &fs::read(cache.path().join(&receipt.id).join("metadata.json")).unwrap(),
-        )
-        .unwrap();
-        assert_eq!(saved, receipt);
-        write_chunk(cache.path(), &saved, 0, &STANDARD.encode(bytes), true).unwrap();
-    }
-
-    #[tokio::test]
-    async fn shared_uploader_streams_bounded_chunks_and_verifies_the_final_receipt() {
-        let directory = tempfile::tempdir().unwrap();
-        let path = directory.path().join("report.md");
-        let bytes = vec![b'x'; ATTACHMENT_CHUNK_BYTES as usize + 7];
-        fs::write(&path, &bytes).unwrap();
-        let expected_hash = hex::encode(Sha256::digest(&bytes));
-        let mut received = Vec::new();
-        let receipt = upload_file(&path, |request| {
-            let AttachmentRequest::Upload {
-                id,
-                name,
-                media_type,
-                size_bytes,
-                offset,
-                data_base64,
-                complete,
-            } = request
-            else {
-                panic!("Unexpected request")
-            };
-            assert_eq!(offset as usize, received.len());
-            let chunk = STANDARD.decode(data_base64).unwrap();
-            assert!(chunk.len() <= ATTACHMENT_CHUNK_BYTES as usize);
-            received.extend_from_slice(&chunk);
-            let attachment = complete.then(|| AttachmentRef {
-                id,
-                name,
-                media_type,
-                size_bytes,
-                sha256: expected_hash.clone(),
-            });
-            std::future::ready(Ok(AttachmentResponse::Uploaded {
-                next_offset: received.len().try_into().unwrap(),
-                attachment,
-            }))
-        })
-        .await
-        .unwrap();
-        assert_eq!(received, bytes);
-        assert_eq!(receipt.media_type, "text/markdown");
-        assert!(
-            upload_file(&path, |_| async {
-                Ok(AttachmentResponse::Uploaded {
-                    next_offset: 0,
-                    attachment: None,
-                })
-            })
-            .await
-            .is_err()
-        );
-        fs::File::create(&path)
-            .unwrap()
-            .set_len(u64::from(MAX_ATTACHMENT_BYTES) + 1)
-            .unwrap();
-        assert!(
-            upload_file(&path, |_| async {
-                panic!("Oversized files must never be transferred")
-            })
-            .await
-            .is_err()
-        );
     }
 
     #[test]

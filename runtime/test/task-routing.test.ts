@@ -1,3 +1,4 @@
+import { retainedChild } from "./fixtures/retained-task.js";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -9,7 +10,6 @@ import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-work
 import { createRegistry, defineDoc, defineDocFamily, Harness, ProviderDoc, type Tx } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { openConversationDatabase } from "../src/conversation-database.js";
-import { CoordinatorEnvironment } from "../src/environment.js";
 import { InferenceCapacity } from "../src/inference-capacity.js";
 import { ConversationModels } from "../src/models.js";
 import { PartitionedRecords } from "../src/partitioned-records.js";
@@ -20,7 +20,6 @@ import type { InferenceClass } from "../src/generated/InferenceClass.js";
 import type { TaskRecord } from "../src/generated/TaskRecord.js";
 import type { WorkerHost } from "../src/generated/WorkerHost.js";
 import type { WorkerRef } from "../src/generated/WorkerRef.js";
-import type { RuntimeCommand } from "../src/generated/RuntimeCommand.js";
 import { fixtureModel } from "./model.js";
 import { exampleJob } from "./fixtures/background-runtime.js";
 
@@ -86,71 +85,6 @@ test("trusted user task input retains foreground capacity across later source ad
     }
     await app.session.close(BACKGROUND_CONTEXT); app = await open(path);
     for (const id of conversations) assert.equal(await workClass(app, id), "foreground");
-  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("a later interactive worker run promotes the exact retained task before its real provider request", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-task-interactive-capacity-")), app = await open(join(directory, "session.sqlite"));
-  try {
-    const task = await app.tasks.create({ title: "Existing source work", outcome: "Retain its input", model: fixtureModel });
-    const sender = await app.session.root(BACKGROUND_CONTEXT);
-    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:before-interaction",
-      content: "The exact pending source input", sender_conversation_id: sender.id.toString(), work_class: "backfill" }), BACKGROUND_CONTEXT);
-    await app.tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
-    const saved = await app.tasks.get(task.id); assert.ok(saved.worker.state === "bound"); let observed: InferenceClass | undefined;
-    await assert.rejects(app.tasks.run({ type: "run_task", task_id: task.id, allocation_id: "unconfirmed-allocation", binding,
-      instructions: "Unconfirmed interaction", model: fixtureModel, cwd: host.cwd, interactive: true }, () => () => {}), /binding is not confirmed/u);
-    assert.equal(await workClass(app, task.conversation_id), "backfill");
-    app.faux.setResponses([async () => { observed = await workClass(app, saved.conversation_id); return fauxAssistantMessage("The retained input completed"); }]);
-    await app.tasks.run({ type: "run_task", task_id: task.id, allocation_id: saved.worker.allocation_id, binding,
-      instructions: "An explicit interactive session", model: fixtureModel, cwd: host.cwd, interactive: true }, () => () => {});
-    assert.equal(observed, "foreground"); assert.equal(await workClass(app, task.conversation_id), "foreground");
-  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("child agents inherit durable background policy and trusted child input can override it", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-child-inference-class-")), path = join(directory, "session.sqlite");
-  let app = await open(path);
-  try {
-    const sender = await app.session.root(BACKGROUND_CONTEXT), classes: InferenceClass[] = ["backfill", "cron", "fresh"];
-    const children: string[] = [];
-    for (const background of classes) {
-      const task = await app.tasks.create({ id: "parent-" + background, title: "Parent background work", outcome: "Keep the same budget", execution: "coordinator", model: fixtureModel });
-      await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:parent-" + background,
-        content: "Bounded source work", sender_conversation_id: sender.id.toString(), work_class: background }), BACKGROUND_CONTEXT);
-      const child = await app.tasks.createAgent(task.id, { id: "child", title: "Bounded child", outcome: "Review only its owned evidence",
-        input: "Inspect the retained source evidence", inputId: "child-original" }); children.push(child.conversation_id);
-      assert.equal(await workClass(app, child.conversation_id), background);
-      await app.inference.configure(await app.tasks.conversation(child.conversation_id), fixtureModel, {});
-      assert.equal(await workClass(app, child.conversation_id), background);
-      const inherited = background === "cron" ? "backfill" : "cron";
-      await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:reclassified-" + background,
-        content: "Later bounded work", sender_conversation_id: sender.id.toString(), work_class: inherited }), BACKGROUND_CONTEXT);
-      await assert.rejects(app.tasks.continueAgent(task.id, child.id, "Continue under the parent's current budget", "parent-reclassification", async () => ({ type: "written" })), /background execution is unavailable/u);
-      assert.equal(await workClass(app, child.conversation_id), inherited);
-      await assert.rejects(app.tasks.continueAgent(task.id, child.id, "Trusted human correction", "human-child", async () => ({ type: "written" }),
-        "steer", undefined, undefined, "cli"), /background execution is unavailable/u);
-      assert.equal(await workClass(app, child.conversation_id), "foreground");
-      await assert.rejects(app.tasks.continueAgent(task.id, child.id, "Later parent context", "parent-context", async () => ({ type: "written" })), /background execution is unavailable/u);
-      assert.equal(await workClass(app, child.conversation_id), "foreground");
-    }
-    await app.session.close(BACKGROUND_CONTEXT); app = await open(path);
-    for (const id of children) assert.equal(await workClass(app, id), "foreground");
-  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("an inherited default foreground class does not claim user ownership when the parent becomes background work", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-inherited-foreground-")), app = await open(join(directory, "session.sqlite"));
-  try {
-    const task = await app.tasks.create({ title: "Initially unclassified parent", outcome: "Follow its current work budget", execution: "coordinator", model: fixtureModel });
-    const child = await app.tasks.createAgent(task.id, { id: "existing-child", title: "Existing child", outcome: "Continue the parent's work",
-      input: "The original child assignment", inputId: "initial-child" });
-    await app.inference.configure(await app.tasks.conversation(child.conversation_id), fixtureModel, {});
-    const sender = await app.session.root(BACKGROUND_CONTEXT);
-    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:now-background",
-      content: "Later retained background evidence", sender_conversation_id: sender.id.toString(), work_class: "backfill" }), BACKGROUND_CONTEXT);
-    await assert.rejects(app.tasks.continueAgent(task.id, child.id, "Continue under the actual parent budget", "inherited-background", async () => ({ type: "written" })), /background execution is unavailable/u);
-    assert.equal(await workClass(app, task.conversation_id), "backfill"); assert.equal(await workClass(app, child.conversation_id), "backfill");
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -231,8 +165,8 @@ test("bounded source ownership results remain serializable and mutation-inert af
   try {
     const task = await app.tasks.create({ title: "Existing source owner", outcome: "Retain the owned task", model: fixtureModel, sources: [source] });
     await app.tasks.enqueue(task.id, "The exact parent input", "parent-input");
-    await app.tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
-    await app.tasks.createAgent(task.id, { id: "child", title: "Owned child", outcome: "Keep the child assignment",
+    await app.tasks.update(task.id, record => { record.worker = { state: "bound", host, binding, allocation_id: "retained" }; });
+    await retainedChild(app, task.id, { id: "child", title: "Owned child", outcome: "Keep the child assignment",
       input: "The exact child input", inputId: "child-input" });
     await app.tasks.update(task.id, current => { current.state = { state: "waiting", actor: "example-provider", next_check: null }; });
     const durable = await app.tasks.get(task.id), results = await app.tasks.findBySources([source], 1);
@@ -362,102 +296,4 @@ test("source review creates its native actor, exact durable input and inference 
     assert.deepEqual(replayed.pending, []); assert.equal(replayed.state.state, "waiting");
     assert.deepEqual(await app.tasks.dueChecks(NOW), [{ id: task.id, next_check: new Date(NOW).toISOString() }]);
   } finally { release(); await Promise.allSettled(calls); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("source effect wake preserves an existing Rex binding and immutable task execution ownership", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-task-wake-")), path = join(directory, "session.sqlite");
-  const app = await open(path);
-  try {
-    const task = await app.tasks.create({ id: "legacy", title: "Existing worker", outcome: "Continue existing work" });
-    await app.tasks.enqueue(task.id, "Original input", "original");
-    await app.tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
-    const saved = await app.tasks.get(task.id); assert.equal(saved.worker.state, "bound");
-    const sender = await app.session.root(BACKGROUND_CONTEXT);
-    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:legacy",
-      content: "Fresh source evidence", sender_conversation_id: sender.id.toString(), work_class: "fresh" }), BACKGROUND_CONTEXT);
-    let resumes = 0;
-    app.tasks.useBackgroundExecution({ available: () => true, bind: () => () => {}, extensions: () => [],
-      async call(command, owningHost) {
-        assert.deepEqual(owningHost, host);
-        if (command.type === "inspect_worker") return { type: "worker_presence", presence: { state: "present", running: false } };
-        if (command.type === "resume_worker") { resumes += 1; assert.deepEqual(command.binding, binding); return { type: "spawned", binding }; }
-        throw new Error("Unexpected worker allocation: " + command.type);
-      } });
-    const woken = await app.tasks.wakeBackground(task.id);
-    assert.equal(resumes, 1); assert.equal(woken.execution, undefined); assert.equal(app.tasks.isBackgroundTask(woken), false);
-    assert.ok(woken.worker.state === "bound"); assert.deepEqual(woken.worker.binding, binding);
-    const existing = await app.tasks.create({ id: task.id, title: "Do not replace", outcome: "Do not convert", execution: "coordinator" });
-    assert.equal(existing.execution, undefined);
-    await assert.rejects(app.tasks.update(task.id, current => { current.execution = "coordinator"; }), /execution owner cannot be changed/u);
-    assert.equal((await app.tasks.get(task.id)).execution, undefined);
-  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("new source coordinator wake returns before completion and keeps due work hidden while its real actor is running", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-task-native-wake-")), path = join(directory, "session.sqlite");
-  const app = await open(path); let release = () => {}, taskId = "";
-  try {
-    const environment = new CoordinatorEnvironment(app.session);
-    await environment.configure({ settings: { model: fixtureModel, instructions: "", sources: [], context_repositories: [] },
-      node: { host_id: binding.host_id, name: "example-worker", home_directory: "/workspace/example", agent_program: "/example/agent",
-        rex_server: null, coordinator: null, launch: { model: fixtureModel, runtime: null, state_dir: null, config: null, instructions: null } } });
-    environment.setConnected([binding.host_id]); app.tasks.useEnvironment(environment);
-    app.tasks.useBackgroundExecution({ available: () => true, bind: () => () => {}, extensions: () => [],
-      async call() { throw new Error("A coordinator actor must not allocate a Rex worker"); } });
-    const task = await app.tasks.create({ title: "Source coordinator", outcome: "Read the source", execution: "coordinator", model: fixtureModel });
-    taskId = task.id;
-    const sender = await app.session.root(BACKGROUND_CONTEXT);
-    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:native",
-      content: "Inspect this source", sender_conversation_id: sender.id.toString(), work_class: "fresh" }), BACKGROUND_CONTEXT);
-    let started = false;
-    app.faux.setResponses([async () => {
-      started = true; await new Promise<void>(resolve => { release = resolve; }); return fauxAssistantMessage("Source checked");
-    }]);
-    const admitted = await app.tasks.wakeBackground(task.id);
-    assert.equal(admitted.conversation_id, task.conversation_id);
-    await pump(() => started);
-    await app.tasks.update(task.id, current => { current.state = { state: "waiting", next_check: new Date(NOW).toISOString(), actor: "example-provider" }; });
-    assert.deepEqual(await app.tasks.dueChecks(NOW), [], "A live actor retains the due lease until its turn finishes");
-    release(); await pump(() => !app.tasks.isRunning(task.id));
-    assert.deepEqual(await app.tasks.dueChecks(NOW), [{ id: task.id, next_check: new Date(NOW).toISOString() }]);
-    assert.deepEqual((await app.tasks.get(task.id)).pending, []);
-    const conversation = await app.tasks.conversation(task.conversation_id);
-    const native = await conversation.commit(tx => tx.submissionByRequest(conversation.id, "source-review:native"), BACKGROUND_CONTEXT);
-    assert.equal(native?.status, "done");
-    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:native",
-      content: "Inspect this source", sender_conversation_id: sender.id.toString(), work_class: "fresh" }), BACKGROUND_CONTEXT);
-    assert.deepEqual((await app.tasks.get(task.id)).pending, []);
-  } finally { release(); await pump(() => !app.tasks.isRunning(taskId)).catch(() => {}); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("source effect wake drains an attached interactive actor without replacing its worker or conversation", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-task-attached-review-")), path = join(directory, "session.sqlite");
-  const app = await open(path), controller = new AbortController(); let running: Promise<unknown> | undefined;
-  try {
-    const task = await app.tasks.create({ title: "Attached worker", outcome: "Retain this actor", model: fixtureModel });
-    await app.tasks.enqueue(task.id, "Initial task input", "initial");
-    await app.tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
-    const bound = await app.tasks.get(task.id); assert.ok(bound.worker.state === "bound");
-    const input: Extract<RuntimeCommand, { type: "run_task" }> = { type: "run_task", task_id: task.id,
-      allocation_id: bound.worker.allocation_id, binding, instructions: "", model: fixtureModel, cwd: host.cwd, interactive: true };
-    app.faux.setResponses([fauxAssistantMessage("Initial work complete"), fauxAssistantMessage("Fresh source reviewed")]);
-    let idles = 0;
-    running = app.tasks.run(input, () => () => {}, [], undefined, undefined, {
-      signal: controller.signal, async ready() {}, answer() {}, idle() { idles += 1; },
-    });
-    await pump(() => idles === 1);
-    const sender = await app.session.root(BACKGROUND_CONTEXT);
-    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:attached",
-      content: "Read the new source evidence", sender_conversation_id: sender.id.toString(), work_class: "backfill" }), BACKGROUND_CONTEXT);
-    await app.tasks.wakeBackground(task.id);
-    await pump(() => idles === 2);
-    const restored = await app.tasks.get(task.id);
-    assert.equal(restored.conversation_id, task.conversation_id); assert.equal(restored.execution, undefined);
-    assert.ok(restored.worker.state === "bound"); assert.deepEqual(restored.worker.binding, binding);
-    assert.deepEqual(restored.pending, []); assert.equal(app.faux.state.callCount, 2);
-    const conversation = await app.tasks.conversation(task.conversation_id);
-    const receipt = await conversation.commit(tx => tx.submissionByRequest(conversation.id, "source-review:attached"), BACKGROUND_CONTEXT);
-    assert.equal(receipt?.status, "done");
-    controller.abort(); await running; running = undefined;
-  } finally { controller.abort(); await running?.catch(() => {}); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });

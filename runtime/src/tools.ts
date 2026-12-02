@@ -130,7 +130,7 @@ function agentOutput(name: string, args: ToolCall["arguments"], sender: string, 
   return { ...output(value), details };
 }
 function hostOutput(result: HostResult) {
-  return output(result, result.type === "failed" || result.type === "creation_uncertain" ||
+  return output(result, result.type === "failed" ||
     (result.type === "process" && result.exit_code !== 0));
 }
 const source = Type.Object({ provider: Type.String(), account: Type.String(), thread_id: Type.String() });
@@ -249,7 +249,7 @@ export function createJobTools(jobs: BackgroundScheduler, executions: Executions
 }
 
 export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: () => BackgroundScheduler): {
-  host: Extension; main: Extension; worker: Extension; agent: Extension; legacy: Extension;
+  host: Extension; main: Extension;
 } {
   async function workflowRequest(task: TaskRecord, input: string, requestId: string, attachments: string[] | undefined) {
     const owners = task.sources.filter(source => source.provider === "scheduled_jobs" && source.account === "local");
@@ -390,11 +390,10 @@ export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: 
     defineTool({ name: "revoke_allocation", description: "Cancel one exact unresolved new allocation with no known Rex session. Preserves input and history; known sessions must be reconciled.",
       parameters: Type.Object({ task_id: Type.String(), allocation_id: Type.String(), agent_id: Type.Optional(Type.String()) }),
       async execute(args) { return output(await tasks.revokeAllocation(args.task_id, args.allocation_id, args.agent_id)); } }),
-    defineTool({ name: "delegate_task", description: "Continue existing work by task_id or conversation_id. Steers active work by default; use mode:follow_up for an independent later turn. A separate outcome needs new_task:true and new_task_reason when related work exists.",
+    defineTool({ name: "delegate_task", description: "Queue an input on the existing native task by task_id or conversation_id. A separate outcome needs new_task:true and new_task_reason when related work exists.",
       parameters: Type.Object({ task_id: Type.Optional(Type.String()), conversation_id: Type.Optional(Type.String()), input: Type.String({ maxLength: 65536 }), attachments: attachmentIds,
         mode: Type.Optional(Type.Enum(inputModes)),
-        title: Type.Optional(Type.String()), outcome: Type.Optional(Type.String()), host: Type.Optional(Type.String()),
-        cwd: Type.Optional(Type.String({ minLength: 1 })), new_task: Type.Optional(Type.Boolean()),
+        title: Type.Optional(Type.String()), outcome: Type.Optional(Type.String()), new_task: Type.Optional(Type.Boolean()),
         new_task_reason: Type.Optional(Type.String({ minLength: 1, maxLength: 500 })), sources: Type.Optional(Type.Array(source)) }),
       async execute(args, api, context) {
         const execution = executions.get(api.conversationId.toString());
@@ -415,10 +414,7 @@ export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: 
           if (saved === undefined) throw new TaskError("Choose an imported conversation or existing task");
           if (saved.adopted_task_id !== null) task = await tasks.get(saved.adopted_task_id);
           else {
-            const configured = args.host === undefined ? execution.default_host === undefined ? execution.hosts[0] : execution.default_host
-              : execution.hosts.find((host) => host.name === args.host || host.host_id === args.host);
-            if (configured === undefined || configured === null) throw new TaskError("Choose a connected worker host");
-            const model = configured.launch?.model ?? execution.model ?? DEFAULT_MODEL;
+            const model = execution.default_host?.launch?.model ?? execution.model ?? DEFAULT_MODEL;
             await tasks.inference.preflight(model);
             const id = await api.memo("task_id", randomUUID(), context);
             query = args.input; related = await tasks.find(query, args.sources ?? [], 8, execution.search);
@@ -435,10 +431,7 @@ export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: 
               instruction: "Read and continue matching work. For a separate outcome, retry with new_task:true and a concise new_task_reason." });
           }
           if (args.title === undefined || args.outcome === undefined) throw new TaskError("A new task needs a concise title and outcome");
-          const configured = args.host === undefined ? execution.default_host === undefined ? execution.hosts[0] : execution.default_host
-            : execution.hosts.find((host) => host.name === args.host || host.host_id === args.host);
-          if (configured === undefined || configured === null) throw new TaskError("Choose a connected worker host");
-          const model = configured.launch?.model ?? execution.model ?? DEFAULT_MODEL;
+          const model = execution.default_host?.launch?.model ?? execution.model ?? DEFAULT_MODEL;
           await tasks.inference.preflight(model);
           const id = await api.memo("task_id", randomUUID(), context);
           task = await tasks.create({ id, title: args.title, outcome: args.outcome, sources: args.sources ?? [], model });
@@ -447,92 +440,16 @@ export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: 
         const workflow = await workflowRequest(task, args.input, await api.memo("workflow_request", randomUUID(), context), args.attachments);
         if (workflow !== undefined) return output(workflow);
         if (task.model === null) { await tasks.selection(task.id, execution.model ?? DEFAULT_MODEL); task = await tasks.get(task.id); }
-        const known = task.worker.state === "bound" || task.worker.state === "resuming" || task.worker.state === "resume_uncertain" ? task.worker : undefined;
-        if (known !== undefined && args.cwd !== undefined && args.cwd !== known.host.cwd) {
-          throw new TaskError("Continue this task in its existing working directory");
-        }
-        const configured = args.host === undefined && known !== undefined ? await tasks.workerHost(task.id)
-          : args.host === undefined ? execution.default_host === undefined ? execution.hosts[0] : execution.default_host
-          : execution.hosts.find((host) => host.name === args.host || host.host_id === args.host);
-        if (configured === undefined || configured === null) throw new TaskError("Choose a connected worker host");
-        if (known !== undefined && (configured.host_id === null || configured.host_id === undefined
-          ? known.host.name !== configured.name : known.binding.host_id !== configured.host_id)) {
-          throw new TaskError("Continue this task on its owning host");
-        }
-        const host = known !== undefined ? await tasks.workerHost(task.id)
-          : args.cwd === undefined ? configured : { ...configured, cwd: args.cwd };
+        if (task.worker.state !== "unassigned") throw new TaskError("This task retains its previous execution owner");
         await record(action === "create" ? { kind: "create", task_id: task.id, conversation_id: task.conversation_id, reason }
           : { kind: action, task_id: task.id, conversation_id: task.conversation_id });
         const inputId = await api.memo("input_id", randomUUID(), context);
-        await tasks.enqueue(task.id, args.input, inputId, undefined, mode, await tasks.attachmentRefs(args.attachments), undefined, await executions.sender(tasks, api.conversationId.toString()));
-        return agentOutput("delegate_task", args, api.conversationId.toString(), await tasks.dispatch(task.id, host, execution.call));
+        const attachments = await tasks.attachmentRefs(args.attachments);
+        await tasks.enqueueNative(task.id, { id: inputId, content: args.input, mode, ...(attachments === undefined ? {} : { attachments }),
+          sender: await executions.sender(tasks, api.conversationId.toString()) });
+        return agentOutput("delegate_task", args, api.conversationId.toString(), await tasks.wakeBackground(task.id));
       } }),
     record,
   ] });
-  const messageTask = defineTool({ name: "message_task", description: "Send relevant context to an existing task. Steer when needed now; follow_up queues it. The recipient retains its owning outcome.",
-    parameters: Type.Object({ task_id: Type.String({ minLength: 1 }), input: Type.String({ maxLength: 16000 }),
-      attachments: attachmentIds, mode: Type.Optional(Type.Enum(inputModes)) }),
-    async execute(args, api, context) {
-      const execution = executions.get(api.conversationId.toString());
-      const sender = await executions.sender(tasks, api.conversationId.toString());
-      const task = await tasks.get(args.task_id);
-      if (sender.type === "task" && sender.task_id === task.id) throw new TaskError("Use this task's existing child-agent tools");
-      const inputId = await api.memo("input_id", randomUUID(), context);
-      await tasks.enqueue(task.id, args.input, inputId, undefined, args.mode ?? "steer",
-        await tasks.attachmentRefs(args.attachments), undefined, sender);
-      await tasks.dispatch(task.id, await tasks.workerHost(task.id), execution.call);
-      return { ...output({ task_id: task.id, conversation_id: task.conversation_id, input_id: inputId }), details: {
-        role: "tool", text: "", presentation: agentPresentation({ name: "message_task", arguments: args }, sender.conversation_id, task),
-      } satisfies MessageContent };
-    } });
-  const continueAgent = defineTool({ name: "continue_agent", description: "Steer an existing agent with corrections or current context. Use mode:follow_up for an independent later turn. Reuses its conversation and owning execution.",
-      parameters: Type.Object({ agent_id: Type.String({ minLength: 1 }), input: Type.String({ maxLength: 16000 }), attachments: attachmentIds,
-        mode: Type.Optional(Type.Enum(inputModes)) }),
-      async execute(args, api, context) {
-        const execution = executions.get(api.conversationId.toString());
-        const owner = await tasks.owner(api.conversationId.toString());
-        if (owner.agent !== undefined) throw new TaskError("Only the parent worker may continue task agents");
-        const inputId = await api.memo("agent_input_id", randomUUID(), context);
-        return agentOutput("continue_agent", args, api.conversationId.toString(), await tasks.continueAgent(owner.task.id, args.agent_id, args.input, inputId, execution.call, args.mode ?? "steer", undefined, await tasks.attachmentRefs(args.attachments)));
-      } });
-  const spawnAgent = defineTool({ name: "spawn_agent", description: "Give a bounded assignment to an agent in this task. The parent retains the overall outcome.",
-      parameters: Type.Object({ title: Type.String({ minLength: 1, maxLength: 80 }),
-        outcome: Type.String({ minLength: 1, maxLength: 4000 }), input: Type.String({ maxLength: 16000 }), attachments: attachmentIds }),
-      async execute(args, api, context) {
-        const execution = executions.get(api.conversationId.toString());
-        const owner = await tasks.owner(api.conversationId.toString());
-        if (owner.agent !== undefined) throw new TaskError("Only the parent worker may spawn task agents");
-        const id = await api.memo("agent_id", randomUUID(), context);
-        const inputId = await api.memo("agent_input_id", randomUUID(), context);
-        await tasks.createAgent(owner.task.id, { ...args, id, inputId, attachments: await tasks.attachmentRefs(args.attachments) },
-          { conversation_id: api.conversationId.toString(), call_id: api.callId });
-        return agentOutput("spawn_agent", args, api.conversationId.toString(), await tasks.dispatchAgent(owner.task.id, id, execution.call), id);
-      } });
-  const readAgents = defineTool({ name: "read_agents", description: "Read this task's agent progress and results.", replay: "safe",
-      parameters: Type.Object({}), async execute(_args, api) {
-        executions.get(api.conversationId.toString());
-        return agentOutput("read_agents", {}, api.conversationId.toString(), (await tasks.owner(api.conversationId.toString())).task.agents);
-      } });
-  const waitAgents = defineTool({ name: "wait_agents", description: "Wait briefly for this task's agents, then read their progress and results.", replay: "safe",
-      parameters: Type.Object({ timeout_seconds: Type.Optional(Type.Integer({ minimum: 0, maximum: 60 })) }),
-      async execute(args, api) {
-        executions.get(api.conversationId.toString());
-        const owner = await tasks.owner(api.conversationId.toString());
-        if (owner.agent !== undefined) throw new TaskError("The parent worker waits for task agents");
-        return agentOutput("wait_agents", args, api.conversationId.toString(), await tasks.waitAgents(owner.task.id, (args.timeout_seconds ?? 30) * 1000));
-      } });
-  const reportResult = defineTool({ name: "report_result", description: "Finish this agent's bounded assignment with evidence or a concrete failure. The parent still owns task resolution.",
-      parameters: Type.Object({ summary: Type.String({ minLength: 1, maxLength: 4000 }), failure: Type.Optional(Type.String({ minLength: 1 })) }),
-      async execute(args, api) {
-        executions.get(api.conversationId.toString());
-        const owner = await tasks.owner(api.conversationId.toString());
-        if (owner.agent === undefined) throw new TaskError("Only a task agent can report an agent result");
-        return agentOutput("report_result", args, api.conversationId.toString(), await tasks.reportAgent(owner.task.id, owner.agent.id, args.summary, args.failure,
-          { conversation_id: api.conversationId.toString(), call_id: api.callId }));
-      } });
-  const worker = defineExtension({ name: "task-parent", tools: [record, searchTask, readTask, messageTask, continueAgent, spawnAgent, readAgents, waitAgents] });
-  const agent = defineExtension({ name: "task-agent", tools: [searchTask, readTask, messageTask, readAgents, reportResult] });
-  // Pending actors may recover before their next configuration refresh.
-  const legacy = defineExtension({ name: "task-worker", tools: [record, searchTask, readTask, messageTask, continueAgent, spawnAgent, readAgents, waitAgents, reportResult] });
-  return { host, main, worker, agent, legacy };
+  return { host, main };
 }

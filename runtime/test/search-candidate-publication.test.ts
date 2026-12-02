@@ -65,7 +65,7 @@ test("candidate batches resume their durable cursor, roll back cancellation and 
       { entry_id: "replacement-0", text: "Replacement 0", source_refs: '["synthetic:replacement"]' },
       { entry_id: "replacement-1", text: "Replacement 1", source_refs: '["synthetic:replacement"]' },
     ]);
-    mutatePublished(database, { type: "delete", conversation_id: "replacement", vectors: true });
+    mutatePublished(database, { type: "delete", ids: ["replacement"], vectors: true });
     assert.ok(candidateRanks(database, queryBytes, 2).every(row => !ranked.some(previous => previous.id === row.id)));
     assert.equal(count(), 32768);
     const statements = new Map(database.statements.map(statement => [statement.sourceSQL, statement]));

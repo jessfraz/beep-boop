@@ -1,5 +1,4 @@
 use crate::embeddings::{EmbeddingBatch, EmbeddingPurpose};
-use crate::feedback::{FeedbackBundle, FeedbackContext, FeedbackReceipt};
 use crate::history::{HistoryGap, HistoryItem, HistoryRequest, HistoryResponse, HistoryThread};
 use crate::instructions::{GuidanceSnapshot, GuidanceSource};
 use crate::machines::MachineSnapshot;
@@ -15,59 +14,6 @@ use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u32 = 1;
 
-/// Pi's own-conversation ledger. Imported transcripts and fork ancestors are not
-/// billed again; reasoning and one-hour cache writes are subsets, not extra tokens.
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
-pub struct UsageTokens {
-    #[ts(type = "number")]
-    pub input: u64,
-    #[ts(type = "number")]
-    pub output: u64,
-    #[ts(type = "number")]
-    pub cache_read: u64,
-    #[ts(type = "number")]
-    pub cache_write: u64,
-    #[ts(type = "number | null")]
-    pub cache_write_1h: Option<u64>,
-    #[ts(type = "number | null")]
-    pub reasoning: Option<u64>,
-    #[ts(type = "number")]
-    pub total: u64,
-}
-
-/// Native SDK estimates are API-equivalent USD, never a provider invoice or
-/// ChatGPT subscription spend. A zero/unknown native price is unavailable.
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum UsageCost {
-    ApiEstimate {
-        input_usd: f64,
-        output_usd: f64,
-        cache_read_usd: f64,
-        cache_write_usd: f64,
-        total_usd: f64,
-    },
-    Unavailable,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
-pub struct UsageBucket {
-    /// Pi's provider/model key, or tool name for the tool ledger.
-    pub name: String,
-    pub tokens: UsageTokens,
-    pub cost: UsageCost,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
-pub struct RequestTiming {
-    pub entry_id: String,
-    pub provider: String,
-    pub model: String,
-    pub started_at_ms: f64,
-    /// Native monotonic request duration; absent in legacy/deferred entries.
-    pub duration_ms: Option<f64>,
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 pub struct TelemetryStatus {
     pub available: bool,
@@ -75,19 +21,6 @@ pub struct TelemetryStatus {
     pub dropped_spans: u64,
     #[ts(type = "number")]
     pub dropped_measurements: u64,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
-pub struct ConversationUsage {
-    pub conversation_id: String,
-    /// False means Pi has no ledger for this conversation, not measured zero.
-    pub recorded: bool,
-    pub models: Vec<UsageBucket>,
-    pub tools: Vec<UsageBucket>,
-    /// Samples from the last 20 native entries, not a lifetime duration total.
-    pub recent_requests: Vec<RequestTiming>,
-    pub recent_entry_limit: u32,
-    pub telemetry: TelemetryStatus,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -108,7 +41,7 @@ pub struct CoordinatorSettings {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS, Default)]
 pub struct WorkerCapabilities {
     #[serde(default)]
-    pub resume_agent: bool,
+    pub inspect_legacy_worker: bool,
     #[serde(default)]
     pub browser: bool,
     #[serde(default)]
@@ -447,28 +380,6 @@ pub struct ModelOption {
     pub fast: bool,
 }
 
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
-pub struct ConversationSettings {
-    pub conversation_id: String,
-    pub task_id: Option<TaskId>,
-    pub agent_id: Option<String>,
-    pub model: ModelSelection,
-    pub catalog: Vec<ModelOption>,
-}
-
-/// Saved conversation identity and metadata; listing never starts execution.
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
-pub struct SavedConversation {
-    pub conversation_id: String,
-    pub title: String,
-    #[ts(type = "number | null")]
-    pub updated_at: Option<i64>,
-    pub task_id: Option<TaskId>,
-    pub agent_id: Option<String>,
-    pub host: Option<String>,
-    pub source_thread_id: Option<String>,
-}
-
 /// Trusted direct-input transport metadata, never inferred from text or host.
 /// Omission is unknown, including legacy clients and non-human work.
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -492,15 +403,6 @@ pub enum TaskMessageSender {
     },
 }
 
-/// Used only when an idle chief starts a new turn; active work keeps its context.
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
-pub struct MainInputContext {
-    pub instructions: String,
-    pub origin_host_id: Option<String>,
-    pub cwd: String,
-    pub hosts: Vec<WorkerHost>,
-}
-
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 pub struct RuntimeRequest {
     pub version: u32,
@@ -511,11 +413,18 @@ pub struct RuntimeRequest {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeCommand {
-    ConversationUsage {
-        conversation_id: String,
+    ReconcileLegacyWorker {
+        task_id: TaskId,
     },
-    Attachment {
-        request: crate::attachments::AttachmentRequest,
+    CodexThreads {
+        host_id: String,
+        cursor: Option<String>,
+        archived: bool,
+    },
+    BindCodexThread {
+        task_id: TaskId,
+        host_id: String,
+        thread_id: String,
     },
     RunBackground {
         settings: crate::background::BackgroundSettings,
@@ -555,7 +464,6 @@ pub enum RuntimeCommand {
     ConnectWorker {
         node: AgentNode,
     },
-    Watch,
     SourceStates,
     SourceDiagnostics,
     IngestSource {
@@ -577,135 +485,17 @@ pub enum RuntimeCommand {
     Usage {
         provider: crate::models::ModelProvider,
     },
-    AttachMain,
-    /// Long-lived, read-only observation of the existing root conversation.
-    ObserveMain {
-        input_ids: Vec<String>,
-    },
-    /// Owner-independent admission using Pi's durable request identity.
-    MainInput {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        origin: Option<InputOrigin>,
-        input_id: String,
-        input: String,
-        mode: InputMode,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        context: Option<MainInputContext>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        attachments: Option<Vec<crate::attachments::AttachmentRef>>,
-    },
-    MainInterrupt,
-    MainFeedback {
-        description: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        attachments: Option<Vec<crate::attachments::AttachmentRef>>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        input_id: Option<String>,
-    },
-    /// Native clients share the authenticated local/tailnet transport.
-    Native {
-        request: crate::native::NativeRequest,
-    },
-    DetachMain,
-    ConversationSettings {
-        task_id: Option<TaskId>,
-        agent_id: Option<String>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        conversation_id: Option<String>,
-        change: Option<ConversationChange>,
-        #[serde(default)]
-        catalog: bool,
-    },
     Logout,
-    Chat {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        origin: Option<InputOrigin>,
-        input: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        input_id: Option<String>,
-        instructions: String,
-        model: Option<ModelSelection>,
-        origin_host_id: Option<String>,
-        cwd: String,
-        hosts: Vec<WorkerHost>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        attachments: Option<Vec<crate::attachments::AttachmentRef>>,
-    },
     SearchTasks {
         query: String,
     },
     ListTasks,
-    ListConversations {
-        query: String,
-        cursor: Option<String>,
-        limit: u32,
-    },
-    /// Observe a saved conversation without claiming its execution.
-    AttachConversation {
-        conversation_id: String,
-        #[serde(default)]
-        input_ids: Vec<String>,
-    },
-    DetachConversation,
-    /// Admit input independently of any observing terminal's lifetime.
-    ConversationInput {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        origin: Option<InputOrigin>,
-        conversation_id: String,
-        input_id: String,
-        input: String,
-        mode: InputMode,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        context: Option<MainInputContext>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        attachments: Option<Vec<crate::attachments::AttachmentRef>>,
-    },
-    ConversationInterrupt {
-        conversation_id: String,
-    },
     ListResources,
     CollectResources {
         host_id: String,
     },
     ReadTask {
         task_id: TaskId,
-    },
-    ReadHistory {
-        task_id: Option<TaskId>,
-        agent_id: Option<String>,
-        cursor: Option<String>,
-    },
-    ReadToolDetails {
-        entry_id: String,
-        call_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        task_id: Option<TaskId>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        agent_id: Option<String>,
-    },
-    Feedback {
-        description: String,
-        context: FeedbackContext,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        input_id: Option<String>,
-    },
-    ReadFeedback {
-        id: Option<String>,
     },
     ImportCodex {
         hosts: Vec<String>,
@@ -715,38 +505,14 @@ pub enum RuntimeCommand {
     },
     ImportStatus,
     RetryHistoryIndex,
-    TaskInput {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        origin: Option<InputOrigin>,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        sender_conversation_id: Option<String>,
-        task_id: TaskId,
-        input_id: String,
-        input: String,
-        mode: InputMode,
-    },
-    AnnotateTranscript {
-        conversation_id: String,
-        entries: Vec<TranscriptAnnotation>,
-    },
-    Notifications {
-        request: crate::notifications::NotificationRequest,
+    ListNotices {
+        cursor: Option<String>,
     },
     SearchHistory {
         query: String,
         limit: u32,
         #[serde(default)]
         mode: SearchMode,
-    },
-    ReadConversation {
-        conversation_id: String,
-        cursor: Option<String>,
-    },
-    OpenConversation {
-        conversation_id: String,
-        host: Option<String>,
     },
     RevokeAllocation {
         task_id: TaskId,
@@ -755,40 +521,6 @@ pub enum RuntimeCommand {
         #[ts(optional)]
         agent_id: Option<String>,
     },
-    RunTask {
-        task_id: TaskId,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        agent_id: Option<String>,
-        allocation_id: String,
-        binding: WorkerRef,
-        instructions: String,
-        model: ModelSelection,
-        cwd: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        interactive: Option<bool>,
-    },
-    WorkerInput {
-        input_id: String,
-        input: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        attachments: Option<Vec<crate::attachments::AttachmentRef>>,
-    },
-    SubmitInput {
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        origin: Option<InputOrigin>,
-        input_id: String,
-        input: String,
-        mode: InputMode,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        attachments: Option<Vec<crate::attachments::AttachmentRef>>,
-    },
-    DetachWorker,
-    Interrupt,
     HostReply {
         call_id: String,
         result: HostResult,
@@ -820,6 +552,13 @@ pub struct WorkerLaunch {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+pub struct SourceNotice {
+    pub id: String,
+    pub task_id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, JsonSchema, TS)]
 pub struct SourceRef {
     pub provider: String,
     pub account: String,
@@ -1014,6 +753,10 @@ pub enum TaskAgentState {
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 pub struct TaskInput {
+    /// Root journal entry admitted for delivery to the native inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notice_entry: Option<String>,
     /// Direct transport metadata retained in the durable task outbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -1097,6 +840,12 @@ pub struct SourceState {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostCommand {
+    InspectLegacyWorker {
+        binding: WorkerRef,
+    },
+    Codex {
+        request: crate::codex_work::CodexRequest,
+    },
     AttachmentWrite {
         attachment: crate::attachments::AttachmentRef,
         offset: u32,
@@ -1124,9 +873,6 @@ pub enum HostCommand {
     Embed {
         texts: Vec<String>,
         purpose: EmbeddingPurpose,
-    },
-    InspectWorker {
-        binding: WorkerRef,
     },
     OnNode {
         host_id: String,
@@ -1180,41 +926,17 @@ pub enum HostCommand {
         old: String,
         new: String,
     },
-    SpawnWorker {
-        host: WorkerHost,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        parent: Option<WorkerRef>,
-        task_id: TaskId,
-        allocation_id: String,
-        title: String,
-    },
-    SpawnSubagent {
-        host: WorkerHost,
-        parent: WorkerRef,
-        task_id: TaskId,
-        agent_id: String,
-        allocation_id: String,
-        title: String,
-    },
-    ResumeWorker {
-        host: WorkerHost,
-        binding: WorkerRef,
-        task_id: TaskId,
-        allocation_id: String,
-    },
-    ResumeAgentWorker {
-        host: WorkerHost,
-        binding: WorkerRef,
-        task_id: TaskId,
-        agent_id: String,
-        allocation_id: String,
-    },
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostResult {
+    LegacyWorkerAbsent {
+        absent: bool,
+    },
+    Codex {
+        response: crate::codex_work::CodexResponse,
+    },
     AttachmentWritten {
         next_offset: u32,
         path: Option<String>,
@@ -1246,9 +968,6 @@ pub enum HostResult {
     Embeddings {
         batch: EmbeddingBatch,
     },
-    WorkerPresence {
-        presence: WorkerPresence,
-    },
     ContextMatches {
         matches: Vec<ContextMatch>,
         truncated: bool,
@@ -1267,12 +986,6 @@ pub enum HostResult {
         truncated: bool,
     },
     Written,
-    Spawned {
-        binding: WorkerRef,
-    },
-    CreationUncertain {
-        session_id: Option<String>,
-    },
     Failed {
         message: String,
         /// Missing on older workers; absence makes no claim about execution.
@@ -1306,11 +1019,8 @@ pub struct RuntimeEvent {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeEventKind {
-    ConversationUsage {
-        usage: ConversationUsage,
-    },
-    Attachment {
-        response: crate::attachments::AttachmentResponse,
+    CodexThreads {
+        page: crate::codex_work::CodexThreadPage,
     },
     JobRun {
         run: crate::background::JobRunReceipt,
@@ -1330,15 +1040,6 @@ pub enum RuntimeEventKind {
     Usage {
         usage: crate::usage::UsageAvailability,
     },
-    FeedbackReady {
-        receipt: FeedbackReceipt,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        input_id: Option<String>,
-    },
-    Feedback {
-        bundle: Box<FeedbackBundle>,
-    },
     ImportProgress {
         progress: ImportProgress,
     },
@@ -1346,17 +1047,10 @@ pub enum RuntimeEventKind {
         matches: Vec<SavedMatch>,
         gaps: Vec<String>,
     },
-    Conversations {
-        items: Vec<SavedConversation>,
-        next_cursor: Option<String>,
-    },
     Configured,
-    Notifications {
-        status: crate::notifications::NotificationStatus,
-    },
-    TranscriptAnnotated {
-        conversation_id: String,
-        entries: Vec<TranscriptAnnotation>,
+    Notices {
+        notices: Vec<SourceNotice>,
+        cursor: Option<String>,
     },
     NodeRegistered {
         host_id: String,
@@ -1406,79 +1100,6 @@ pub enum RuntimeEventKind {
     AuthStatus {
         status: AuthStatus,
     },
-    ConversationSettings {
-        settings: ConversationSettings,
-    },
-    MainReady {
-        /// Advertised by the runtime that persists and projects transport provenance.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        input_origins: Option<bool>,
-        /// Missing on legacy runtimes; native clients gate typed settings per connection.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        conversation_settings: Option<bool>,
-        conversation_id: String,
-        model: ModelSelection,
-        cwd: String,
-    },
-    ConversationReady {
-        conversation: SavedConversation,
-        model: ModelSelection,
-        cwd: String,
-        working: bool,
-    },
-    ConversationState {
-        working: bool,
-    },
-    Answer {
-        conversation_id: String,
-        text: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        entry_id: Option<String>,
-    },
-    History {
-        conversation_id: String,
-        messages: Vec<HistoryMessage>,
-        next_cursor: Option<String>,
-        // The final frame in this page, even when the worker stays open.
-        #[serde(default)]
-        page_complete: bool,
-    },
-    ToolDetails {
-        details: crate::native::ToolDetails,
-    },
-    TaskReady {
-        conversation_id: String,
-        title: String,
-    },
-    WorkerIdle,
-    InputRejected {
-        input_id: String,
-        message: String,
-    },
-    InputAccepted {
-        input_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[ts(optional)]
-        work: Option<InputWorkState>,
-    },
-    /// The native submission has been placed into the conversation transcript.
-    InputPlaced {
-        input_id: String,
-        entry_id: String,
-    },
-    TextDelta {
-        text: String,
-    },
-    Activity {
-        activity: ModelActivity,
-    },
-    Message {
-        message: HistoryMessage,
-    },
-    Interrupted,
     HostCancel {
         call_id: String,
     },
@@ -1523,6 +1144,37 @@ pub struct ToolHistory {
     pub call_id: String,
     pub name: String,
     pub status: ToolStatus,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolDetails {
+    Available {
+        call_id: String,
+        name: String,
+        status: ToolStatus,
+        input: ToolDetailContent,
+        output: ToolDetailContent,
+    },
+    Unavailable {
+        call_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolDetailContent {
+    Text { text: String, truncated: bool },
+    Unavailable { reason: ToolDetailUnavailable },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolDetailUnavailable {
+    NotRecorded,
+    Pending,
+    LookupLimit,
+    Unsupported,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
@@ -1715,33 +1367,6 @@ pub enum InputMode {
     FollowUp,
 }
 
-/// Durable processing state, separate from acknowledgement of a saved input.
-#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum InputWorkState {
-    Queued,
-    Running,
-    Completed { answer_entry_id: String },
-    Blocked { reason: InputBlockReason },
-    Stopped,
-}
-
-#[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum InputBlockReason {
-    Faulted,
-    Interrupted,
-    ModelError,
-    NoModel,
-    NothingToAnswer,
-    Orphaned,
-    TurnLimit,
-    MissingTask,
-    TaskTooOld,
-    MigrationFailed,
-    RestartLimit,
-}
-
 #[derive(
     Clone,
     Copy,
@@ -1781,6 +1406,9 @@ pub struct ImportedConversation {
 /// Coverage metadata for discovery and status reads, never an import record.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 pub struct ImportedConversationSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_id: Option<String>,
     pub source: HistoryProvider,
     pub thread: HistoryThread,
     pub conversation_id: String,
@@ -1900,8 +1528,8 @@ pub enum ErrorCode {
 mod tests {
     use crate::protocol::{
         HistoryMessage, HistoryProvider, HistoryRole, ImportedConversation,
-        ImportedConversationSummary, RuntimeCommand, RuntimeEventKind, SearchMode, TaskRecord,
-        TaskWorkflow, ToolHistory, ToolStatus,
+        ImportedConversationSummary, RuntimeCommand, SearchMode, TaskRecord, TaskWorkflow,
+        ToolHistory, ToolStatus,
     };
 
     fn retained_task() -> TaskRecord {
@@ -2065,36 +1693,6 @@ mod tests {
     }
 
     #[test]
-    fn history_page_completion_is_additive_for_older_wire_messages() {
-        let old: RuntimeEventKind = serde_json::from_str(
-            r#"{"type":"history","conversation_id":"saved","messages":[],"next_cursor":null}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            old,
-            RuntimeEventKind::History {
-                page_complete: false,
-                ..
-            }
-        ));
-        let complete = RuntimeEventKind::History {
-            conversation_id: "saved".into(),
-            messages: vec![],
-            next_cursor: None,
-            page_complete: true,
-        };
-        let round_trip: RuntimeEventKind =
-            serde_json::from_slice(&serde_json::to_vec(&complete).unwrap()).unwrap();
-        assert!(matches!(
-            round_trip,
-            RuntimeEventKind::History {
-                page_complete: true,
-                ..
-            }
-        ));
-    }
-
-    #[test]
     fn existing_environment_reads_do_not_request_machine_probes() {
         let command: RuntimeCommand = serde_json::from_str(r#"{"type":"environment"}"#).unwrap();
         assert!(matches!(
@@ -2141,24 +1739,6 @@ mod tests {
         assert_eq!(decoded.tool, message.tool);
         assert!(matches!(decoded.role, HistoryRole::Tool));
         assert!(decoded.final_chunk);
-        let legacy_answer: RuntimeEventKind = serde_json::from_str(
-            r#"{"type":"answer","conversation_id":"main","text":"Older answer"}"#,
-        )
-        .unwrap();
-        assert!(matches!(
-            legacy_answer,
-            RuntimeEventKind::Answer { entry_id: None, .. }
-        ));
-        let answer = RuntimeEventKind::Answer {
-            conversation_id: "main".into(),
-            text: "Stored answer".into(),
-            entry_id: Some("native-entry".into()),
-        };
-        let decoded: RuntimeEventKind =
-            serde_json::from_slice(&serde_json::to_vec(&answer).unwrap()).unwrap();
-        assert!(
-            matches!(decoded, RuntimeEventKind::Answer { entry_id: Some(entry_id), .. } if entry_id == "native-entry")
-        );
     }
 
     #[test]

@@ -21,8 +21,20 @@ export type Embed = (texts: string[], purpose: EmbeddingPurpose) => Promise<Embe
 type Row = Record<string, SQLOutputValue>;
 type Chunk = Omit<SearchRecord, "source_refs"> & { part: number; hash: string; source_set: string };
 type RankedChunk = { id: number; value: number };
+class MissingSearchSource extends Error {
+  constructor(readonly original: Error) { super(original.message, { cause: original }); }
+}
+
+async function* firstPublicationRecords(id: string, records: (id: string) => AsyncIterable<SearchRecord>): AsyncIterable<SearchRecord> {
+  try { yield* records(id); }
+  catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") throw new MissingSearchSource(error);
+    throw error;
+  }
+}
+
 const CHUNKER = "message-utf8-2048-overlap-256-v4";
-const SOURCE_PROJECTION = "observed-source-revisions-v2";
+const SOURCE_PROJECTION = "codex-source-revisions-v5";
 const BATCH = 16;
 
 function string(row: Row, key: string): string {
@@ -174,10 +186,20 @@ export class SearchIndex {
       this.db.prepare("INSERT OR REPLACE INTO metadata VALUES('chunker',?)").run(CHUNKER);
     }
     const projection = this.db.prepare("SELECT value FROM metadata WHERE key='source_projection'").get();
-    if (projection === undefined || string(projection, "value") !== SOURCE_PROJECTION) {
-      // Reproject existing chunks with their cached vectors, preserving the space.
-      this.db.exec("UPDATE conversations SET dirty=1, revision=revision+1");
-      this.db.prepare("INSERT OR REPLACE INTO metadata VALUES('source_projection',?)").run(SOURCE_PROJECTION);
+    const version = projection === undefined ? "" : string(projection, "value");
+    if (version !== SOURCE_PROJECTION) {
+      this.db.exec("BEGIN IMMEDIATE");
+      try {
+        if (this.db.prepare("SELECT 1 FROM conversations LIMIT 1").get()) {
+          this.db.exec("DELETE FROM metadata WHERE key='codex_scope_after'");
+          this.db.prepare("INSERT OR REPLACE INTO metadata VALUES('codex_scope_pending','1')").run();
+          if (!["observed-source-revisions-v2", "codex-source-revisions-v3", "codex-source-revisions-v4"].includes(version)) {
+            this.db.exec("UPDATE conversations SET dirty=1, revision=revision+1");
+          }
+        }
+        this.db.prepare("INSERT OR REPLACE INTO metadata VALUES('source_projection',?)").run(SOURCE_PROJECTION);
+        this.db.exec("COMMIT");
+      } catch (error) { this.db.exec("ROLLBACK"); throw error; }
     }
     // After bootstrap this connection only reads. Every file-backed write has
     // one asynchronous owner, including small writes that could wait on its lock.
@@ -284,15 +306,96 @@ export class SearchIndex {
     });
   }
   delete(conversation_id: string): Promise<void> {
-    return this.mutate(() => this.publish({ type: "delete", conversation_id, vectors: this.space !== undefined }));
+    return this.removeOwners([conversation_id]);
+  }
+  private removeOwners(ids: string[]): Promise<void> {
+    return this.mutate(() => this.publish({ type: "delete", ids, vectors: this.space !== undefined }));
+  }
+  needsScopeCheck(): boolean {
+    return this.db.prepare("SELECT 1 FROM metadata WHERE key='codex_scope_pending'").get() !== undefined;
+  }
+  async restrictToCodex(inventory: AsyncIterable<SearchWatermark>, originals: (id: string, entries: string[]) => Promise<string[]>): Promise<void> {
+    if (!this.needsScopeCheck()) return;
+    const retained = new Set<string>();
+    for await (const item of inventory) retained.add(item.conversation_id);
+    const cursor = this.db.prepare("SELECT value FROM metadata WHERE key='codex_scope_after'").get()?.value;
+    let ownerAfter = typeof cursor === "string" ? cursor : "";
+    const entries = this.db.prepare(`SELECT entry_id FROM chunks WHERE conversation_id=? AND entry_id>?
+      UNION SELECT entry_id FROM staging WHERE conversation_id=? AND entry_id>?
+      ORDER BY entry_id LIMIT 64`);
+    for (;;) {
+      const owners = this.db.prepare("SELECT id FROM conversations WHERE id>? ORDER BY id LIMIT 64").all(ownerAfter);
+      if (!owners.length) break;
+      const stale: string[] = [];
+      for (const row of owners) {
+        const id = string(row, "id");
+        if (!retained.has(id)) { stale.push(id); continue; }
+        // Owner identity alone cannot prove that every indexed entry came
+        // from Codex. Interrupted imports can have staged text and vectors for
+        // entries that never appeared in the published generation.
+        let after = "";
+        for (;;) {
+          const page = entries.all(id, after, id, after).map(row => string(row, "entry_id"));
+          if (!page.length) break;
+          const valid = new Set(await originals(id, page));
+          const removed = page.filter(entry => !valid.has(entry));
+          if (removed.length) await this.mutate(() => this.publish({ type: "trim", conversation_id: id, entries: removed, vectors: this.space !== undefined }));
+          after = page[page.length - 1]!;
+        }
+      }
+      if (stale.length) await this.removeOwners(stale);
+      ownerAfter = string(owners[owners.length - 1]!, "id");
+      await this.mutate(() => this.publish({ type: "scope", after: ownerAfter }));
+    }
+    await this.mutate(() => this.publish({ type: "scope", after: null }));
   }
   async reconcile(inventory: AsyncIterable<SearchWatermark>, records: (id: string) => AsyncIterable<SearchRecord>, embed: Embed): Promise<void> {
-    const seen = new Set<string>();
-    for await (const item of inventory) {
-      seen.add(item.conversation_id); const checkpoint = this.checkpoint(item.conversation_id);
-      if (checkpoint?.watermark !== item.watermark || checkpoint.dirty) await this.upsert(item.conversation_id, item.watermark, records(item.conversation_id), embed);
+    // The complete, retained import ledger includes offline hosts. Finish its
+    // inventory before retiring any owner, independently of embedding uptime.
+    const unchecked = this.needsScopeCheck();
+    const retained = new Map<string, string>();
+    for await (const item of inventory) retained.set(item.conversation_id, item.watermark);
+    const stale: string[] = [], published = new Set<string>(), clean = new Map<string, string>();
+    for (const row of this.db.prepare("SELECT id,watermark,dirty FROM conversations").iterate()) {
+      const id = string(row, "id"), watermark = string(row, "watermark");
+      if (!retained.has(id)) stale.push(id);
+      else {
+        if (watermark !== "") published.add(id);
+        if (number(row, "dirty") === 0) clean.set(id, watermark);
+      }
     }
-    for (const row of this.db.prepare("SELECT id FROM conversations").all()) if (!seen.has(string(row, "id"))) await this.delete(string(row, "id"));
+    for (let offset = 0; offset < stale.length; offset += 64) await this.removeOwners(stale.slice(offset, offset + 64));
+    // Interrupted staging leaves the first watermark empty. A completed
+    // metadata-only chat has a published watermark even when it has no chunks.
+    const fresh: string[] = [], refresh: string[] = [];
+    for (const id of retained.keys()) (published.has(id) ? refresh : fresh).push(id);
+    const ordered = fresh.concat(refresh);
+    const checkpoints = this.db.prepare("SELECT c.id,c.watermark FROM json_each(?) ids JOIN conversations c ON c.id=ids.value WHERE c.dirty=0");
+    let verifiedThrough = stale.length === 0 ? ordered.length : 0, readAhead = 64;
+    const missingSources: Error[] = [];
+    for (let offset = 0; offset < ordered.length;) {
+      // An awaited write can invalidate any later checkpoint. Read clean runs
+      // together and check one owner first when consecutive owners need work.
+      if (!unchecked && offset === verifiedThrough) {
+        const batch = ordered.slice(offset, offset + readAhead); clean.clear();
+        for (const row of checkpoints.all(JSON.stringify(batch))) clean.set(string(row, "id"), string(row, "watermark"));
+        verifiedThrough = offset + batch.length; readAhead = 64;
+      }
+      const id = ordered[offset++]!, watermark = retained.get(id)!;
+      if (!unchecked && clean.get(id) === watermark) continue;
+      try {
+        await this.upsert(id, watermark, published.has(id) ? records(id) : firstPublicationRecords(id, records), embed);
+      } catch (error) {
+        if (!(error instanceof MissingSearchSource)) throw error;
+        // Keep its dirty reservation for a later retry. Other owners can still
+        // publish without this cold original or exposing its incomplete staging.
+        missingSources.push(error.original);
+      }
+      verifiedThrough = offset; readAhead = 1;
+    }
+    if (missingSources.length === 1) throw missingSources[0];
+    if (missingSources.length > 1) throw new AggregateError(missingSources, `Missing source evidence for ${missingSources.length} Codex chats: ${missingSources[0]!.message}`);
+    if (unchecked) await this.mutate(() => this.publish({ type: "scope", after: null }));
   }
   async rebuild(inventory: AsyncIterable<SearchWatermark>, records: (id: string) => AsyncIterable<SearchRecord>, embed: Embed): Promise<void> {
     await this.mutate(async () => { await this.publish({ type: "reset" }); this.space = undefined; });
@@ -301,6 +404,7 @@ export class SearchIndex {
   async search(query: string, embed: Embed | undefined, source_refs: string[] = [], limit = 8, mode: SearchMode = "semantic"): Promise<SearchResult> {
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Error("Search limit must be 1 to 50");
     if (this.closed) throw new Error("Search index is closed");
+    if (this.needsScopeCheck()) return { candidates: [], gaps: ["Verifying the Codex-only search index"] };
     let vector: Uint8Array | null = null, selected: EmbeddingSpace | null = null;
     const gaps: string[] = [];
     if (query.trim().length > 0 && embed !== undefined) {
@@ -335,6 +439,7 @@ export function readPublished(db: DatabaseSync, input: PublishedSearch): SearchR
   const { query, source_refs, limit, mode } = input;
   db.exec("BEGIN");
   try {
+    if (db.prepare("SELECT 1 FROM metadata WHERE key='codex_scope_pending'").get()) return { candidates: [], gaps: ["Verifying the Codex-only search index"] };
     let dense: RankedChunk[] = []; let lexical: RankedChunk[] = [];
     const gaps: string[] = []; const take = Math.min(200, limit * 10);
     const exactIds = new Set<number>();

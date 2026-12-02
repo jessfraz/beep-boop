@@ -1,10 +1,9 @@
 pub mod attachments;
-pub mod chat_commands;
+pub mod codex_work;
 pub mod config;
 pub mod context;
 pub mod discovery;
 pub mod embeddings;
-pub mod feedback;
 pub mod history;
 pub mod host;
 pub mod models;
@@ -18,6 +17,7 @@ pub mod background;
 pub mod broker;
 pub mod browser;
 pub mod callback;
+pub mod codex;
 pub mod instructions;
 pub mod intake;
 pub mod job_view;
@@ -26,8 +26,6 @@ pub mod machines;
 pub mod source_view;
 pub mod sources;
 pub mod tailnet;
-pub mod tui;
 pub mod usage;
 
-pub mod native;
 pub mod notifications;

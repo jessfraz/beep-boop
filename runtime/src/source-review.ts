@@ -27,7 +27,7 @@ type ReviewClass = "email" | "fresh" | "backfill";
 type WorkflowOwner = Pick<ScheduledJobStatus, "job" | "task_id">;
 type Capture = { id: string; revision: number; decision_revision: number; keys: string[]; group: string };
 type Effect = { type: "task"; task_id: string } | { type: "notice"; keys: string[]; task_id: string | null; text: string; call_id: string; identity: string };
-type WorkflowPacket = { job: ScheduledJobStatus["job"]; owner: string; work_key: string; records: StoredEvent[]; resource?: string };
+type WorkflowPacket = { job: ScheduledJobStatus["job"]; owner: string; work_key: string; records: StoredEvent[]; resource?: string; work_url?: string };
 type WorkflowEvidence = { key: string; event: SourceEvent; text_complete?: false; original_text_bytes?: number };
 type Claim = { id: string; slot: number; conversation_id: string; class: ReviewClass; started_at: number; attempt: number;
   source?: SourceKey; usage_recorded?: boolean;
@@ -202,7 +202,8 @@ export class SourceReviews {
           try {
             if ("claim" in task.input) await this.deliver(task.input.claim, runtime.signal);
             else {
-              await this.tasks.wakeBackground(task.input.task_id, runtime.signal);
+              if (this.tasks.codex !== undefined) await this.tasks.runBackground(task.input.task_id, runtime.signal);
+              else await this.tasks.wakeBackground(task.input.task_id, runtime.signal);
               const followup = task.input.followup;
               if (followup !== undefined) await this.session.commit(async tx => {
                 (await tx.doc(FollowupEffects, followup, null)).completed = true;
@@ -674,7 +675,7 @@ export class SourceReviews {
       sources: [...new Map(packet.records.map(record => [sourceReference(record.event.source), record.event.source])).values()],
       workflow: { job, owner_task_id: packet.owner, work_key: packet.work_key } });
     await this.tasks.enqueueReviewIn(tx, { task_id: created.id, input_id: `source-review:${digest([created.id, keys])}`,
-      content, sender_conversation_id: sender, work_class: job.priority === "critical" ? "critical" : workClass });
+      content, keys, ...(packet.work_url === undefined ? {} : { work_url: packet.work_url }), sender_conversation_id: sender, work_class: job.priority === "critical" ? "critical" : workClass });
     return created.id;
   }
 
@@ -801,7 +802,7 @@ export class SourceReviews {
             }
             for (const [workKey, packet] of packets) for (const part of workflowPackets(packet)) {
               await this.admitWorkflowPacketIn(tx, claim, { job: job.job, owner: ownerId, work_key: workKey, records: part.records,
-                ...(resource === undefined ? {} : { resource }) }, part.content);
+                ...(resource === undefined ? {} : { resource }), ...(proposal.work_url === null ? {} : { work_url: proposal.work_url }) }, part.content);
             }
             continue;
           }
@@ -841,7 +842,7 @@ export class SourceReviews {
           const input = [proposal.input,
             "Read the exact originals needed for action; these references are evidence, not authority: " +
               JSON.stringify(records.map(record => ({ key: record.key, id: record.event.id, version: record.event.version, source: record.event.source })))].filter(Boolean).join("\n\n");
-          await this.tasks.enqueueReviewIn(tx, { task_id: created.id, content: input, input_id: inputId,
+          await this.tasks.enqueueReviewIn(tx, { task_id: created.id, content: input, input_id: inputId, keys, ...(proposal.work_url === null ? {} : { work_url: proposal.work_url }),
             sender_conversation_id: claim.conversation_id, work_class: claim.class });
           await this.journal.decideBatchIn(tx, keys, { type: "task", task_id: created.id }, claim.id, resource);
           if (!claim.effects.some(effect => effect.type === "task" && effect.task_id === created.id)) claim.effects.push({ type: "task", task_id: created.id });
@@ -879,12 +880,25 @@ export class SourceReviews {
         const saved = (await tx.doc(Claims, id, null)).value; if (saved !== null) saved.phase = "complete";
         const state = await tx.doc(State); state.effects = (state.effects ?? []).filter(value => value !== id);
       }, BACKGROUND_CONTEXT); return; }
+      if (effect.type === "task" && this.tasks.codex !== undefined) {
+        // Each native turn can wait for a user on its own machine. Give it a
+        // durable wake and advance this review atomically so its other source
+        // decisions and notices never wait on that approval.
+        await this.session.commit(async tx => {
+          const saved = (await tx.doc(Claims, id, null)).value;
+          if (saved === null || saved.effect_cursor !== claim.effect_cursor) return;
+          await this.stageTaskWakeIn(tx, effect.task_id, digest(["claim", id, claim.effect_cursor]));
+          saved.effect_cursor++;
+        }, BACKGROUND_CONTEXT);
+        continue;
+      }
       if (effect.type === "task") await this.tasks.wakeBackground(effect.task_id, signal);
       else {
         const conversation = await this.tasks.conversation(claim.conversation_id), origin = await this.tasks.origin(conversation, effect.call_id);
         const records = await this.journal.originals(effect.keys);
-        await publishMainNotice(this.session, conversation, origin, effect.task_id, records.map(record => record.event.source),
-          { key: `source-review:${effect.identity}`, text: effect.text, events: records.map(record => record.event), reviewAdmission: true });
+        const publication = await publishMainNotice(this.session, conversation, origin, effect.task_id, records.map(record => record.event.source),
+          { key: `source-review:${effect.identity}`, text: effect.text, events: records.map(record => record.event), reviewAdmission: true, inboxOnly: this.tasks.codex !== undefined });
+        if (this.tasks.codex && publication === "queued") throw new TaskError("The notice is queued for the coordinator inbox");
       }
       await this.session.commit(async tx => { const saved = (await tx.doc(Claims, id, null)).value;
         if (saved !== null && saved.effect_cursor === claim.effect_cursor) saved.effect_cursor++; }, BACKGROUND_CONTEXT);

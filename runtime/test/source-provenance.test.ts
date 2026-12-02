@@ -6,13 +6,14 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
-import { createModels, fauxAssistantMessage, fauxProvider } from "@earendil-works/pi-ai";
+import { createModels } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { SourceRef } from "../src/generated/SourceRef.js";
 import { ConversationModels } from "../src/models.js";
 import { SearchIndex, type Embed, type SearchRecord } from "../src/search.js";
 import { sourceReference, TaskStore } from "../src/tasks.js";
+import { HistoryStore } from "../src/history.js";
 import { fixtureModel } from "./model.js";
 
 const embed: Embed = async (texts) => ({ space: { id: "synthetic-source-provenance", model_revision: "fixture", model_digest: "fixture",
@@ -21,24 +22,26 @@ const embed: Embed = async (texts) => ({ space: { id: "synthetic-source-provenan
 test("task search retains every source across indexing and reopen for a conversation with many linked threads", async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "agent-source-provenance-")); const path = join(directory, "search.sqlite");
   const models = createModels();
-  const faux = fauxProvider({ provider: "openai", models: [{ id: "fixture" }], tokensPerSecond: 1_000_000 }); models.setProvider(faux.provider);
   const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
     { models, registry: createRegistry(), identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const tasks = new TaskStore(session, new ConversationModels(models));
   const sources: SourceRef[] = Array.from({ length: 1244 }, (_, index) => ({ provider: "mail", account: "fixture", thread_id: `thread-${index}` }));
-  const refs = sources.map(sourceReference).sort();
+  const codex = { provider: "codex", account: "local", thread_id: "sample-car" };
+  const refs = [...sources, codex].map(sourceReference).sort();
   try {
-    const task = await tasks.create({ title: "Vehicle maintenance", outcome: "Close the linked service requests", sources, model: fixtureModel });
-    const conversation = await tasks.conversation(task.conversation_id);
-    await tasks.inference.configure(conversation, fixtureModel, { instructions: "Record the service decision." });
-    for (let turn = 0; turn < 8; turn += 1) {
-      faux.setResponses([fauxAssistantMessage(`Service decision ${turn} retained.`)]);
-      const settled = await (await conversation.submit({ type: "input", content: `Automobile service decision ${turn}. `.repeat(200) }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
-      assert.equal(settled.status, "done");
-    }
+    const history = new HistoryStore(session); tasks.useHistory(history);
+    const saved = await history.import({host_id: "sample-host", thread: { id: codex.thread_id, title: "Vehicle maintenance",
+      cwd: "/work", created_at: 1, updated_at: 2, version: "v1", version_reliable: false, archived: false,
+      parent_thread_id: null, forked_from_id: null }, items: Array.from({ length: 16 }, (_, order) => {
+        const text = ("Automobile service decision " + order + ". ").repeat(200);
+        return { id: "item-" + order, turn_id: "turn-" + order, kind: "userMessage", role: "user", text, version: "v1",
+          order, timestamp_ms: order, data: { type: "userMessage", text }, assets: [] };
+      }), next_cursor: null, gaps: [], complete: true });
+    const task = await tasks.adopt(saved.conversation.conversation_id, { id: "vehicle", title: "Vehicle maintenance",
+      outcome: "Close the linked service requests", evidence: "Confirmed owner", sources, model: fixtureModel });
     const records: SearchRecord[] = []; for await (const record of tasks.records(task.conversation_id)) records.push(record);
     assert.ok(records.length >= 16); assert.ok(records.some((record) => Buffer.byteLength(record.text) > 4096));
-    assert.ok(records.every((record) => record.source_refs.length === sources.length));
+    assert.ok(records.every((record) => record.source_refs.length === refs.length));
     assert.ok(records.every(record => Object.isFrozen(record.source_refs) && record.source_refs === records[0]?.source_refs));
     const watermark = records.at(-1)?.entry_id; assert.ok(watermark);
     const expectedEntries = new Set(records.map((record) => record.entry_id));

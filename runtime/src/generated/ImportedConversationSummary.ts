@@ -6,7 +6,7 @@ import type { TaskId } from "./TaskId.js";
 /**
  * Coverage metadata for discovery and status reads, never an import record.
  */
-export type ImportedConversationSummary = { source: HistoryProvider, thread: HistoryThread, conversation_id: string, adopted_task_id: TaskId | null, complete: boolean,
+export type ImportedConversationSummary = { host_id?: string, source: HistoryProvider, thread: HistoryThread, conversation_id: string, adopted_task_id: TaskId | null, complete: boolean,
 /**
  * Bounded diagnostic examples. Full diagnostics remain in the import record.
  */

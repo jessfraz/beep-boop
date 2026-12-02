@@ -92,16 +92,39 @@ export class CodexImporter {
     // postwalk checkpoint, and this request retains both operations until drained.
     let indexingGap: string | undefined;
     const indexing = Promise.resolve().then(index).catch((error: unknown) => { indexingGap = `Initial search indexing: ${message(error)}`; });
+    let publishedIndexingGap: string | undefined;
     const publish = () => {
+      publishedIndexingGap = indexingGap;
       const snapshot = { ...progress, gaps: [...progress.gaps] };
       if (indexingGap !== undefined) addGap(snapshot, indexingGap);
       return this.publish(snapshot);
     };
     let nextProgress = performance.now() + 1_000;
     const checkpoint = async () => {
-      if (performance.now() < nextProgress) return;
+      if (performance.now() < nextProgress && publishedIndexingGap === indexingGap) return;
       nextProgress = performance.now() + 1_000;
       await publish();
+    };
+    // Keep only inventory metadata while a saved chat waits for a refresh.
+    // Checkpoints can contain large retry plans; reload them when work starts.
+    const refreshes = new Map<AgentNode, HistoryThread[]>();
+    const visit = async (node: AgentNode, thread: HistoryThread, discovering: boolean) => {
+      try {
+        const saved = await this.history.checkpoint(thread.id, node.host_id);
+        const unchanged = thread.version_reliable && saved?.version === thread.version;
+        if (unchanged && saved.complete) {
+          await this.history.reconcileLineage(thread);
+          progress.threads_unchanged += 1;
+        } else if (discovering && (saved !== undefined || await this.history.has(thread.id))) {
+          const pending = refreshes.get(node);
+          if (pending === undefined) refreshes.set(node, [thread]);
+          else pending.push(thread);
+        } else {
+          if (unchanged) await this.history.reconcileLineage(thread);
+          await this.thread(node.host_id, thread, saved, progress, call, checkpoint);
+        }
+      } catch (error) { addGap(progress, `${node.name}: ${thread.id}: ${message(error)}`); }
+      await checkpoint();
     };
     try {
       for (const [position, node] of nodes.entries()) {
@@ -119,15 +142,18 @@ export class CodexImporter {
                 const firstThread = progress.phase === "discovering";
                 progress.threads_seen += 1; progress.phase = "importing";
                 if (firstThread) await publish();
-                try { await this.thread(node.host_id, thread, progress, call, checkpoint); }
-                catch (error) { addGap(progress, `${node.name}: ${thread.id}: ${message(error)}`); }
-                await publish();
+                await visit(node, thread, true);
               }
               cursor = page.next_cursor;
               if (cursor !== null) { if (cursors.has(cursor)) throw new Error("History inventory repeated a cursor"); cursors.add(cursor); }
             } while (cursor !== null);
           } catch (error) { addGap(progress, `${node.name}: ${archived ? "archived" : "active"} inventory: ${message(error)}`); }
         }
+      }
+      for (const [node, threads] of refreshes) {
+        progress.host_id = node.host_id;
+        await publish();
+        for (const thread of threads) await visit(node, thread, false);
       }
       return await this.finish(progress, async () => { await indexing; await index(); });
     } finally { await indexing; }
@@ -140,13 +166,8 @@ export class CodexImporter {
     progress.phase = progress.gaps.length === 0 ? "complete" : "partial";
     await this.publish(progress, checkpoint); return progress;
   }
-  private async thread(host: string, thread: HistoryThread, progress: ImportProgress, call: HostCall,
-    checkpoint: () => Promise<void>): Promise<void> {
-    const saved = await this.history.checkpoint(thread.id, host);
-    if (thread.version_reliable && saved?.version === thread.version) {
-      await this.history.reconcileLineage(thread);
-      if (saved.complete) { progress.threads_unchanged += 1; return; }
-    }
+  private async thread(host: string, thread: HistoryThread, saved: ImportCheckpoint | undefined,
+    progress: ImportProgress, call: HostCall, checkpoint: () => Promise<void>): Promise<void> {
     let gaps: HistoryGap[] | undefined;
     if (thread.version_reliable && saved?.version === thread.version && saved.source_exhausted && saved.retry_pages !== undefined) {
       const planned = new Set(saved.retry_pages.flatMap((page) => page.gaps.map((gap) => JSON.stringify(gap))));

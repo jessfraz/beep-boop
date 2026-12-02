@@ -199,7 +199,7 @@ async function open(directory: string) {
   const session = await Harness.open(storage, { models, registry, identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const tasks = new TaskStore(session, new ConversationModels(models)); const executions = new Executions(); const sources = new SourceJournal(session, tasks);
   const tools = createAppTools(tasks, executions); const sourceTools = createSourceTools(sources, executions);
-  registry.install(tools.host); registry.install(tools.main); registry.install(tools.worker); registry.install(sourceTools.main);
+  registry.install(tools.host); registry.install(tools.main); registry.install(sourceTools.main);
   const notices: { task: string | null; text: string }[] = [];
   async function triage() {
     return sources.triage(command, (conversation) => executions.bind(conversation.id.toString(), {

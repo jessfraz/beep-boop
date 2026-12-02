@@ -11,7 +11,6 @@ import { openConversationDatabase } from "../src/conversation-database.js";
 import { CoordinatorEnvironment } from "../src/environment.js";
 import type { SourceBatch } from "../src/generated/SourceBatch.js";
 import { ConversationModels } from "../src/models.js";
-import { conversationSettings } from "../src/settings.js";
 import { SourceJournal } from "../src/sources.js";
 import { TaskStore } from "../src/tasks.js";
 
@@ -53,8 +52,7 @@ test("a source decision persists only its delta while settings read beside a lar
     const before = await app.database.get<{ kind: string; bytes: number }>(latestRevision, sourceDocument.id); assert.ok(before);
     assert.equal(before.kind, "base");
     assert.ok(before.bytes >= size, "The owned native record must retain its exact original payload");
-    const settings = () => conversationSettings(app.tasks, app.environment,
-      { type: "conversation_settings", task_id: null, agent_id: null, change: null, catalog: false });
+    const settings = () => app.environment.environment();
     const expectedSettings = await settings();
     const plan = await app.database.all<{ detail: string }>("EXPLAIN QUERY PLAN " + latestRevision, sourceDocument.id);
     const measure = async (stage: string) => {
