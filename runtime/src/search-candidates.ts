@@ -24,9 +24,28 @@ export function candidateRanks(database: DatabaseSync, vector: Uint8Array, take:
     if (typeof row.rowid !== "number" || !Number.isSafeInteger(row.rowid)) throw new Error("Invalid search candidate identity");
     return row.rowid;
   });
+  const candidatesJson = JSON.stringify(ids);
+  // The shadow table is private to sqlite-vec. Its unique rowid can provide
+  // locality hints; the float table still decides which candidates exist.
+  const layout = database.prepare(`SELECT vec_version() = 'v0.1.9' AND
+      count(*) FILTER (WHERE pk > 0) = 1 AND
+      count(*) FILTER (WHERE name = 'rowid' AND pk = 1 AND type = 'INTEGER') = 1 AND
+      count(*) FILTER (WHERE name IN ('chunk_id', 'chunk_offset')) = 2 AS supported
+    FROM pragma_table_info('chunk_vectors_rowids')`).get();
+  if (layout?.supported === 1) {
+    // Materialize the bounded list in storage order before visiting the float
+    // vectors. The original ordinal decides equal scores, including the cutoff.
+    return database.prepare(`WITH ordered AS MATERIALIZED (
+      SELECT c.value AS id,c.key AS ordinal FROM json_each(?) c
+      LEFT JOIN chunk_vectors_rowids r ON r.rowid=c.value
+      ORDER BY r.chunk_id,r.chunk_offset LIMIT -1
+    ) SELECT v.rowid AS id,vec_distance_cosine(v.embedding,?) AS value
+      FROM ordered c CROSS JOIN chunk_vectors v WHERE v.rowid=c.id
+      ORDER BY value,c.ordinal LIMIT ?`).all(candidatesJson, vector, take);
+  }
   // vec0 does not turn rowid IN (...) into point lookups without MATCH.
   return database.prepare(`SELECT v.rowid AS id,vec_distance_cosine(v.embedding,?) AS value
-    FROM json_each(?) c CROSS JOIN chunk_vectors v WHERE v.rowid=c.value ORDER BY value LIMIT ?`).all(vector, JSON.stringify(ids), take);
+    FROM json_each(?) c CROSS JOIN chunk_vectors v WHERE v.rowid=c.value ORDER BY value LIMIT ?`).all(vector, candidatesJson, take);
 }
 
 function backfillDimensions(database: DatabaseSync): number | undefined {
