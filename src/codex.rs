@@ -2,6 +2,7 @@
 mod wire;
 
 use std::{
+    collections::HashMap,
     ffi::OsStr,
     path::{Path, PathBuf},
     process::Stdio,
@@ -38,6 +39,14 @@ pub struct Codex {
     output: BufReader<ChildStdout>,
     id: u64,
     reusable: bool,
+    daemon_pid: u32,
+    unpublished: HashMap<String, AcceptedInput>,
+}
+
+struct AcceptedInput {
+    daemon_pid: u32,
+    input_id: String,
+    turn_id: String,
 }
 
 pub enum Dispatch {
@@ -107,17 +116,27 @@ impl Codex {
             output,
             id: 0,
             reusable: true,
+            daemon_pid: 0,
+            unpublished: HashMap::new(),
         };
         let _: serde::de::IgnoredAny = client.rpc("initialize", Initialize::new()).await?;
         client
             .input
             .write_all(b"{\"method\":\"initialized\"}\n")
             .await?;
+        let status: ServerDiagnostics = client.rpc("server/diagnostics", Empty {}).await?;
+        client.daemon_pid = status.process.id.get();
         Ok(client)
     }
 
     pub fn is_reusable(&self) -> bool {
         self.reusable
+    }
+
+    pub(crate) fn replace_transport(&mut self, mut connected: Self) {
+        // A lost socket does not revoke a previously accepted turn.
+        connected.unpublished = std::mem::take(&mut self.unpublished);
+        *self = connected;
     }
 
     async fn rpc<P: Serialize, R: DeserializeOwned>(
@@ -374,6 +393,13 @@ impl Codex {
             !thread_id.is_empty() && !input_id.is_empty() && !prompt.trim().is_empty(),
             "A Codex thread, input ID, and prompt are required"
         );
+        if let Some(accepted) = self.unpublished.get(thread_id)
+            && accepted.input_id == input_id
+        {
+            return Ok(Dispatch::Accepted {
+                turn_id: accepted.turn_id.clone(),
+            });
+        }
         let read = self.read_thread(thread_id).await;
         let current = match read {
             Ok(read) => Some(read.thread),
@@ -400,7 +426,9 @@ impl Codex {
                     .await;
                 match resumed {
                     Ok(read) => read.thread,
-                    Err(error) if active_writer(&error, thread_id) => {
+                    Err(error)
+                        if active_writer(&error, thread_id) || closing(&error, thread_id) =>
+                    {
                         return Ok(Dispatch::Busy);
                     }
                     Err(error)
@@ -418,11 +446,33 @@ impl Codex {
         };
         ensure!(thread.id == thread_id, "Codex returned another thread");
         match thread.status {
-            ThreadStatus::Active => return Ok(Dispatch::Busy),
+            ThreadStatus::Active => {
+                self.unpublished.remove(thread_id);
+                return Ok(Dispatch::Busy);
+            }
             ThreadStatus::Idle => {}
             ThreadStatus::SystemError | ThreadStatus::NotLoaded => {
                 bail!("Codex thread is unavailable")
             }
+        }
+        if let Some(accepted) = self.unpublished.get(thread_id) {
+            let turn_id = accepted.turn_id.clone();
+            // This daemon owns the idle chat. An interrupted turn from another
+            // daemon cannot still be waiting for that writer to publish it.
+            let previous_writer = accepted.daemon_pid != self.daemon_pid;
+            if !self
+                .stored_turn(thread_id, &turn_id, false)
+                .await?
+                .is_some_and(|(turn, has_successor)| {
+                    has_successor
+                        || matches!(turn.status, Status::Completed | Status::Failed)
+                        || matches!(turn.status, Status::Interrupted)
+                            && (turn.completed_at.is_some() || previous_writer)
+                })
+            {
+                return Ok(Dispatch::Busy);
+            }
+            self.unpublished.remove(thread_id);
         }
         // The coordinator calls find_turn on uncertain delivery. Also check at
         // the native boundary so a repeated confirmed request is idempotent.
@@ -439,9 +489,9 @@ impl Codex {
             "Codex returned another thread"
         );
         match latest.thread.status {
-            ThreadStatus::Active => return Ok(Dispatch::Busy),
+            ThreadStatus::Active | ThreadStatus::NotLoaded => return Ok(Dispatch::Busy),
             ThreadStatus::Idle => {}
-            _ => bail!("Codex thread became unavailable"),
+            ThreadStatus::SystemError => bail!("Codex thread became unavailable"),
         }
         let reply: Result<TurnReply> = self
             .rpc(
@@ -458,10 +508,27 @@ impl Codex {
             )
             .await;
         match reply {
-            Ok(reply) if !reply.turn.id.is_empty() => Ok(Dispatch::Accepted {
-                turn_id: reply.turn.id,
-            }),
+            Ok(reply) if !reply.turn.id.is_empty() => {
+                let turn_id = reply.turn.id;
+                self.unpublished.insert(
+                    thread_id.to_owned(),
+                    AcceptedInput {
+                        daemon_pid: self.daemon_pid,
+                        input_id: input_id.to_owned(),
+                        turn_id: turn_id.clone(),
+                    },
+                );
+                // Native admission precedes its status and history projections.
+                // Return the confirmed ID now. The next dispatch on this host
+                // must reconcile this receipt before writing a different input.
+                Ok(Dispatch::Accepted { turn_id })
+            }
             Ok(_) => Ok(Dispatch::Uncertain),
+            // The idle actor can unload between the final read and native
+            // turn/start's initial actor lookup. No input reached that actor.
+            Err(error) if rpc_error(&error, -32600, &format!("thread not found: {thread_id}")) => {
+                Ok(Dispatch::Busy)
+            }
             // Once any part of the frame may have left the client, an absent
             // receipt is inconclusive. An internal server error can also occur
             // after the server has submitted the input to its execution queue.
@@ -501,6 +568,11 @@ impl Codex {
     }
 
     pub async fn find_turn(&mut self, thread_id: &str, input_id: &str) -> Result<Option<String>> {
+        if let Some(accepted) = self.unpublished.get(thread_id)
+            && accepted.input_id == input_id
+        {
+            return Ok(Some(accepted.turn_id.clone()));
+        }
         match self.input_receipt(thread_id, input_id).await? {
             InputReceipt::Found(turn_id) => return Ok(Some(turn_id)),
             InputReceipt::Missing => return Ok(None),
@@ -602,10 +674,11 @@ impl Codex {
     async fn live_writer(&mut self, thread_id: &str) -> Result<Option<TurnState>> {
         let read = self.read_thread(thread_id).await?;
         ensure!(read.thread.id == thread_id, "Codex returned another thread");
-        if !matches!(read.thread.status, ThreadStatus::NotLoaded) {
-            return Ok(
-                matches!(read.thread.status, ThreadStatus::Active).then_some(TurnState::Running)
-            );
+        match read.thread.status {
+            ThreadStatus::Active => return Ok(Some(TurnState::Running)),
+            ThreadStatus::Idle => return Ok(None),
+            ThreadStatus::SystemError => bail!("Codex thread is unavailable"),
+            ThreadStatus::NotLoaded => {}
         }
         let resumed: Result<ThreadReply> = self
             .rpc(
@@ -623,18 +696,27 @@ impl Codex {
         match resumed {
             Ok(reply) => {
                 ensure!(reply.thread.id == thread_id, "Codex resumed another thread");
-                Ok(matches!(reply.thread.status, ThreadStatus::Active)
-                    .then_some(TurnState::Running))
+                match reply.thread.status {
+                    ThreadStatus::Active => Ok(Some(TurnState::Running)),
+                    ThreadStatus::Idle => Ok(None),
+                    ThreadStatus::NotLoaded => Ok(Some(TurnState::WriterBusy)),
+                    ThreadStatus::SystemError => bail!("Codex thread is unavailable"),
+                }
             }
-            Err(error) if active_writer(&error, thread_id) => Ok(Some(TurnState::WriterBusy)),
+            Err(error) if active_writer(&error, thread_id) || closing(&error, thread_id) => {
+                Ok(Some(TurnState::WriterBusy))
+            }
             Err(error) => Err(error),
         }
     }
 
-    pub async fn turn_state(&mut self, thread_id: &str, turn_id: &str) -> Result<TurnState> {
+    async fn stored_turn(
+        &mut self,
+        thread_id: &str,
+        turn_id: &str,
+        newest_only: bool,
+    ) -> Result<Option<(Turn, bool)>> {
         let mut cursor = None;
-        let mut retries = [50, 100, 250, 500, 1000].into_iter();
-        let mut checking_latest = false;
         loop {
             let response: Result<Page<Turn>> = self
                 .rpc(
@@ -667,7 +749,26 @@ impl Codex {
                 .enumerate()
                 .find(|(_, turn)| turn.id == turn_id)
             {
-                let has_successor = cursor.is_some() || index != 0;
+                return Ok(Some((turn, cursor.is_some() || index != 0)));
+            }
+            if newest_only {
+                return Ok(None);
+            }
+            cursor = continuation(cursor.as_deref(), page.next_cursor)?;
+            if cursor.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
+    pub async fn turn_state(&mut self, thread_id: &str, turn_id: &str) -> Result<TurnState> {
+        let mut retries = [50, 100, 250, 500, 1000].into_iter();
+        let mut checking_latest = false;
+        loop {
+            if let Some((turn, has_successor)) = self
+                .stored_turn(thread_id, turn_id, checking_latest)
+                .await?
+            {
                 if !has_successor
                     && matches!(turn.status, Status::Interrupted)
                     && turn.completed_at.is_none()
@@ -675,10 +776,16 @@ impl Codex {
                     if let Some(live) = self.live_writer(thread_id).await? {
                         return Ok(live);
                     }
-                    // The first persisted turn record can also precede the
-                    // local actor's active status. Keep its subscription while
-                    // the two native views converge.
-                    if let Some(wait_ms) = retries.next() {
+                    if let Some(accepted) = self.unpublished.get(thread_id)
+                        && accepted.turn_id == turn_id
+                    {
+                        // A reconnect may reach the same writer during publication.
+                        // A different local daemon which now owns the idle thread
+                        // cannot be running the old daemon's interrupted turn.
+                        if accepted.daemon_pid == self.daemon_pid {
+                            return Ok(TurnState::Running);
+                        }
+                    } else if let Some(wait_ms) = retries.next() {
                         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                         continue;
                     }
@@ -710,13 +817,14 @@ impl Codex {
                         .rpc("thread/unsubscribe", ThreadId { thread_id })
                         .await?;
                 }
-                return Ok(state);
-            }
-            if !checking_latest {
-                cursor = continuation(cursor.as_deref(), page.next_cursor)?;
-                if cursor.is_some() {
-                    continue;
+                if self
+                    .unpublished
+                    .get(thread_id)
+                    .is_some_and(|accepted| accepted.turn_id == turn_id)
+                {
+                    self.unpublished.remove(thread_id);
                 }
+                return Ok(state);
             }
             // Admission precedes publication to paginated history. Only the
             // newest page can gain the just-accepted turn during this window.
@@ -780,6 +888,14 @@ fn active_writer(error: &anyhow::Error, thread_id: &str) -> bool {
         error,
         -32600,
         &format!("thread {thread_id} already has an active writer"),
+    )
+}
+
+fn closing(error: &anyhow::Error, thread_id: &str) -> bool {
+    rpc_error(
+        error,
+        -32600,
+        &format!("thread {thread_id} is closing; retry thread/resume after the thread is closed"),
     )
 }
 

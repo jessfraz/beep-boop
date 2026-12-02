@@ -750,6 +750,92 @@ test("interrupted indexing resumes retained counts and gaps without rereading so
   });
 });
 
+test("explicit hosts join restored index recovery and commit new chats before its embedding batch returns", async (t) => {
+  function signal() {
+    let resolve = () => {};
+    const promise = new Promise<void>(done => { resolve = done; });
+    return { promise, resolve };
+  }
+  for (const timing of ["loading checkpoint", "embedding", "failed first batch"]) await t.test(timing, async () => {
+    const directory = await mkdtemp(join(tmpdir(), "agent-importer-joined-recovery-"));
+    const retained = thread("recovery-ledger"), discovered = thread("new-native-chat");
+    const stopped = await stoppedDuringIndexing(directory, (_host, request) => request.type === "list"
+      ? { type: "list", threads: request.archived ? [] : [retained], next_cursor: null } : page(retained, [item("retained")]));
+    const { app } = stopped;
+    const tasks = new TaskStore(app.session, new ConversationModels(app.models)); tasks.useHistory(app.histories);
+    const retrieval = new Retrieval(app.session, app.histories, tasks, join(directory, "search.sqlite"));
+    const embedding = signal(), release = signal(), walked = signal();
+    const inventories: string[] = [], updates: ImportProgress[] = [], operations: Promise<ImportProgress>[] = [];
+    let indexes = 0, failOnce = timing === "failed first batch";
+    const owner: HostCall = async command => {
+      const effect = command.type === "on_node" ? command.command : command;
+      if (effect.type === "embed") {
+        embedding.resolve(); await release.promise;
+        if (failOnce) { failOnce = false; throw new Error("Synthetic failed recovery batch"); }
+        return { type: "embeddings", batch: { space: { id: "held-recovery", model_revision: "fixture", model_digest: "fixture",
+          dimensions: 3, pooling: "last", normalization: "l2", instruction_version: 1 }, vectors: effect.texts.map(() => [1, 0, 0]) } };
+      }
+      assert.ok(command.type === "on_node" && effect.type === "history");
+      const request = effect.request;
+      if (request.type === "list") {
+        inventories.push(command.host_id); if (request.archived) walked.resolve();
+        return { type: "history", response: { type: "list", threads: request.archived ? [] : [discovered], next_cursor: null } };
+      }
+      assert.equal(request.type, "read");
+      return { type: "history", response: page(discovered, [item("nephrite")]) };
+    };
+    const foreign = async (): Promise<never> => { throw new Error("A joining client took ownership of a host effect"); };
+    const nodes = [coordinator, laptop], online = nodes.map(node => node.host_id);
+    try {
+      // The background callback captured its environment before the laptop joined.
+      operations.push(app.importer.run([coordinator], [coordinator.host_id], [], owner, progress => updates.push(progress),
+        async () => { indexes++; await retrieval.sync(owner); }));
+      if (timing !== "loading checkpoint") await embedding.promise;
+      operations.push(app.importer.run(nodes, online, [laptop.name], foreign, () => {}, foreign));
+      operations.push(app.importer.run(nodes, online, [coordinator.name], foreign, () => {}, foreign));
+      await embedding.promise;
+      const deadline = AbortSignal.timeout(3000);
+      await Promise.race([walked.promise, new Promise<never>((_, reject) =>
+        deadline.addEventListener("abort", () => reject(new Error("No source walk while the recovery embedding was held")), { once: true }))]);
+      assert.equal((await originals(app, discovered.id)).entries.length, 1);
+      assert.deepEqual(inventories, [laptop.host_id, laptop.host_id]);
+      assert.equal(indexes, 1, "The joined walk must reuse the in-flight index");
+      await assert.rejects(app.importer.run(nodes, online, ["unknown"], foreign, () => {}, foreign), /registered history host/);
+      release.resolve();
+      const [result, joined, repeated] = await Promise.all(operations);
+      assert.equal(result?.phase, "complete"); assert.equal(result?.items_added, 1);
+      assert.deepEqual([joined, repeated], [result, result]); assert.equal(indexes, 2);
+      assert.equal(updates.filter(update => update.phase === "complete" || update.phase === "partial").length, 1);
+      assert.equal((await retrieval.snapshot("nephrite", [], 4)).candidates.length, 1);
+    } finally {
+      release.resolve(); await Promise.allSettled(operations); await retrieval.close(); await stopped.settle();
+      await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true });
+    }
+  });
+});
+
+test("an explicit request at the terminal recovery checkpoint owns the following source walk", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-importer-after-recovery-"));
+  const source = thread("first-chat-on-reconnected-host");
+  const empty: Producer = () => ({ type: "list", threads: [], next_cursor: null });
+  const stopped = await stoppedDuringIndexing(directory, empty); const { app } = stopped;
+  let joined: Promise<ImportProgress> | undefined, recovered = 0;
+  const host: Producer = (node, request) => {
+    assert.equal(node, laptop.host_id);
+    return request.type === "list" ? { type: "list", threads: request.archived ? [] : [source], next_cursor: null }
+      : page(source, [item("after-checkpoint")]);
+  };
+  try {
+    const previous = await app.importer.run([coordinator], [coordinator.host_id], [], async () => assert.fail("Recovery read a source"),
+      progress => {
+        if (progress.phase === "complete") joined = app.importer.run([laptop], [laptop.host_id], [laptop.name], native(host), () => {}, async () => {});
+      }, async () => { recovered++; });
+    assert.equal(recovered, 1); assert.equal(previous.threads_seen, 0);
+    assert.ok(joined); assert.equal((await joined).threads_seen, 1);
+    assert.equal((await originals(app, source.id)).entries.length, 1);
+  } finally { await joined?.catch(() => {}); await stopped.settle(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("explicit host selection starts a new native walk instead of claiming an interrupted index", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-importer-index-selection-")); const source = thread("retained");
   const producer: Producer = (_host, request) => {

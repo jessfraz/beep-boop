@@ -4,6 +4,7 @@ import { mkdir, open, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, type Harness } from "@earendil-works/pi-durable";
+import { EnvironmentError } from "./environment.js";
 import type { AgentNode } from "./generated/AgentNode.js";
 import type { HistoryAssetRef } from "./generated/HistoryAssetRef.js";
 import type { HistoryGap } from "./generated/HistoryGap.js";
@@ -36,9 +37,14 @@ function addGap(progress: ImportProgress, gap: string, priority = true): void {
   if (progress.gaps.length > 50) progress.gaps.pop();
 }
 
-/** One coordinator import; later callers attach to its progress instead of starting another walk. */
+type Sources = { nodes: AgentNode[]; online: string[] };
+type Recovery = { waiting: Promise<void>; selected(): Sources | undefined; call: HostCall };
+
+/** One coordinator import owns its source walk, index, and host effects. */
 export class CodexImporter {
   private active: Promise<ImportProgress> | undefined;
+  private requestSources: ((sources: Sources) => void) | "finishing" | undefined;
+  private embeddingHost: (() => string | undefined) | undefined;
   private readonly listeners = new Set<(progress: ImportProgress) => void>();
   constructor(private readonly session: Harness, private readonly history: HistoryStore, private readonly assetRoot: string) {}
   isRunning(): boolean { return this.active !== undefined; }
@@ -52,25 +58,51 @@ export class CodexImporter {
     return progress;
   }
   async run(nodes: AgentNode[], online: string[], requested: string[], call: HostCall,
-    notify: (progress: ImportProgress) => void, index: () => Promise<void>): Promise<ImportProgress> {
+    notify: (progress: ImportProgress) => void, index: (call: HostCall) => Promise<void>,
+    embeddingHost?: () => string | undefined): Promise<ImportProgress> {
+    const selected = requested.map(value => {
+      const node = nodes.find(node => node.host_id === value || node.name.toLocaleLowerCase() === value.toLocaleLowerCase());
+      if (node === undefined) throw new EnvironmentError("Choose a registered history host");
+      return node;
+    });
+    const hosts = [...new Map((requested.length === 0 ? nodes : selected).map(node => [node.host_id, node])).values()];
+    // The recovery already chose to publish its terminal checkpoint. An explicit
+    // source request arriving during that write can own the following run.
+    while (requested.length > 0 && this.requestSources === "finishing") await this.active;
+    if (embeddingHost !== undefined) this.embeddingHost = embeddingHost;
     this.listeners.add(notify);
     try {
-      if (this.active !== undefined) { notify(await this.status()); return await this.active; }
-      // Claim the job before awaiting its checkpoint so concurrent callers attach.
+      if (this.active !== undefined) {
+        const active = this.active;
+        if (requested.length > 0 && typeof this.requestSources === "function") this.requestSources({ nodes: hosts, online });
+        notify(await this.status());
+        return await active;
+      }
+      // A joining client can choose the GPU for future batches. The original
+      // caller keeps ownership of every effect, including local fallback.
+      const indexHistory = () => index(async operation => {
+        const host = this.embeddingHost?.();
+        if (operation.type !== "embed" || host === undefined) return call(operation);
+        const result = await call({ type: "on_node", host_id: host, command: operation });
+        return result.type === "failed" ? call(operation) : result;
+      });
+      // Accept the first explicit selection even while reading the checkpoint.
+      // A run with an existing source walk always keeps its original scope.
+      let joined: Sources | undefined;
+      const recovery = requested.length > 0 ? undefined : { call, selected: () => joined,
+        waiting: new Promise<void>(resolve => {
+          this.requestSources = sources => { joined ??= sources; resolve(); };
+        }) };
       this.active = (async () => {
         const saved = await this.session.snapshot(Progress, BACKGROUND_CONTEXT);
         const indexing = saved?.indexing ?? (saved?.progress?.phase === "indexing" ? saved.progress : null);
-        if (requested.length === 0 && indexing !== null) return this.finish(structuredClone(indexing), index);
-        const selected = requested.length === 0 ? nodes : requested.map((value) => {
-          const node = nodes.find((node) => node.host_id === value || node.name.toLocaleLowerCase() === value.toLocaleLowerCase());
-          if (node === undefined) throw new Error("Choose a registered history host"); return node;
-        });
-        const hosts = [...new Map(selected.map((node) => [node.host_id, node])).values()];
+        if (recovery !== undefined && indexing !== null) return this.finish(structuredClone(indexing), indexHistory, recovery);
+        this.requestSources = undefined;
         if (hosts.length === 0) throw new Error("No registered hosts are available for Codex import");
-        return this.walk(hosts, online, call, index);
-      })();
+        return this.walk(hosts, online, call, indexHistory);
+      })().finally(() => { this.active = undefined; this.requestSources = undefined; this.embeddingHost = undefined; });
       return await this.active;
-    } finally { this.listeners.delete(notify); if (this.listeners.size === 0) this.active = undefined; }
+    } finally { this.listeners.delete(notify); }
   }
   private async publish(progress: ImportProgress, indexing: ImportProgress | null = null): Promise<void> {
     const snapshot = structuredClone(progress);
@@ -86,12 +118,13 @@ export class CodexImporter {
     if (result.type !== "history") throw new Error("History host returned another response type");
     return result.response;
   }
-  private async walk(nodes: AgentNode[], online: string[], call: HostCall, index: () => Promise<void>): Promise<ImportProgress> {
+  private async walk(nodes: AgentNode[], online: string[], call: HostCall, index: () => Promise<void>,
+    existingIndex?: Promise<void>): Promise<ImportProgress> {
     const progress = initial(); progress.host_id = nodes[0]?.host_id ?? null; await this.publish(progress);
     // Retained text can index while source pages commit. Only finish records a
     // postwalk checkpoint, and this request retains both operations until drained.
     let indexingGap: string | undefined;
-    const indexing = Promise.resolve().then(index).catch((error: unknown) => { indexingGap = `Initial search indexing: ${message(error)}`; });
+    const indexing = (existingIndex ?? Promise.resolve().then(index)).catch((error: unknown) => { indexingGap = `Initial search indexing: ${message(error)}`; });
     let publishedIndexingGap: string | undefined;
     const publish = () => {
       publishedIndexingGap = indexingGap;
@@ -158,11 +191,25 @@ export class CodexImporter {
       return await this.finish(progress, async () => { await indexing; await index(); });
     } finally { await indexing; }
   }
-  private async finish(progress: ImportProgress, index: () => Promise<void>): Promise<ImportProgress> {
+  private async finish(progress: ImportProgress, index: () => Promise<void>, recovery?: Recovery): Promise<ImportProgress> {
     progress.phase = "indexing"; progress.host_id = null;
     let checkpoint: ImportProgress | null = structuredClone(progress);
     await this.publish(progress, checkpoint);
-    try { await index(); checkpoint = null; } catch (error) { addGap(progress, `Search indexing: ${message(error)}`); }
+    const pending = Promise.resolve().then(index);
+    if (recovery !== undefined) {
+      const drained = pending.catch(() => {});
+      await Promise.race([recovery.waiting, drained]);
+      const sources = recovery.selected();
+      if (sources !== undefined) {
+        this.requestSources = undefined;
+        // The new walk reuses the active index and owns the final drain. Retain
+        // the transport even if its first progress write fails before walking.
+        try { return await this.walk(sources.nodes, sources.online, recovery.call, index, pending); }
+        finally { await drained; }
+      }
+      this.requestSources = "finishing";
+    }
+    try { await pending; checkpoint = null; } catch (error) { addGap(progress, `Search indexing: ${message(error)}`); }
     progress.phase = progress.gaps.length === 0 ? "complete" : "partial";
     await this.publish(progress, checkpoint); return progress;
   }

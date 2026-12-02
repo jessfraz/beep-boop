@@ -109,7 +109,13 @@ impl CodexHost {
         let client = match slot.as_mut() {
             Some(client) if client.is_reusable() => client,
             _ => match Codex::connect().await {
-                Ok(client) => slot.insert(client),
+                Ok(connected) => match slot.as_mut() {
+                    Some(client) => {
+                        client.replace_transport(connected);
+                        client
+                    }
+                    None => slot.insert(connected),
+                },
                 Err(error) => {
                     return HostResult::Failed {
                         message: format!("Connect to Codex on the owning host: {error:#}"),

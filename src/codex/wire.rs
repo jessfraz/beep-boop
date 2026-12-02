@@ -4,6 +4,19 @@ use std::{fmt, path::Path};
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize)]
+pub(super) struct Empty {}
+
+#[derive(Deserialize)]
+pub(super) struct ServerDiagnostics {
+    pub process: ServerProcess,
+}
+
+#[derive(Deserialize)]
+pub(super) struct ServerProcess {
+    pub id: std::num::NonZeroU32,
+}
+
+#[derive(Serialize)]
 pub(super) struct Request<'a, P> {
     pub id: u64,
     pub method: &'a str,

@@ -21,6 +21,7 @@ beep-boop codex-threads --host HOST_ID
 beep-boop codex-threads --host HOST_ID --archived
 beep-boop import codex
 beep-boop import codex --host HOST_ID
+beep-boop import codex --host HOST_A --host HOST_B --embedding-host GPU_HOST
 beep-boop import status
 beep-boop history search "fabrication files"
 beep-boop history search "ERR_SURFACE_413" --mode keyword
@@ -31,6 +32,19 @@ can run between checks. Both include archived chats. Each import reads new
 chats across the selected hosts before refreshing previously retained chats.
 Offline hosts and unavailable attachments appear as coverage gaps. Retained
 Codex evidence remains searchable while its source host is offline.
+
+Repeat `--host` to select the machines whose chats to read. Use
+`--embedding-host` to run embedding inference on a registered machine by
+name or ID. The coordinator stores the index and computes embeddings locally
+if the selected worker disconnects or reports a failure.
+
+Only one import runs at a time. After a restart, an import without host
+arguments resumes pending indexing. During that recovery, the first command
+with explicit `--host` arguments starts reading those machines while the
+existing index batch runs. Once a source scan begins, later commands follow
+its progress and keep its host selection. Supplying `--embedding-host` changes
+the worker for subsequent batches. The import finishes after indexing chats
+committed during the scan.
 
 On each host, the reader pages through the native catalog. Codex can omit
 persisted chats with an empty sidebar preview. Beep Boop looks up their IDs

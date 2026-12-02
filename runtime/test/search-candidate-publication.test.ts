@@ -75,3 +75,47 @@ test("candidate batches resume their durable cursor, roll back cancellation and 
     t.diagnostic(JSON.stringify({ candidatePublicationPlans: plans }));
   } finally { db?.close(); await index.close(); await rm(directory, { recursive: true, force: true }); }
 });
+
+test("float reranking reads in storage order while preserving tied binary ranks and unmapped candidates", () => {
+  using database = new DatabaseSync(":memory:", { allowExtension: true });
+  const extension = process.env.AGENT_SQLITE_VEC; assert.ok(extension); database.loadExtension(extension); database.enableLoadExtension(false);
+  database.exec("CREATE VIRTUAL TABLE chunk_vectors USING vec0(embedding float[8] distance_metric=cosine); CREATE VIRTUAL TABLE chunk_candidates USING vec0(embedding bit[8])");
+  const insertion = [5, 2, 7, 4, 1, 8, 3, 6];
+  const vector = (values: number[]) => new Uint8Array(new Float32Array(values).buffer);
+  const query = vector([1, 0, 0, 0, 0, 0, 0, 0]);
+  for (const id of insertion) {
+    // Equal float distances, distinct binary distances and deliberately scattered rowids.
+    const embedding = vector(Array.from({ length: 8 }, (_, index) => index < id ? 1 : -1));
+    database.prepare("INSERT INTO chunk_vectors(rowid,embedding) VALUES(?,?)").run(BigInt(id), embedding);
+    database.prepare("INSERT INTO chunk_candidates(rowid,embedding) VALUES(?,vec_quantize_binary(?))").run(BigInt(id), embedding);
+  }
+  const original = database.prepare("SELECT rowid FROM chunk_candidates WHERE embedding MATCH vec_quantize_binary(?) AND k=4096 ORDER BY distance").all(query).map(row => row.rowid);
+  assert.notDeepEqual(original, insertion);
+  const reads: number[] = [];
+  database.function("observe_vector", (id, embedding) => {
+    assert.ok(typeof id === "number" && embedding instanceof Uint8Array);
+    reads.push(id); return embedding;
+  });
+  database.exec("CREATE TEMP VIEW chunk_vectors AS SELECT rowid,observe_vector(rowid,embedding) AS embedding FROM main.chunk_vectors");
+  const top = candidateRanks(database, query, 3);
+  assert.deepEqual(top.map(row => row.id), original.slice(0, 3));
+  assert.equal(new Set(top.map(row => row.value)).size, 1);
+  assert.deepEqual(reads, insertion, "Physical slots should be read in order even when several ranks tie across the cutoff");
+
+  // Keep the actual vec0 storage intact and expose only partial location hints.
+  database.exec("CREATE TEMP TABLE chunk_vectors_rowids(rowid INTEGER PRIMARY KEY,chunk_id INTEGER,chunk_offset INTEGER); INSERT INTO temp.chunk_vectors_rowids SELECT rowid,chunk_id,chunk_offset FROM main.chunk_vectors_rowids WHERE rowid>4");
+  const retained = candidateRanks(database, query, 50);
+  assert.deepEqual(retained.map(row => row.id), original);
+  assert.deepEqual(retained.slice(0, 3), top);
+
+  database.exec("DROP TABLE temp.chunk_vectors_rowids; CREATE TEMP TABLE chunk_vectors_rowids(rowid INTEGER PRIMARY KEY)");
+  reads.length = 0;
+  assert.deepEqual(candidateRanks(database, query, 50), retained);
+  assert.deepEqual(reads, original, "An unfamiliar layout uses the original point lookups");
+
+  database.exec("DROP TABLE temp.chunk_vectors_rowids");
+  database.function("vec_version", () => "unqualified-version");
+  reads.length = 0;
+  assert.deepEqual(candidateRanks(database, query, 3), top);
+  assert.deepEqual(reads, original);
+});

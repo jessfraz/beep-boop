@@ -6,7 +6,7 @@ use tokio::{io::AsyncReadExt, net::TcpListener, sync::watch, time::sleep};
 /// daemon, account home, workspace, and model endpoint are all disposable.
 #[tokio::test]
 async fn native_turn_survives_client_reconnect() {
-    timeout(Duration::from_secs(45), async {
+    timeout(Duration::from_secs(65), async {
         let root = TempDir::new_in("/tmp").unwrap();
         let home = root.path().join("home");
         let socket = root.path().join("codex.sock");
@@ -204,9 +204,38 @@ stream_max_retries = 0
             .start_turn(&orphan, "orphan", "pending before crash", None, None).await.unwrap()
         else { panic!("orphan dispatch failed"); };
         assert!(payloads.recv().await.unwrap().contains("pending before crash"));
+        // These two acknowledged turns lose their writer before the source
+        // owner ever polls. Recovery must work in either callback order.
+        let mut lost = Vec::new();
+        for marker in ["poll-after-crash", "start-after-crash"] {
+            let chat = second_client.create_thread(root.path()).await.unwrap();
+            let Dispatch::Accepted { turn_id } = second_client
+                .start_turn(&chat, marker, marker, None, None).await.unwrap()
+            else { panic!("crash fixture did not admit its turn"); };
+            assert!(payloads.recv().await.unwrap().contains(marker));
+            lost.push((chat, marker, turn_id));
+        }
         new_daemon.kill().await.unwrap();
         let _restarted = launch(&socket);
         let mut recovered = connect(&socket, &runtime).await;
+        second_client.replace_transport(connect(&socket, &runtime).await);
+        for (chat, marker, old_turn) in lost {
+            assert_eq!(second_client.find_turn(&chat, marker).await.unwrap(), Some(old_turn.clone()));
+            if marker == "poll-after-crash" {
+                assert!(matches!(second_client.turn_state(&chat, &old_turn).await.unwrap(), TurnState::Interrupted),
+                    "a retained positive receipt cannot keep the dead daemon's turn running");
+            }
+            let next = loop {
+                match second_client.start_turn(&chat, "new-work", "new after lost writer", None, None).await.unwrap() {
+                    Dispatch::Accepted { turn_id } => break turn_id,
+                    Dispatch::Busy => sleep(Duration::from_millis(10)).await,
+                    _ => panic!("the restarted writer failed to admit the next turn"),
+                }
+            };
+            assert_ne!(old_turn, next);
+            assert!(payloads.recv().await.unwrap().contains("new after lost writer"));
+            second_client.interrupt_turn(&chat, &next).await.unwrap();
+        }
         let adopted: ThreadReply = desktop.rpc("thread/resume", Resume {
             thread_id: &orphan, exclude_turns: true, developer_instructions: None,
             config: ThreadConfig { thread_unload_delay_secs: 0 },
@@ -257,7 +286,116 @@ stream_max_retries = 0
                 _ => panic!("explicit stop lost its interrupted status"),
             }
         }
+        // Hold the disposable history writer while both clients can still read
+        // the earlier turn. Codex accepts the next turn before the new active
+        // status and receipt are visible to either client.
+        let mut contender = connect(&other_socket, &runtime).await;
+        let _: ThreadReply = desktop.rpc("thread/resume", Resume {
+            thread_id: &orphan, exclude_turns: true, developer_instructions: None,
+            config: ThreadConfig { thread_unload_delay_secs: 0 },
+        }).await.unwrap();
+        let _: ThreadReply = contender.rpc("thread/resume", Resume {
+            thread_id: &orphan, exclude_turns: true, developer_instructions: None,
+            config: ThreadConfig { thread_unload_delay_secs: 0 },
+        }).await.unwrap();
+        let mut lock = hold_history_writer(&home).await;
+        let Dispatch::Accepted { turn_id: publishing } = contender
+            .start_turn(&orphan, "publishing", "hold this response", None, None).await.unwrap()
+        else { panic!("expected an accepted turn while its history was publishing"); };
+        assert!(matches!(desktop.read_thread(&orphan).await.unwrap().thread.status, ThreadStatus::Idle),
+            "the confirmed receipt must reach the coordinator before native history publishes");
+        // Both source callbacks use the same host, including across fresh transports.
+        let next_connection = connect(&other_socket, &runtime).await;
+        contender.replace_transport(next_connection);
+        assert!(matches!(contender.start_turn(&orphan, "publishing", "hold this response", None, None).await.unwrap(),
+            Dispatch::Accepted { turn_id } if turn_id == publishing));
+        match contender.start_turn(&orphan, "distinct", "must stay pending", None, None).await.unwrap() {
+            Dispatch::Busy => {}
+            Dispatch::Accepted { turn_id } if turn_id == publishing => panic!("distinct input steered into the accepted turn"),
+            Dispatch::Accepted { .. } => panic!("distinct input started a successor while the response was held"),
+            Dispatch::MissingThread => panic!("materialized chat disappeared"),
+            Dispatch::Uncertain => panic!("distinct input delivery became uncertain"),
+        }
+        drop(lock.stdin.take());
+        assert!(lock.wait().await.unwrap().success());
+        assert!(payloads.recv().await.unwrap().contains("hold this response"));
         release.send(true).unwrap();
+        loop {
+            match desktop.turn_state(&orphan, &publishing).await.unwrap() {
+                TurnState::Running => sleep(Duration::from_millis(30)).await,
+                TurnState::Completed { .. } => break,
+                _ => panic!("the original turn did not complete"),
+            }
+        }
+        assert_eq!(contender.find_turn(&orphan, "distinct").await.unwrap(), None);
+        // A disconnected publisher can retain a real receipt while another
+        // native client finishes enough turns to move it beyond the first page.
+        loop {
+            let resumed: Result<ThreadReply> = desktop.rpc("thread/resume", Resume {
+                thread_id: &orphan, exclude_turns: true, developer_instructions: None,
+                config: ThreadConfig { thread_unload_delay_secs: 0 },
+            }).await;
+            match resumed {
+                Ok(_) => break,
+                Err(error) if closing(&error, &orphan) => sleep(Duration::from_millis(10)).await,
+                Err(error) => panic!("could not attach the native observer: {error:#}"),
+            }
+        }
+        for i in 0..48 {
+            let key = format!("later-{i}");
+            let later = loop {
+                match desktop.start_turn(&orphan, &key, "next", None, None).await.unwrap() {
+                    Dispatch::Accepted { turn_id } => break turn_id,
+                    Dispatch::Busy => sleep(Duration::from_millis(10)).await,
+                    _ => panic!("failed to start a later native turn"),
+                }
+            };
+            loop {
+                let turns = recent_turns(&mut desktop, &orphan).await;
+                if turns.first().is_some_and(|turn| turn.id == later && matches!(turn.status, Status::Completed)) { break; }
+                sleep(Duration::from_millis(10)).await;
+            }
+        }
+        while !matches!(desktop.read_thread(&orphan).await.unwrap().thread.status, ThreadStatus::Idle) {
+            sleep(Duration::from_millis(10)).await;
+        }
+        contender.replace_transport(connect(&other_socket, &runtime).await);
+        assert_eq!(contender.find_turn(&orphan, "publishing").await.unwrap(), Some(publishing));
+        assert!(matches!(contender.start_turn(&orphan, "after-history", "last", None, None).await.unwrap(),
+            Dispatch::Accepted { .. }), "a completed successor settles even a receipt on an older page");
         server.abort();
     }).await.expect("native dispatch test timed out");
+}
+
+async fn hold_history_writer(home: &Path) -> Child {
+    let db_path = std::fs::read_dir(home)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| {
+                    name.starts_with("thread_history_") && name.ends_with(".sqlite")
+                })
+        })
+        .unwrap();
+    let mut lock = Command::new("node")
+        .args([
+            "-e",
+            r#"
+            const { DatabaseSync } = require("node:sqlite");
+            const db = new DatabaseSync(process.argv[1]);
+            db.exec("PRAGMA busy_timeout = 5000; BEGIN IMMEDIATE");
+            process.stdout.write("locked\n");
+            process.stdin.resume().on("end", () => db.close());"#,
+        ])
+        .arg(db_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let mut ready = BufReader::new(lock.stdout.take().unwrap()).lines();
+    assert_eq!(ready.next_line().await.unwrap().as_deref(), Some("locked"));
+    lock
 }
