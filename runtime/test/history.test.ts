@@ -17,7 +17,7 @@ import { ConversationModels } from "../src/models.js";
 import { TaskStore } from "../src/tasks.js";
 import { createAppTools, Executions } from "../src/tools.js";
 import { createSourceTools, SourceJournal } from "../src/sources.js";
-import { SearchIndex, type Embed } from "../src/search.js";
+import { SearchIndex, type Embed, type SearchRecord } from "../src/search.js";
 import { history } from "../src/transcript.js";
 import { fixtureModel } from "./model.js";
 import type { HistoryImportBatch } from "../src/generated/HistoryImportBatch.js";
@@ -566,4 +566,59 @@ test("cold Codex-only search scrubs old mixed rows without an embedding host and
     const documents = await app.storage.findDocument({ kind: "agent.history.conversations", scope: { kind: "session" }, key: ordinary.conversation_id }, "current", BACKGROUND_CONTEXT);
     assert.equal(documents, undefined);
   } finally { await retrieval?.close(); await index.close(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("Codex cutover purges Pi staging and retains the verified native cache even when the owner never published", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-search-staging-")), app = await open(directory);
+  const path = join(directory, "search.sqlite");
+  let index = new SearchIndex(path), retrieval: Retrieval | undefined, database: DatabaseSync | undefined;
+  try {
+    const source = await app.imported.import(batch([item("item1", "native staged quartz")]));
+    const owner = source.conversation.conversation_id, chat = await app.tasks.conversation(owner);
+    const native: SearchRecord[] = [];
+    for await (const record of app.tasks.records(owner)) native.push(record);
+    assert.ok(native.length && native.length < 16);
+    const pi = await chat.commit(async tx => {
+      const records = [];
+      for (let i = native.length; i < 80; i++) {
+        const text = "pistaged " + i;
+        const entry = await tx.appendEntry(chat.id, { kind: "fixture.pi", model: [{ role: "user", content: text, timestamp: i }] });
+        records.push({ entry_id: entry.id.toString(), text, ordinal: entry.id, source_refs: [] });
+      }
+      return records;
+    }, BACKGROUND_CONTEXT);
+    async function* interrupted() { yield* native; yield* pi; throw new Error("source interrupted"); }
+    const embed: Embed = async texts => ({ space: { id: "local", model_revision: "one", model_digest: "synthetic", dimensions: 3,
+      pooling: "last", normalization: "l2", instruction_version: 1 }, vectors: texts.map(() => [1, 0, 0]) });
+    await assert.rejects(index.upsert(owner, "unfinished", interrupted(), embed), /source interrupted/);
+    await index.close();
+    database = new DatabaseSync(path);
+    const staged = database.prepare("SELECT entry_id, embedding FROM staging WHERE conversation_id=? AND text NOT LIKE 'pistaged %' ORDER BY entry_id");
+    const piCount = database.prepare("SELECT count(*) AS count FROM staging WHERE conversation_id=? AND text LIKE 'pistaged %'");
+    const originals = staged.all(owner);
+    assert.equal(originals.length, native.length);
+    assert.equal(piCount.get(owner)?.count, pi.length);
+    assert.equal(database.prepare("SELECT count(*) AS count FROM chunks WHERE conversation_id=?").get(owner)?.count, 0);
+    database.prepare("UPDATE metadata SET value=? WHERE key='source_projection'").run("codex-source-revisions-v4");
+
+    const first = new Retrieval(app.session, app.imported, app.tasks, path); retrieval = first;
+    const offline = async () => { throw new Error("embedding host is offline"); };
+    for (let i = 0; i < 200; i++) {
+      const result = await first.search("pistaged", [], 8, offline, false, "keyword");
+      assert.deepEqual(result.candidates, []);
+      if (!result.gaps.some(gap => gap.includes("Verifying the Codex-only search index"))) break;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    assert.equal(database.prepare("SELECT count(*) AS count FROM metadata WHERE key='codex_scope_pending'").get()?.count, 0);
+    assert.equal(piCount.get(owner)?.count, 0, "The completed migration must remove unpublished Pi text and vectors");
+    assert.deepEqual(staged.all(owner), originals);
+    await retrieval.close();
+    index = new SearchIndex(path);
+    await index.upsert(owner, "current", app.tasks.records(owner), offline);
+    assert.equal((await index.search("quartz", undefined, [], 8, "keyword")).candidates[0]?.conversation_id, owner);
+    assert.deepEqual((await index.search("pistaged", undefined, [], 8, "keyword")).candidates, []);
+  } finally {
+    database?.close(); await retrieval?.close(); await index.close(); await app.session.close(BACKGROUND_CONTEXT);
+    await rm(directory, { recursive: true, force: true });
+  }
 });

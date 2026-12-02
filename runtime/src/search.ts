@@ -22,7 +22,7 @@ type Row = Record<string, SQLOutputValue>;
 type Chunk = Omit<SearchRecord, "source_refs"> & { part: number; hash: string; source_set: string };
 type RankedChunk = { id: number; value: number };
 const CHUNKER = "message-utf8-2048-overlap-256-v4";
-const SOURCE_PROJECTION = "codex-source-revisions-v4";
+const SOURCE_PROJECTION = "codex-source-revisions-v5";
 const BATCH = 16;
 
 function string(row: Row, key: string): string {
@@ -174,13 +174,14 @@ export class SearchIndex {
       this.db.prepare("INSERT OR REPLACE INTO metadata VALUES('chunker',?)").run(CHUNKER);
     }
     const projection = this.db.prepare("SELECT value FROM metadata WHERE key='source_projection'").get();
-    if (projection === undefined || string(projection, "value") !== SOURCE_PROJECTION) {
+    const version = projection === undefined ? "" : string(projection, "value");
+    if (version !== SOURCE_PROJECTION) {
       this.db.exec("BEGIN IMMEDIATE");
       try {
         if (this.db.prepare("SELECT 1 FROM conversations LIMIT 1").get()) {
           this.db.exec("DELETE FROM metadata WHERE key='codex_scope_after'");
           this.db.prepare("INSERT OR REPLACE INTO metadata VALUES('codex_scope_pending','1')").run();
-          if (projection?.value !== "observed-source-revisions-v2" && projection?.value !== "codex-source-revisions-v3") {
+          if (!["observed-source-revisions-v2", "codex-source-revisions-v3", "codex-source-revisions-v4"].includes(version)) {
             this.db.exec("UPDATE conversations SET dirty=1, revision=revision+1");
           }
         }
@@ -307,6 +308,9 @@ export class SearchIndex {
     for await (const item of inventory) retained.add(item.conversation_id);
     const cursor = this.db.prepare("SELECT value FROM metadata WHERE key='codex_scope_after'").get()?.value;
     let ownerAfter = typeof cursor === "string" ? cursor : "";
+    const entries = this.db.prepare(`SELECT entry_id FROM chunks WHERE conversation_id=? AND entry_id>?
+      UNION SELECT entry_id FROM staging WHERE conversation_id=? AND entry_id>?
+      ORDER BY entry_id LIMIT 64`);
     for (;;) {
       const owners = this.db.prepare("SELECT id FROM conversations WHERE id>? ORDER BY id LIMIT 64").all(ownerAfter);
       if (!owners.length) break;
@@ -315,12 +319,11 @@ export class SearchIndex {
         const id = string(row, "id");
         if (!retained.has(id)) { stale.push(id); continue; }
         // Owner identity alone cannot prove that every indexed entry came
-        // from Codex. Validate published logical entries in bounded batches;
-        // the old embeddings, full-text postings and source sets stay in place.
+        // from Codex. Interrupted imports can have staged text and vectors for
+        // entries that never appeared in the published generation.
         let after = "";
         for (;;) {
-          const page = this.db.prepare("SELECT DISTINCT entry_id FROM chunks WHERE conversation_id=? AND entry_id>? ORDER BY entry_id LIMIT 64")
-            .all(id, after).map(row => string(row, "entry_id"));
+          const page = entries.all(id, after, id, after).map(row => string(row, "entry_id"));
           if (!page.length) break;
           const valid = new Set(await originals(id, page));
           const removed = page.filter(entry => !valid.has(entry));
