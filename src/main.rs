@@ -159,6 +159,10 @@ enum Action {
 
 #[derive(Subcommand)]
 enum TasksAction {
+    /// Release a departed Rex worker after verifying its queued source work was never placed.
+    ReconcileLegacy {
+        task_id: TaskId,
+    },
     /// Route this task to an existing native Codex thread on its owning machine.
     BindCodex {
         task_id: TaskId,
@@ -631,6 +635,9 @@ async fn main() -> Result<()> {
             },
         },
         Action::Tasks { command } => match command {
+            TasksAction::ReconcileLegacy { task_id } => {
+                RuntimeCommand::ReconcileLegacyWorker { task_id }
+            }
             TasksAction::BindCodex {
                 task_id,
                 host_id,
@@ -1237,7 +1244,6 @@ fn display(event: &RuntimeEventKind, json: bool) -> Result<()> {
         RuntimeEventKind::Usage { usage } => {
             print!("{}", usage::format_status(usage, SystemTime::now()))
         }
-        RuntimeEventKind::InputRejected { message, .. } => eprintln!("Input not saved: {message}"),
         RuntimeEventKind::Tasks { tasks } => {
             for task in tasks {
                 println!("{}  {}", task.id, task.title);

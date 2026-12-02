@@ -4,17 +4,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { defineDocFamily, type TaskId } from "@earendil-works/pi-durable";
 import type { ScheduledJob } from "../src/generated/ScheduledJob.js";
 import type { TaskRecord } from "../src/generated/TaskRecord.js";
 import type { JobProgress } from "../src/generated/JobProgress.js";
 import { WorkflowProgress } from "../src/workflow-progress.js";
-import { runScheduled } from "../src/scheduled.js";
-import { BackgroundScheduler } from "../src/background.js";
 import { UserNoticeEntry } from "../src/transcript.js";
-import { exampleJob, FakeClock, planned, pump } from "./fixtures/background-runtime.js";
-import { openScheduled, scheduledOccurrence } from "./fixtures/scheduled-runtime.js";
+import { exampleJob, FakeClock, pump } from "./fixtures/background-runtime.js";
+import { nativeJobs, openScheduled } from "./fixtures/scheduled-runtime.js";
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -24,13 +21,18 @@ async function open(directory: string, clock: FakeClock) {
   const progress = new WorkflowProgress(app.session, app.registry, app.tasks, clock.now);
   progress.useReceipts((tx, id, conversation, request) => app.sources.reconcilesIn(tx, id, conversation, request),
     (id, conversation, request, signal) => app.sources.prepareReconciliations(id, conversation, request, signal));
-  return { ...app, progress };
+  return { ...app, progress, native: nativeJobs(app) };
+}
+async function sourceReview(app: Awaited<ReturnType<typeof open>>, id: string, key: string, content: string) {
+  const sender = await app.session.root(BACKGROUND_CONTEXT);
+  await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: id, content, input_id: "source-review:" + key,
+    sender_conversation_id: sender.id.toString(), work_class: "review", keys: [] }), BACKGROUND_CONTEXT);
 }
 async function work(app: Awaited<ReturnType<typeof open>>, job: ScheduledJob, key: string, ownerId?: string) {
   const owner = ownerId ?? (await app.tasks.create({ title: job.title, outcome: job.prompt })).id;
   const task = await app.tasks.create({ title: job.title, outcome: job.prompt, model: job.model, execution: "coordinator",
     workflow: { job, owner_task_id: owner, work_key: key } });
-  await app.tasks.enqueue(task.id, "Review this owned input under the captured workflow authority.", "original:" + key);
+  await sourceReview(app, task.id, key, "Review this owned input under the captured workflow authority.");
   return task;
 }
 async function notices(app: Awaited<ReturnType<typeof open>>) {
@@ -53,7 +55,7 @@ const JobState = defineDocFamily<{ overdue: number; unavailable: number; inciden
   initial: () => ({ overdue: 0, unavailable: 0 }), checkpointWhen: () => true,
 });
 async function fail(app: Awaited<ReturnType<typeof open>>, id: string) {
-  app.faux.setResponses([() => { throw new Error("The fixture provider is temporarily unavailable"); }]);
+  app.native.answer = () => new Error("The fixture provider is temporarily unavailable");
   await app.tasks.runBackground(id).catch(() => {});
 }
 
@@ -73,7 +75,28 @@ test("an admitted workflow without a native input reports a dispatch blocker", a
     assert.deepEqual((await noticeEvidence(app, notice)).data,
       { task_id: task.id, job_id: job.id, episode: 0, checked_at: clock.value, blocker: status.blocker });
     assert.deepEqual((await app.tasks.get(task.id)).pending, []);
-    assert.equal(app.faux.state.callCount, 0);
+    assert.equal(app.native.starts.length, 0);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a workflow deadline leaves an old human input queued after startup recovery", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-deadline-human-input-")), clock = new FakeClock(), app = await open(directory, clock);
+  try {
+    const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob;
+    const owner = await app.tasks.create({ title: job.title, outcome: job.prompt });
+    const task = await app.tasks.create({ title: job.title, outcome: job.prompt, model: job.model, execution: "coordinator",
+      workflow: { job, owner_task_id: owner.id, work_key: "retained-human-input" } });
+    const queued = await app.tasks.enqueue(task.id, "Old chat input with no workflow or source receipt", "old-human-message");
+    await app.tasks.resumeBackground();
+    await app.progress.start(); clock.advance(120_001);
+    await pump(async () => {
+      const recovery = (await app.session.snapshot(RetainedRun, task.id, BACKGROUND_CONTEXT))?.run?.recovery;
+      return recovery?.identity === "pending:old-human-message" &&
+        (await app.session.getTask(recovery.task, BACKGROUND_CONTEXT))?.state.status === "terminal";
+    });
+    await pump(() => app.tasks.codex?.running(task.id) === false);
+    assert.equal(app.native.starts.length, 0);
+    assert.deepEqual((await app.tasks.get(task.id)).pending, queued.pending);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -85,15 +108,11 @@ for (const [minutes, elapsed] of [[12, "12 minutes"], [60, "1 hour"], [125, "2 h
     try {
       const job = { ...exampleJob(), title: "package tracking", priority: "critical" } satisfies ScheduledJob;
       const task = await work(app, job, "relative-age"); clock.advance(1000);
-      app.faux.setResponses([
-        fauxAssistantMessage(fauxToolCall("record_task", { summary: "The provider's current result has been checked.",
-          state: { state: "waiting", actor: "provider", next_check: new Date(clock.value + 60_000).toISOString() } }), { stopReason: "toolUse" }),
-        fauxAssistantMessage("The current result is recorded."),
-      ]);
+      app.native.answer = () => JSON.stringify({ summary: "The provider's current result has been checked.",
+          state: { state: "waiting", actor: "provider", next_check: new Date(clock.value + 60_000).toISOString() } });
       await app.tasks.runBackground(task.id);
       app.tasks.guardResources({ attach: async () => recovery });
-      app.tasks.useBackgroundExecution({ available: () => false, extensions: () => [], bind: () => () => {},
-        call: async () => ({ type: "failed", message: "The fixture execution transport is offline" }) });
+      app.native.online = false;
       const progressedAt = clock.value;
       await app.progress.start(); await pump(async () => (await app.progress.status(job.id)).last_progress_at === progressedAt);
       clock.advance(minutes * 60_000 + 1); await pump(async () => (await notices(app)).length === 1);
@@ -131,7 +150,7 @@ test("unavailable workflow notices keep raw errors and machine identities in dia
     const status = await app.progress.status(job.id); assert.equal(status.status, "unavailable"); assert.ok(status.blocker?.includes(detail));
     assert.deepEqual((await noticeEvidence(app, notice)).data,
       { task_id: task.id, job_id: job.id, episode: 0, checked_at: clock.value, blocker: status.blocker });
-    assert.equal(app.faux.state.callCount, 0);
+    assert.equal(app.native.starts.length, 0);
   } finally { app.tasks.findIn = originalFind; await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -180,7 +199,7 @@ for (const published of [false, true]) test(`retained ${published ? "published" 
     const root = await app.session.root(BACKGROUND_CONTEXT);
     const receipt = await app.session.commit(tx => tx.submissionByRequest(root.id, alert.request_id), BACKGROUND_CONTEXT);
     assert.ok(receipt?.type === "write" && receipt.status === "done"); assert.equal(receipt.entry, notice.id);
-    assert.equal(app.faux.state.callCount, 0);
+    assert.equal(app.native.starts.length, 0);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -201,8 +220,8 @@ test("five stalled tasks in one job produce one incident notice until every stal
       assert.equal(entries.items.filter(entry => entry.kind === "agent.workflow.progress.alert").length, 1);
     }
     const healthy = await work(app, job, "newer-healthy", owner.id);
-    app.faux.setResponses([fauxAssistantMessage(fauxToolCall("record_task", { summary: "Current provider check completed.",
-      state: { state: "waiting", actor: "provider", next_check: new Date(clock.value + 86_400_000).toISOString() } }), { stopReason: "toolUse" }), fauxAssistantMessage("")]);
+    app.native.answer = () => JSON.stringify({ summary: "Current provider check completed.",
+      state: { state: "waiting", actor: "provider", next_check: new Date(clock.value + 86_400_000).toISOString() } });
     await app.tasks.runBackground(healthy.id);
     assert.equal((await app.progress.status(job.id)).status, "overdue", "A newer healthy task cannot hide older stalled work");
     const first = stalled[0]; assert.ok(first);
@@ -276,7 +295,7 @@ test("a staged job incident survives reopening before and after its atomic nativ
     await app.close(); app = await open(directory, clock); await app.progress.start(); clock.advance(120_001);
     await pump(async () => (await app.progress.status(job.id)).checked_at === clock.value);
     assert.deepEqual((await notices(app)).map(entry => entry.id), [notice.id]);
-    assert.equal(app.faux.state.callCount, 0);
+    assert.equal(app.native.starts.length, 0);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
@@ -286,19 +305,20 @@ test("a delayed and reopened job notice computes relative age at its first nativ
   try {
     const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob, task = await work(app, job, "delayed-publication");
     clock.advance(1000);
-    app.faux.setResponses([fauxAssistantMessage(fauxToolCall("record_task", { summary: "A current provider result was recorded.",
-      state: { state: "waiting", actor: "provider", next_check: new Date(clock.value + 60_000).toISOString() } }), { stopReason: "toolUse" }),
-    () => { throw new Error("The fixture provider stopped after recording progress"); }]);
+    app.native.answer = () => JSON.stringify({ summary: "A current provider result was recorded.",
+      state: { state: "waiting", actor: "provider", next_check: new Date(clock.value + 60_000).toISOString() } });
     await app.tasks.runBackground(task.id).catch(() => {});
     const progressedAt = clock.value;
     await app.progress.start();
+    await pump(async () => (await app.progress.status(job.id)).last_progress_at === progressedAt);
+    app.native.online = false;
     const originalRoot = app.session.root.bind(app.session); let interrupted = false;
     app.session.root = async () => { interrupted = true; throw new Error("Fixture notice publication is unavailable"); };
-    clock.advance(120_001); await pump(async () => interrupted); app.session.root = originalRoot;
+    clock.advance(180_001); await pump(async () => interrupted); app.session.root = originalRoot;
     const stagedAt = clock.value, publication = (await app.session.snapshot(JobState, job.id, BACKGROUND_CONTEXT))?.incident?.notice; assert.ok(publication);
     await pump(async () => (await app.session.getTask(publication, BACKGROUND_CONTEXT))?.state.status === "sleeping");
     assert.deepEqual(await notices(app), []);
-    await app.close(); app = await open(directory, clock); clock.advance(58 * 60_000); await app.progress.start();
+    await app.close(); app = await open(directory, clock); clock.advance(57 * 60_000); await app.progress.start();
     await pump(async () => (await notices(app)).length === 1);
     const notice = (await notices(app))[0]; assert.ok(notice);
     assert.equal(notice.data.text, "Example review is delayed. Last progress was 1 hour ago.");
@@ -316,49 +336,44 @@ test("waiting for a user without a timer stays quiet across reopen and wakes for
   const recovery = new Promise<void>(resolve => { release = resolve; });
   try {
     const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob, task = await work(app, job, "user-wait");
-    app.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("notify_user", { text: "Which of these two options should be used?" }), { stopReason: "toolUse" }),
-      fauxAssistantMessage(fauxToolCall("record_task", { summary: "The question is delivered; waiting for the user's choice.",
-        state: { state: "waiting", actor: "user", next_check: null } }), { stopReason: "toolUse" }), fauxAssistantMessage(""),
-    ]);
+    app.native.answer = () => JSON.stringify({ summary: "The question is delivered; waiting for the user's choice.",
+        state: { state: "waiting", actor: "user", next_check: null } });
     await app.tasks.runBackground(task.id); app.tasks.guardResources({ attach: async () => recovery });
-    const delivered = (await notices(app)).map(entry => entry.id); assert.equal(delivered.length, 1);
+    const delivered = (await notices(app)).map(entry => entry.id); assert.equal(delivered.length, 0);
     await app.progress.start(); clock.advance(120_001);
     await pump(async () => (await app.progress.status(job.id)).checked_at === clock.value);
     assert.deepEqual((await notices(app)).map(entry => entry.id), delivered, "An already delivered question must not cause a missing-timer warning");
     assert.equal((await app.progress.status(job.id)).status, "normal"); assert.equal((await app.progress.status(job.id)).pending_work, 1);
     const retained = (await app.session.snapshot(RetainedRun, task.id, BACKGROUND_CONTEXT))?.run; assert.ok(retained?.active); assert.equal(retained.recovery, null);
-    assert.deepEqual(await app.tasks.dueChecks(clock.value), []); assert.equal(app.faux.state.callCount, 3);
+    assert.deepEqual(await app.tasks.dueChecks(clock.value), []); assert.equal(app.native.starts.length, 1);
     release(); await app.close(); app = await open(directory, clock); await app.progress.start(); clock.advance(600_001);
     await pump(async () => (await app.progress.status(job.id)).checked_at === clock.value);
-    assert.deepEqual((await notices(app)).map(entry => entry.id), delivered); assert.equal(app.faux.state.callCount, 0);
+    assert.deepEqual((await notices(app)).map(entry => entry.id), delivered); assert.equal(app.native.starts.length, 0);
     assert.equal((await app.progress.status(job.id)).pending_work, 1);
-    await app.tasks.enqueue(task.id, "Use the first option.", "user-choice");
-    app.faux.setResponses([fauxAssistantMessage(fauxToolCall("record_task", { summary: "The user's choice is processed.",
-      state: { state: "resolved", evidence: "The exact new reply was handled under the existing workflow." } }), { stopReason: "toolUse" }), fauxAssistantMessage("Done.")]);
+    await sourceReview(app, task.id, "user-choice", "The user's source reply selected the first option.");
+    app.native.answer = () => JSON.stringify({ summary: "The user's choice is processed.",
+      state: { state: "resolved", evidence: "The exact new reply was handled under the existing workflow." } });
     await app.tasks.runBackground(task.id); clock.advance(30_001);
     await pump(async () => (await app.progress.status(job.id)).pending_work === 0);
     assert.equal((await app.tasks.get(task.id)).state.state, "resolved"); assert.deepEqual((await notices(app)).map(entry => entry.id), delivered);
   } finally { release(); await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-for (const boundary of ["past-due timer", "new pending input", "native failure"]) test(`an untimed waiting guard does not hide ${boundary}`, async () => {
+for (const boundary of ["past-due timer", "new pending input"]) test(`an untimed waiting guard does not hide ${boundary}`, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-workflow-wait-boundary-")), clock = new FakeClock(), app = await open(directory, clock);
   let release = () => {};
   const held = new Promise<void>(resolve => { release = resolve; });
   try {
     const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob, task = await work(app, job, boundary);
-    app.faux.setResponses([fauxAssistantMessage(fauxToolCall("record_task", { summary: "The current waiting party is recorded.",
-      state: { state: "waiting", actor: "provider", next_check: boundary === "past-due timer" ? new Date(clock.value + 60_000).toISOString() : null } }), { stopReason: "toolUse" }),
-    ...(boundary === "native failure" ? [() => { throw new Error("The fixture native input is unanswered"); }] : [fauxAssistantMessage("")])]);
+    app.native.answer = () => JSON.stringify({ summary: "The current waiting party is recorded.",
+      state: { state: "waiting", actor: "provider", next_check: boundary === "past-due timer" ? new Date(clock.value + 60_000).toISOString() : null } });
     await app.tasks.runBackground(task.id).catch(() => {});
     if (boundary === "new pending input") {
-      await app.tasks.enqueue(task.id, "New evidence needs processing.", "new-evidence");
+      await sourceReview(app, task.id, "new-evidence", "New evidence needs processing.");
       await app.tasks.update(task.id, current => { current.state = { state: "waiting", actor: "provider", next_check: null }; });
     }
     app.tasks.guardResources({ attach: async () => held });
-    app.tasks.useBackgroundExecution({ available: () => false, extensions: () => [], bind: () => () => {},
-      call: async () => ({ type: "failed", message: "The fixture execution transport is offline" }) });
+    app.native.online = false;
     await app.progress.start(); clock.advance(boundary === "past-due timer" ? 180_001 : 120_001);
     await pump(async () => (await notices(app)).length === 1);
     assert.equal((await app.progress.status(job.id)).status, "overdue");
@@ -377,15 +392,10 @@ test("an older overdue workflow survives restart and a newer success without dup
     await pump(async () => (await app.progress.status(job.id)).status === "overdue" && (await notices(app)).length === 1);
     const before = (await notices(app))[0]; assert.ok(before);
     assert.equal(before.model, undefined, "Monitoring must not fabricate assistant or user context");
-    const olderConversation = await app.tasks.conversation(older.conversation_id);
-    const original = await app.session.commit(tx => tx.submissionByRequest(olderConversation.id, "original:older"), BACKGROUND_CONTEXT);
-    assert.equal(original?.status, "unanswered");
+    const original = await app.session.commit(tx => app.tasks.codex!.turnIn(tx, older.id, "source-review:older"), BACKGROUND_CONTEXT);
+    assert.equal(original?.status, "failed");
     const newer = await work(app, job, "newer");
-    app.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("exec", { program: "status-cli", args: ["current"] }), { stopReason: "toolUse" }),
-      fauxAssistantMessage(fauxToolCall("record_task", { summary: "Current readback verified.", state: { state: "resolved", evidence: "Verified current host readback." } }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("The current review is verified."),
-    ]);
+    app.native.answer = () => JSON.stringify({ summary: "Current readback verified.", state: { state: "resolved", evidence: "Verified current host readback." } });
     await app.tasks.runBackground(newer.id);
     clock.advance(30_001);
     await pump(async () => (await app.progress.status(job.id)).pending_work === 1);
@@ -398,49 +408,8 @@ test("an older overdue workflow survives restart and a newer success without dup
     clock.advance(120_001);
     await pump(async () => (await app.progress.status(job.id)).checked_at === clock.value);
     assert.deepEqual((await notices(app)).map(entry => entry.id), [before.id]);
-    assert.equal(app.faux.state.callCount, 0, "Monitoring and publication recovery require no model loop");
+    assert.equal(app.native.starts.length, 0, "Monitoring and publication recovery require no model loop");
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("a recorded provider recheck can resume without a stale progress notice", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-workflow-recheck-")), clock = new FakeClock(), app = await open(directory, clock);
-  let release = () => {};
-  const held = new Promise<void>(resolve => { release = resolve; });
-  try {
-    const job = { ...exampleJob(), title: "Package tracking", priority: "critical" } satisfies ScheduledJob;
-    const task = await work(app, job, "provider-recheck"), due = clock.value + 960_000;
-    app.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("notify_user", { text: "Tracking is unavailable. A recheck is scheduled after the provider sync." }), { stopReason: "toolUse" }),
-      fauxAssistantMessage(fauxToolCall("record_task", { summary: "The provider is still syncing.",
-        state: { state: "waiting", actor: "provider", next_check: new Date(due).toISOString() } }), { stopReason: "toolUse" }),
-      fauxAssistantMessage(""),
-    ]);
-    await app.tasks.runBackground(task.id);
-    const earlier = (await notices(app)).map(notice => notice.id); assert.equal(earlier.length, 1);
-    app.tasks.guardResources({ attach: async () => held });
-    await app.progress.start();
-    clock.advance(due - clock.value);
-    await pump(async () => (await app.progress.status(job.id)).checked_at === due);
-    assert.equal((await app.progress.status(job.id)).status, "normal", "The planned recheck is eligible to start at its due time");
-    assert.deepEqual((await notices(app)).map(notice => notice.id), earlier);
-    assert.deepEqual(await app.tasks.dueChecks(clock.value), [{ id: task.id, next_check: new Date(due).toISOString() }]);
-    release();
-    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:due:provider-recheck",
-      content: "Continue the due provider recheck.", sender_conversation_id: "1", work_class: "cron" }), BACKGROUND_CONTEXT);
-    app.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("record_task", { summary: "Tracking was registered during the wait and the saved record was verified.",
-        state: { state: "resolved", evidence: "The provider returned the saved tracking record." } }), { stopReason: "toolUse" }),
-      fauxAssistantMessage(fauxToolCall("notify_user", { text: "The saved tracking record is verified." }), { stopReason: "toolUse" }),
-      fauxAssistantMessage(""),
-    ]);
-    await app.tasks.runBackground(task.id);
-    clock.advance(30_001);
-    await pump(async () => (await app.progress.status(job.id)).pending_work === 0);
-    const delivered = await notices(app);
-    assert.equal(delivered.length, 2);
-    assert.equal(delivered[0]?.id, earlier[0]);
-    assert.equal(delivered[1]?.data.text, "The saved tracking record is verified.");
-  } finally { release(); await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
 test("future expected waits stay quiet while independent critical workflows meet stricter deadlines", async () => {
@@ -448,11 +417,8 @@ test("future expected waits stay quiet while independent critical workflows meet
   try {
     const waitingJob = { ...exampleJob(), id: "expected-wait", priority: "critical" } satisfies ScheduledJob;
     const waiting = await work(app, waitingJob, "expected-wait");
-    app.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("record_task", { summary: "The provider's next status check is scheduled.",
-        state: { state: "waiting", actor: "provider", next_check: new Date(clock.value + 3_600_000).toISOString() } }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("Waiting until the recorded check."),
-    ]);
+    app.native.answer = () => JSON.stringify({ summary: "The provider's next status check is scheduled.",
+        state: { state: "waiting", actor: "provider", next_check: new Date(clock.value + 3_600_000).toISOString() } });
     await app.tasks.runBackground(waiting.id);
     const firstJob = { ...exampleJob(), id: "first-critical", priority: "critical" } satisfies ScheduledJob;
     const secondJob = { ...exampleJob(), id: "second-critical", priority: "critical" } satisfies ScheduledJob;
@@ -475,10 +441,9 @@ test("completed native input without task resolution remains monitored and visib
     const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob;
     assert.equal((await app.progress.status(job.id)).status, "unavailable");
     const task = await work(app, job, "unresolved");
-    app.faux.setResponses([fauxAssistantMessage("The model turn ended without a verified task outcome.")]);
+    app.native.answer = () => "The native turn ended without a verified task outcome.";
     await app.tasks.runBackground(task.id);
-    app.tasks.useBackgroundExecution({ available: () => false, extensions: () => [], bind: () => () => {},
-      call: async () => ({ type: "failed", message: "The fixture execution transport is offline" }) });
+    app.native.online = false;
     await app.progress.start(); clock.advance(120_001);
     await pump(async () => (await notices(app)).length === 1);
     assert.equal((await app.progress.status(job.id)).pending_work, 1);
@@ -487,96 +452,8 @@ test("completed native input without task resolution remains monitored and visib
     clock.advance(120_001);
     await pump(async () => (await app.progress.status(job.id)).checked_at === clock.value);
     assert.equal((await notices(app)).length, 1);
-    assert.equal(app.faux.state.callCount, 1);
+    assert.equal(app.native.starts.length, 1);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("one retained continuation verifies unfinished work without repeating its completed host effect", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-workflow-reconcile-")), clock = new FakeClock(), app = await open(directory, clock);
-  try {
-    const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob;
-    const task = await work(app, job, "needs-reconciliation");
-    app.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("exec", { program: "status-cli", args: ["current"] }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("The read finished, but the task outcome has not been recorded."),
-      context => {
-        assert.match(JSON.stringify(context.messages), /never repeat uncertain effects/);
-        return fauxAssistantMessage(fauxToolCall("record_task", { summary: "The retained current readback was verified.",
-          state: { state: "resolved", evidence: "Verified the already completed readback without another host action." } }), { stopReason: "toolUse" });
-      },
-      fauxAssistantMessage("Verified and resolved."),
-    ]);
-    await app.tasks.runBackground(task.id);
-    await app.progress.start(); clock.advance(120_001);
-    await pump(async () => (await app.tasks.get(task.id)).state.state === "resolved" && !app.tasks.isRunning(task.id));
-    clock.advance(30_001);
-    await pump(async () => (await app.progress.status(job.id)).pending_work === 0);
-    assert.equal(app.commands.filter(command => command.type === "exec").length, 1);
-    assert.equal((await notices(app)).length, 1);
-    assert.equal((await app.progress.status(job.id)).status, "normal");
-    clock.advance(600_001);
-    await pump(async () => (await app.progress.status(job.id)).checked_at === clock.value);
-    assert.equal(app.faux.state.callCount, 4);
-    assert.equal((await notices(app)).length, 1);
-  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
-});
-
-for (const boundary of ["scheduled consumer", "startup adoption", "job sync"]) test(`a retained legacy job actor remains covered through ${boundary} without changing its ownership or conversation`, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-workflow-legacy-")), clock = new FakeClock(), app = await open(directory, clock);
-  try {
-    const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob;
-    const legacy = await app.tasks.create({ title: job.title, outcome: job.prompt, model: job.model,
-      sources: [{ provider: "scheduled_jobs", account: "local", thread_id: job.id }] });
-    if (boundary === "scheduled consumer") {
-      app.faux.setResponses([() => { throw new Error("The retained scheduled input failed"); }]);
-      await runScheduled({ ...scheduledOccurrence, job }, new AbortController().signal, app, legacy.id).catch(() => {});
-      assert.equal((await app.progress.status(job.id)).pending_work, 1);
-    } else {
-      await app.tasks.enqueueScheduled(legacy.id, "Continue the retained owned input.", { ...scheduledOccurrence, job });
-      await fail(app, legacy.id);
-    }
-    if (boundary === "job sync") {
-      const scheduler = new BackgroundScheduler(app.session, app.registry, app.tasks, {
-        plan: async (cadence, after, now) => planned(cadence, after, now), refreshSources: async () => {},
-        triageSources: async () => {}, collectResources: async () => {}, indexHistory: async () => {},
-        runJob: (occurrence, signal, actor) => runScheduled(occurrence, signal, app, actor),
-      });
-      await scheduler.syncJobs([job]);
-      assert.equal((await app.progress.status(job.id)).pending_work, 1);
-    }
-    await app.progress.start(boundary === "job sync" ? [] : [job]); clock.advance(120_001);
-    await pump(async () => (await app.progress.status(job.id)).checked_at === clock.value);
-    const retained = await app.tasks.get(legacy.id), status = await app.progress.status(job.id);
-    assert.equal(retained.workflow, undefined); assert.equal(retained.conversation_id, legacy.conversation_id);
-    assert.deepEqual(retained.sources, legacy.sources);
-    assert.equal(status.status, "overdue"); assert.equal(status.pending_work, 1);
-    assert.equal((await notices(app)).length, 1);
-  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("resolution while recovery attaches resources fences obsolete continuation admission", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-workflow-recovery-fence-")), clock = new FakeClock(), app = await open(directory, clock);
-  let entered = () => {}, release = () => {};
-  const attaching = new Promise<void>(resolve => { entered = resolve; }), held = new Promise<void>(resolve => { release = resolve; });
-  try {
-    const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob;
-    const task = await work(app, job, "admission-fence");
-    app.faux.setResponses([fauxAssistantMessage("The original turn ended without a recorded outcome.")]);
-    await app.tasks.runBackground(task.id);
-    app.tasks.guardResources({ attach: async id => { if (id === task.id) { entered(); await held; } } });
-    await app.progress.start(); clock.advance(120_001); await attaching;
-    const recovery = (await app.session.inspect(BACKGROUND_CONTEXT)).tasks.find(item => item.record.kind === "agent.workflow_progress_recovery");
-    assert.ok(recovery);
-    await app.tasks.update(task.id, value => { value.state = { state: "resolved", evidence: "Verified current outcome while recovery admission waited." }; });
-    clock.advance(30_001);
-    await pump(async () => (await app.progress.status(job.id)).pending_work === 0);
-    release();
-    await pump(async () => (await app.session.getTask(recovery.record.id, BACKGROUND_CONTEXT))?.state.status === "terminal");
-    const resolved = await app.tasks.get(task.id);
-    assert.equal(resolved.state.state, "resolved"); assert.deepEqual(resolved.pending, []);
-    assert.equal((await app.progress.status(job.id)).pending_work, 0);
-    assert.equal(app.faux.state.callCount, 1);
-  } finally { release(); await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
 test("a delayed failure summary cannot postpone the original verified-progress deadline", async () => {
@@ -590,5 +467,28 @@ test("a delayed failure summary cannot postpone the original verified-progress d
     await pump(async () => (await app.progress.status(job.id)).checked_at === clock.value);
     assert.equal((await app.progress.status(job.id)).status, "overdue");
     assert.equal((await notices(app)).length, 1);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("one native continuation verifies unfinished work and reuses its original Codex chat", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-progress-continuation-")), clock = new FakeClock();
+  const app = await open(directory, clock);
+  try {
+    const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob;
+    const task = await work(app, job, "continuation");
+    app.native.answer = turn => {
+      if (app.native.starts.length === 1) return JSON.stringify({ summary: "Provider read completed. Verification is still pending.", state: { state: "open" } });
+      assert.match(turn.prompt, /continue only unfinished authorized work/i);
+      return JSON.stringify({ summary: "Verified the saved readback.", state: { state: "resolved", evidence: "Existing readback verified" } });
+    };
+    await app.tasks.runBackground(task.id);
+    await app.progress.start(); clock.advance(120_001);
+    await pump(async () => (await app.tasks.get(task.id)).state.state === "resolved");
+    const [original, recovery] = app.native.starts;
+    assert.equal(app.native.starts.length, 2);
+    assert.ok(original && recovery && original.thread_id === recovery.thread_id && original.input_id !== recovery.input_id);
+    clock.advance(180_001);
+    await pump(async () => (await app.progress.status(job.id)).pending_work === 0);
+    assert.equal(app.native.starts.length, 2);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });

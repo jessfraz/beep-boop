@@ -1,3 +1,4 @@
+import { retainedChild } from "./fixtures/retained-task.js";
 import { ConversationModels } from "../src/models.js";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -102,12 +103,11 @@ test("waiting tasks, unsettled child consumers and other hosts hold resources; r
     await app.resources.collect(hostId, async () => { throw new Error("A waiting task must retain its worktree"); });
     assert.deepEqual((await app.resources.list())[0]?.consumers, [task.id]);
     const childId = randomUUID();
-    await app.tasks.createAgent(task.id, { id: childId, title: "Review", outcome: "Review change", input: "Inspect change", inputId: randomUUID() });
+    await retainedChild(app, task.id, { id: childId, title: "Review", outcome: "Review change", input: "Inspect change", inputId: randomUUID() });
     await app.tasks.update(task.id, (saved) => { saved.state = { state: "resolved", evidence: "Parent finished" }; });
     let calls = 0;
     await app.resources.collect(hostId, async () => { calls += 1; return { type: "written" }; }); assert.equal(calls, 0);
-    await app.tasks.reportAgent(task.id, childId, "Verified");
-    await app.tasks.update(task.id, (saved) => { const child = saved.agents[0]; if (child !== undefined) child.pending = []; });
+    await app.tasks.update(task.id, (saved) => { const child = saved.agents[0]; if (child) { child.pending = []; child.state = { state: "done" }; } });
     await app.resources.collect("another-host", async () => { calls += 1; return { type: "written" }; }); assert.equal(calls, 0);
     const planId = randomUUID();
     await assert.rejects(app.resources.collect(hostId, async (command) => {
@@ -249,32 +249,6 @@ test("cleanup tool retains inventory and reports an unconfirmed host effect as a
       await (await root.submit({ type: "input", content: "Collect eligible worktrees" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
       if (failure !== undefined) throw failure;
       assert.equal(calls, 1); assert.equal((await app.resources.list())[0]?.state.state, "ready");
-    } finally { release(); }
-  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("the real model tool allocates only for its owning bound task", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-resource-")); const app = await open(directory);
-  try {
-    const task = await app.tasks.create({ title: "Review", outcome: "Inspect safely" });
-    const binding = { host_id: hostId, session_id: "session:22222222-2222-4222-8222-222222222222",
-      window_id: "window:33333333-3333-4333-8333-333333333333", block_id: "block:44444444-4444-4444-8444-444444444444" };
-    const host = { host_id: null, name: "fixture", rex_server: null, coordinator: null, cwd: identity.primary, agent_program: "/example/agent" };
-    await app.tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
-    const conversation = await app.tasks.conversation(task.conversation_id);
-    const release = app.executions.bind(conversation.id.toString(), { cwd: identity.primary, hosts: [host], call: async (command) => {
-      assert.equal(command.type, "resource_allocate"); if (command.type !== "resource_allocate") throw new Error("Expected owned allocation");
-      assert.equal(command.request.task_id, task.id); assert.equal(command.request.host_id, hostId);
-      return { type: "resource", report: { type: "observed", record: ready(command.request) } };
-    } });
-    try {
-      await conversation.configure({ model: { provider: "openai", modelId: "fixture" }, extensions: [app.tools.worker] }, BACKGROUND_CONTEXT);
-      app.faux.setResponses([
-        fauxAssistantMessage(fauxToolCall("allocate_worktree", { repository: identity.primary, branch: "review" }), { stopReason: "toolUse" }),
-        fauxAssistantMessage("Allocated the review worktree."),
-      ]);
-      assert.equal((await (await conversation.submit({ type: "input", content: "Use an owned worktree" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT)).status, "done");
-      assert.equal((await app.resources.list()).length, 1);
     } finally { release(); }
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });

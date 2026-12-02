@@ -144,6 +144,13 @@ and instructions. Use `--schedule ID` to choose among multiple schedules.
 The coordinator records a separate receipt per occurrence. A task can continue
 over multiple turns. Inspect its state with `beep-boop tasks read TASK_ID`.
 
+Older source and job tasks can retain a Rex worker binding. On their next
+source or scheduled input, Beep Boop checks the original host for that
+session and verifies its Pi input receipts. To reconcile one task explicitly,
+run `beep-boop tasks reconcile-legacy TASK_ID`. A live turn, uncertain receipt
+or mixed chat history in the pending queue keeps the previous owner in place.
+An eligible idle task releases its binding without opening a Codex chat.
+
 ### Coordinator settings
 
 The [coordinator example](../examples/coordinator.toml) covers sources and job

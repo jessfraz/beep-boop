@@ -3460,7 +3460,7 @@ import {SqliteStorage} from '@earendil-works/pi-durable/storage/sqlite';
 const runtime=pathToFileURL(process.argv[1]);
 const {HistoryStore}=await import(new URL('./history.js',runtime));
 const {history}=await import(new URL('./transcript.js',runtime));
-const {validEvent}=await import(new URL('./protocol.js',runtime));
+const {validHistoryMessage}=await import(new URL('./protocol.js',runtime));
 let input='';for await(const chunk of process.stdin)input+=chunk;
 const evidence=JSON.parse(input);
 const session=await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(evidence.database)),
@@ -3471,7 +3471,7 @@ try{
   created_at:1,updated_at:2,forked_from_id:null,parent_thread_id:null,version:'one',version_reliable:true,archived:true},
   items:evidence.items,next_cursor:null,gaps:[],complete:true});
  const conversation=await store.conversation(receipt.conversation.conversation_id);assert.ok(conversation);
- const frames=await history(conversation,null,session);for(const frame of frames)assert.ok(validEvent({version:1,id:1,event:frame}));
+ const frames=await history(conversation,null,session);for(const frame of frames)assert.ok(frame.messages.every(message=>validHistoryMessage(message)));
  const messages=frames.flatMap(frame=>frame.messages);assert.equal(messages.length,20);
  assert.ok(messages.every(message=>message.text.trim().length>0||message.presentation!==undefined));
  const command=messages.find(message=>message.presentation?.type==='command');assert.ok(command);

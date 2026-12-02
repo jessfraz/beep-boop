@@ -66,10 +66,6 @@ enum CommandMessage {
         request_id: u32,
         target: String,
     },
-    WorkerControl {
-        request_id: u32,
-        command: Box<RuntimeCommand>,
-    },
 }
 
 struct ActorControl {
@@ -205,26 +201,6 @@ impl Runtime {
             .await;
     }
 
-    pub async fn worker_control(&self, request_id: u32, command: RuntimeCommand) -> Result<()> {
-        ensure!(
-            matches!(
-                command,
-                RuntimeCommand::WorkerInput { .. }
-                    | RuntimeCommand::SubmitInput { .. }
-                    | RuntimeCommand::DetachWorker
-                    | RuntimeCommand::Interrupt
-            ),
-            "Invalid worker control"
-        );
-        self.commands
-            .send(CommandMessage::WorkerControl {
-                request_id,
-                command: Box::new(command),
-            })
-            .await
-            .context("Pi runtime is closed")
-    }
-
     pub async fn callback(&self, request_id: u32, target: String) -> Result<()> {
         self.commands
             .send(CommandMessage::OAuthCallback { request_id, target })
@@ -309,7 +285,6 @@ enum WriteCompletion {
         admitted: oneshot::Sender<Result<RuntimeCall>>,
         call: RuntimeCall,
     },
-    Control,
     Effect,
     HostReply {
         delivered: oneshot::Sender<Result<()>>,
@@ -367,9 +342,7 @@ fn disconnected_write(
     diagnostics: &mut Diagnostics,
 ) -> Result<Option<PendingWrite>> {
     for (id, call) in pending.iter_mut().filter(|(_, call)| call.events.is_none()) {
-        let command = if let Some(command) = call.lifecycle.detach() {
-            command
-        } else if let Some(call_id) = call.host_calls.keys().next().cloned() {
+        let command = if let Some(call_id) = call.host_calls.keys().next().cloned() {
             let result = HostResult::Failed { delivery: Some(crate::protocol::HostDelivery::OutcomeUncertain),
                 message: "The execution client disconnected; its operation outcome is unconfirmed. No fallback host was used."
                     .into(),
@@ -432,7 +405,7 @@ async fn run_actor<R: AsyncBufRead + Unpin>(
                     frame.offset += count;
                     if frame.offset == frame.bytes.len() {
                         let frame = outgoing.take().context("Completed Pi command is unavailable")?;
-                        if !matches!(frame.completion, WriteCompletion::Effect | WriteCompletion::HostReply { .. })
+                        if matches!(frame.completion, WriteCompletion::Admission { .. })
                             && let Some(command) = frame.kind {
                             diagnostics.record(frame.id, &frame.trace, DiagnosticEvent::CommandSent { command });
                         }
@@ -469,7 +442,6 @@ async fn run_actor<R: AsyncBufRead + Unpin>(
                         let (sender, events) = mpsc::channel(64);
                         let trace = Trace::new(&command);
                         diagnostics.record(id, &trace, DiagnosticEvent::RequestReceived);
-                        if let Some(event) = trace.input(&command) { diagnostics.record(id, &trace, event); }
                         outgoing = Some(PendingWrite::new(RuntimeRequest { version: PROTOCOL_VERSION, id, command }, trace.clone(),
                             WriteCompletion::Admission { admitted, call: RuntimeCall { request_id: id, events } })?);
                         pending.insert(id, Pending { events: Some(sender), host_calls: HashMap::new(), trace, lifecycle });
@@ -495,16 +467,6 @@ async fn run_actor<R: AsyncBufRead + Unpin>(
                                 command: RuntimeCommand::OAuthCallback { target } }, call.trace.clone(), WriteCompletion::Effect)?);
                         }
                     }
-                    Some(CommandMessage::WorkerControl { request_id, command }) => {
-                        let request = pending.get(&request_id);
-                        let unowned = Trace::unowned();
-                        let trace = request.map_or(&unowned, |request| &request.trace);
-                        if let Some(event) = trace.input(&command) { diagnostics.record(request_id, trace, event); }
-                        if request.is_some_and(|request| request.events.is_some() && request.lifecycle.allows(&command)) {
-                            outgoing = Some(PendingWrite::new(RuntimeRequest { version: PROTOCOL_VERSION, id: request_id,
-                                command: *command }, trace.clone(), WriteCompletion::Control)?);
-                        } else { diagnostics.record(request_id, trace, DiagnosticEvent::ControlIgnored); }
-                    }
                     None => break Ok(()),
                 },
                 frame = output.next_frame() => {
@@ -518,10 +480,7 @@ async fn run_actor<R: AsyncBufRead + Unpin>(
                             RuntimeEventKind::Notice { .. } => "notice".into(),
                             RuntimeEventKind::HostCall { .. } => "host call".into(),
                             RuntimeEventKind::HostCancel { .. } => "host cancellation".into(),
-                            RuntimeEventKind::InputRejected { .. } => "rejected input".into(),
-                            RuntimeEventKind::Interrupted => "interruption".into(),
                             RuntimeEventKind::ImportProgress { .. } => "import progress".into(),
-                            RuntimeEventKind::Activity { .. } => "activity".into(),
                             RuntimeEventKind::Done => "completion".into(),
                             _ => "event".into(),
                         };
@@ -535,7 +494,9 @@ async fn run_actor<R: AsyncBufRead + Unpin>(
                     if let RuntimeEventKind::HostCancel { call_id } = &frame.event {
                         diagnostics.record(frame.id, &call.trace, HostTiming::cancel(call_id, call.host_calls.get(call_id)));
                     }
-                    for event in call.trace.observe(&frame.event).into_iter().flatten() { diagnostics.record(frame.id, &call.trace, event); }
+                    if let Some(event) = DiagnosticEvent::terminal(&frame.event) {
+                        diagnostics.record(frame.id, &call.trace, event);
+                    }
                     let done = matches!(frame.event, RuntimeEventKind::Done);
                     let detached = call.events.as_ref().is_none_or(|sender| sender.try_send(frame.event).is_err());
                     if detached { reject_host_calls(frame.id, call, &mut diagnostics); }
@@ -676,8 +637,8 @@ process.stdin.on('data',chunk=>{
    emit(id,{type:'configured'});emit(id,{type:'done'});
   }
   else {
-   if(command.type!=='chat'||command.input!=='x'.repeat(2*1024*1024))throw Error('Command framing changed');
-   emit(id,{type:'answer',conversation_id:'1',text:command.input_id});emit(id,{type:'done'});emit(first,{type:'done'});
+   if(command.type!=='search_tasks'||command.query!=='x'.repeat(2*1024*1024))throw Error('Command framing changed');
+   emit(id,{type:'notice',task_id:null,text:'large-input'});emit(id,{type:'done'});emit(first,{type:'done'});
   }
  }
 });
@@ -691,16 +652,8 @@ process.stdin.on('data',chunk=>{
         let owner = runtime.clone();
         let submission = tokio::spawn(async move {
             owner
-                .request(RuntimeCommand::Chat {
-                    origin: None,
-                    attachments: None,
-                    input: "x".repeat(2 * 1024 * 1024),
-                    input_id: Some("large-input".into()),
-                    instructions: String::new(),
-                    model: None,
-                    origin_host_id: None,
-                    cwd: "/".into(),
-                    hosts: vec![],
+                .request(RuntimeCommand::SearchTasks {
+                    query: "x".repeat(2 * 1024 * 1024),
                 })
                 .await
         });
@@ -745,7 +698,7 @@ process.stdin.on('data',chunk=>{
             "Runtime stopped reading stdout while the child waited to drain it before reading more stdin"
         );
         assert!(
-            matches!(completed, Some(Ok((Some(RuntimeEventKind::Answer { text, .. }), Some(RuntimeEventKind::Done)))) if text == "large-input")
+            matches!(completed, Some(Ok((Some(RuntimeEventKind::Notice { text, .. }), Some(RuntimeEventKind::Done)))) if text == "large-input")
         );
         assert!(matches!(
             following,
@@ -757,7 +710,7 @@ process.stdin.on('data',chunk=>{
         let order: Vec<String> =
             serde_json::from_slice(&std::fs::read(state.path().join("wire-order.json")).unwrap())
                 .unwrap();
-        assert_eq!(order, ["status", "chat", "status", "host_reply"]);
+        assert_eq!(order, ["status", "search_tasks", "status", "host_reply"]);
     }
 
     #[tokio::test]
@@ -790,8 +743,8 @@ process.stdin.setEncoding('utf8');process.stdin.on('data',chunk=>{
  while(input.includes('\n')){
   const end=input.indexOf('\n'),{id,command}=JSON.parse(input.slice(0,end));input=input.slice(end+1);
   if(first===undefined){first=id;emit(id,{type:'configured'});}
-  else if(command.type==='chat'){
-   if(command.input!=='x'.repeat(2*1024*1024))throw Error('Canceled command frame changed');
+  else if(command.type==='search_tasks'){
+   if(command.query!=='x'.repeat(2*1024*1024))throw Error('Canceled command frame changed');
    emit(id,{type:'host_call',call_id:'unowned-host',command:{type:'machine_snapshot'}});
   }else{
    if(command.type!=='host_reply'||command.call_id!=='unowned-host'||command.result.type!=='failed')throw Error('Unowned host effect was not rejected');
@@ -809,16 +762,8 @@ process.stdin.setEncoding('utf8');process.stdin.on('data',chunk=>{
         let owner = runtime.clone();
         let submission = tokio::spawn(async move {
             owner
-                .request(RuntimeCommand::Chat {
-                    origin: None,
-                    attachments: None,
-                    input: "x".repeat(2 * 1024 * 1024),
-                    input_id: Some("canceled-input".into()),
-                    instructions: String::new(),
-                    model: None,
-                    origin_host_id: None,
-                    cwd: "/".into(),
-                    hosts: vec![],
+                .request(RuntimeCommand::SearchTasks {
+                    query: "x".repeat(2 * 1024 * 1024),
                 })
                 .await
         });
@@ -840,7 +785,7 @@ process.stdin.setEncoding('utf8');process.stdin.on('data',chunk=>{
                     assert_eq!(record.request_id, 2);
                     assert!(matches!(&record.event, crate::runtime::diagnostics::Event::WriteBackpressure {
                         command: Some(command), written_bytes, frame_bytes,
-                    } if command == "chat" && *written_bytes > 0 && written_bytes < frame_bytes && *frame_bytes <= MAX_FRAME_BYTES + 1));
+                    } if command == "search_tasks" && *written_bytes > 0 && written_bytes < frame_bytes && *frame_bytes <= MAX_FRAME_BYTES + 1));
                     assert!(!text.contains("xxxx"), "Backpressure diagnostics cannot retain command content");
                     break;
                 }
@@ -902,17 +847,9 @@ process.stdin.setEncoding('utf8');process.stdin.on('data',chunk=>{
         runtime
             .commands
             .send(CommandMessage::Request {
-                lifecycle: crate::runtime::lifecycle::RequestLifecycle::Chat,
-                command: Box::new(RuntimeCommand::Chat {
-                    origin: None,
-                    attachments: None,
-                    input: "x".repeat(2 * 1024 * 1024),
-                    input_id: Some("blocked-input".into()),
-                    instructions: String::new(),
-                    model: None,
-                    origin_host_id: None,
-                    cwd: "/".into(),
-                    hosts: vec![],
+                lifecycle: crate::runtime::lifecycle::RequestLifecycle::Once,
+                command: Box::new(RuntimeCommand::SearchTasks {
+                    query: "x".repeat(2 * 1024 * 1024),
                 }),
                 admitted,
             })
@@ -1019,7 +956,7 @@ process.stdin.setEncoding('utf8');process.stdin.on('data',chunk=>{
 
     #[tokio::test]
     async fn native_runtime_logs_correlated_lifecycle_without_private_payloads() {
-        use crate::protocol::{InputMode, RuntimeCommand, RuntimeEventKind};
+        use crate::protocol::{RuntimeCommand, RuntimeEventKind};
         use crate::runtime::{
             Runtime,
             diagnostics::{BrowserCause, BrowserOutcome, Event, Record},
@@ -1028,48 +965,28 @@ process.stdin.setEncoding('utf8');process.stdin.on('data',chunk=>{
         let script = state.path().join("fixture.mjs");
         std::fs::write(&script, r#"
 import {createInterface} from 'node:readline';
-const model={provider:'openai',model_id:'fixture',reasoning:null,fast:false};
 createInterface({input:process.stdin}).on('line',line=>{
  const {id,command}=JSON.parse(line);
  const emit=event=>process.stdout.write(JSON.stringify({version:1,id,event})+'\n');
- if(command.type==='chat') {
-  emit({type:'main_ready',conversation_id:'conversation-one',model,cwd:'/PRIVATE_DIRECTORY_SENTINEL'});
-  emit({type:'input_placed',input_id:command.input_id,entry_id:'entry-one'});
-  emit({type:'message',message:{entry_id:'entry-one',role:'user',text:'PRIVATE_HISTORY_SENTINEL',continuation:false,final_chunk:true}});
-  emit({type:'activity',activity:{type:'thinking',text:'PRIVATE_THINKING_SENTINEL'}});
-  emit({type:'activity',activity:{type:'tool_started',call_id:'tool-one',name:'PRIVATE_TOOL_NAME_SENTINEL'}});
+ if(command.type==='read_task') {
   emit({type:'host_call',call_id:'host-one',command:{type:'on_node',host_id:'PRIVATE_IDENTITY_SENTINEL',command:{type:'exec',program:'PRIVATE_PROGRAM_SENTINEL',args:['PRIVATE_ARGUMENT_SENTINEL'],cwd:'/PRIVATE_PATH_SENTINEL',timeout_seconds:10}}});
  } else if(command.type==='host_reply') {
   if(command.call_id==='host-one') emit({type:'host_call',call_id:'browser-ready',command:{type:'browser',host_id:'PRIVATE_BROWSER_HOST_SENTINEL',request:{owner_id:'1',session_id:'11111111-1111-4111-8111-111111111111',operation_id:'browser-ready|tool-one',action:{type:'run_code',tab_id:7,code:"async page => page.goto('https://PRIVATE_BROWSER_URL_SENTINEL/?token=PRIVATE_CREDENTIAL_SENTINEL')"}}}});
   else if(command.call_id==='browser-ready') emit({type:'host_call',call_id:'browser-timeout',command:{type:'browser',host_id:'PRIVATE_BROWSER_HOST_SENTINEL',request:{owner_id:'1',session_id:'11111111-1111-4111-8111-111111111111',operation_id:'browser-timeout|tool-one',action:{type:'navigate',tab_id:7,url:'https://PRIVATE_BROWSER_URL_SENTINEL'}}}});
-  else emit({type:'activity',activity:{type:'tool_finished',call_id:'tool-one',name:'PRIVATE_TOOL_NAME_SENTINEL'}});
- } else if(command.type==='submit_input') {
-  emit({type:'input_accepted',input_id:command.input_id});
-  emit({type:'input_placed',input_id:command.input_id,entry_id:'entry-two'});
+  else if(command.call_id==='browser-timeout'){
   emit({type:'host_call',call_id:'host-two',command:{type:'browser',host_id:'PRIVATE_BROWSER_HOST_SENTINEL',request:{owner_id:'1',session_id:'11111111-1111-4111-8111-111111111111',operation_id:'browser-cancel|tool-two',action:{type:'fill',tab_id:7,element_ref:'PRIVATE_SELECTOR_SENTINEL',value:'PRIVATE_FORM_VALUE_SENTINEL'}}}});
- } else if(command.type==='read_history') {
-  emit({type:'history',conversation_id:'child-conversation',messages:[],next_cursor:null}); emit({type:'done'});
- } else if(command.type==='interrupt') {
   emit({type:'host_cancel',call_id:'host-two'});
-  emit({type:'input_rejected',input_id:'queued-input',message:'PRIVATE_REJECTION_SENTINEL'});
-  emit({type:'interrupted'});
   emit({type:'failure',code:'provider_unavailable',message:'PRIVATE_FAILURE_SENTINEL'});
   emit({type:'done'});
+  }
  }
 });
 "#).unwrap();
         let runtime = Runtime::start(&script, state.path()).unwrap();
+        let task_id = crate::protocol::TaskId::new();
         let mut call = runtime
-            .request(RuntimeCommand::Chat {
-                origin: None,
-                attachments: None,
-                input: "PRIVATE_PROMPT_SENTINEL".into(),
-                input_id: Some("initial-input".into()),
-                instructions: "PRIVATE_INSTRUCTIONS_SENTINEL".into(),
-                model: None,
-                origin_host_id: None,
-                cwd: "/PRIVATE_WORKSPACE_SENTINEL".into(),
-                hosts: vec![],
+            .request(RuntimeCommand::ReadTask {
+                task_id: task_id.clone(),
             })
             .await
             .unwrap();
@@ -1077,7 +994,7 @@ createInterface({input:process.stdin}).on('line',line=>{
         timeout(Duration::from_secs(3), async {
             loop {
                 match call.events.recv().await.unwrap() {
-                    RuntimeEventKind::HostCall { call_id, command } => {
+                    RuntimeEventKind::HostCall { call_id, command } if call_id != "host-two" => {
                         let result = if let crate::protocol::HostCommand::Browser { request, .. } = *command {
                             crate::protocol::HostResult::Browser { response: if call_id == "browser-ready" {
                                 crate::browser::BrowserResponse::Ready {
@@ -1099,65 +1016,14 @@ createInterface({input:process.stdin}).on('line',line=>{
                             } };
                         runtime.reply(request_id, call_id, result).await.unwrap();
                     }
-                    RuntimeEventKind::Activity {
-                        activity: crate::protocol::ModelActivity::ToolFinished { .. },
-                    } => break,
-                    _ => {}
+                    RuntimeEventKind::HostCall { .. } => {}
+                    RuntimeEventKind::HostCancel { call_id } => assert_eq!(call_id,"host-two"),
+                    RuntimeEventKind::Failure { code, .. } => assert_eq!(code,crate::protocol::ErrorCode::ProviderUnavailable),
+                    RuntimeEventKind::Done => break,
+                    event => panic!("Unexpected fixture event {event:?}"),
                 }
             }
-            runtime
-                .worker_control(
-                    request_id,
-                    RuntimeCommand::SubmitInput {
-                        origin: None,
-                        attachments: None,
-                        input_id: "queued-input".into(),
-                        input: "PRIVATE_STEERING_SENTINEL".into(),
-                        mode: InputMode::FollowUp,
-                    },
-                )
-                .await
-                .unwrap();
-            while !matches!(
-                call.events.recv().await.unwrap(),
-                RuntimeEventKind::HostCall { .. }
-            ) {}
-            runtime
-                .worker_control(request_id, RuntimeCommand::Interrupt)
-                .await
-                .unwrap();
-            while !matches!(call.events.recv().await.unwrap(), RuntimeEventKind::Done) {}
-        })
-        .await
-        .unwrap();
-        runtime
-            .worker_control(
-                request_id,
-                RuntimeCommand::SubmitInput {
-                    origin: None,
-                    attachments: None,
-                    input_id: "late-input".into(),
-                    input: "PRIVATE_LATE_INPUT_SENTINEL".into(),
-                    mode: InputMode::Steer,
-                },
-            )
-            .await
-            .unwrap();
-        let task_id = crate::protocol::TaskId::new();
-        let mut history = runtime
-            .request(RuntimeCommand::ReadHistory {
-                task_id: Some(task_id.clone()),
-                agent_id: Some("child-one".into()),
-                cursor: None,
-            })
-            .await
-            .unwrap();
-        let history_request = history.request_id;
-        timeout(Duration::from_secs(3), async {
-            while !matches!(history.events.recv().await.unwrap(), RuntimeEventKind::Done) {}
-        })
-        .await
-        .unwrap();
+        }).await.unwrap();
         runtime.close().await.unwrap();
         let path = state.path().join("diagnostics/runtime.jsonl");
         let (text, records) = timeout(Duration::from_secs(3), async {
@@ -1170,7 +1036,7 @@ createInterface({input:process.stdin}).on('line',line=>{
                     .collect::<Result<Vec<_>, _>>()
                     .unwrap();
                 if records.iter().any(|record| {
-                    record.request_id == history_request && matches!(record.event, Event::Done)
+                    record.request_id == request_id && matches!(record.event, Event::Done)
                 }) {
                     break (text, records);
                 }
@@ -1184,21 +1050,15 @@ createInterface({input:process.stdin}).on('line',line=>{
             "No prompts, paths, identities, tool names, arguments, thinking, output or errors belong in mechanical logs"
         );
         assert!(records.iter().all(|record| record.timestamp_ms > 0));
-        let child = records
-            .iter()
-            .filter(|record| record.request_id == history_request)
-            .collect::<Vec<_>>();
-        assert!(child.iter().all(|record| record.task_id.as_deref()
-            == Some(task_id.to_string().as_str())
-            && record.agent_id.as_deref() == Some("child-one")));
-        assert_eq!(
-            child.last().unwrap().conversation_id.as_deref(),
-            Some("child-conversation")
-        );
         let records = records
             .into_iter()
             .filter(|record| record.request_id == request_id)
             .collect::<Vec<_>>();
+        assert!(
+            records
+                .iter()
+                .all(|record| record.task_id.as_deref() == Some(task_id.to_string().as_str()))
+        );
         assert!(
             records
                 .iter()
@@ -1212,21 +1072,7 @@ createInterface({input:process.stdin}).on('line',line=>{
             .map(|record| &record.event)
             .collect::<Vec<_>>();
         assert!(matches!(events[0], Event::RequestReceived));
-        assert!(
-            matches!(events[1], Event::InputReceived { input_id: Some(id), mode: None } if id == "initial-input")
-        );
-        assert!(matches!(events[2], Event::CommandSent { command } if command == "chat"));
-        assert!(matches!(events[3], Event::Ready));
-        assert!(
-            matches!(events[4], Event::InputPlaced { input_id: Some(id), .. } if id == "initial-input")
-        );
-        assert_eq!(
-            events
-                .iter()
-                .filter(|event| matches!(event, Event::FirstActivity))
-                .count(),
-            1
-        );
+        assert!(matches!(events[1], Event::CommandSent { command } if command == "read_task"));
         assert!(events.iter().any(
             |event| matches!(event, Event::HostCall { command: Some(kind), .. } if kind == "exec")
         ));
@@ -1271,7 +1117,6 @@ createInterface({input:process.stdin}).on('line',line=>{
             Event::HostCancelRequested { call_id: Some(id), browser: Some(browser), .. }
             if id == "host-two" && browser.action == "fill"
                 && browser.operation_id.as_deref() == Some("browser-cancel|tool-two"))));
-        assert!(events.iter().any(|event| matches!(event, Event::InputReceived { input_id: Some(id), mode: Some(InputMode::FollowUp) } if id == "queued-input")));
         assert!(events.iter().any(|event| matches!(event, Event::HostCancelRequested { call_id: Some(id), duration_ms: Some(_), .. } if id == "host-two")));
         assert!(events.iter().any(|event| matches!(
             event,
@@ -1279,27 +1124,7 @@ createInterface({input:process.stdin}).on('line',line=>{
                 code: crate::protocol::ErrorCode::ProviderUnavailable
             }
         )));
-        let done = events
-            .iter()
-            .position(|event| matches!(event, Event::Done))
-            .unwrap();
-        assert!(
-            matches!(events[done + 1], Event::InputReceived { input_id: Some(id), mode: Some(InputMode::Steer) } if id == "late-input")
-        );
-        assert!(matches!(events[done + 2], Event::ControlIgnored));
-        assert!(
-            records
-                .iter()
-                .skip(done + 1)
-                .all(|record| record.elapsed_ms.is_none() && record.conversation_id.is_none())
-        );
-        assert!(
-            records
-                .iter()
-                .skip(3)
-                .filter(|record| record.elapsed_ms.is_some())
-                .all(|record| record.conversation_id.as_deref() == Some("conversation-one"))
-        );
+        assert!(matches!(events.last(), Some(Event::Done)));
     }
 
     #[tokio::test]

@@ -16,7 +16,7 @@ use uuid::Uuid;
 
 use crate::{
     browser::BrowserResponse,
-    protocol::{ErrorCode, HostResult, InputMode, ModelActivity, RuntimeCommand, RuntimeEventKind},
+    protocol::{ErrorCode, HostResult, RuntimeCommand, RuntimeEventKind},
 };
 
 const MAX_BYTES: u64 = 1024 * 1024;
@@ -27,8 +27,6 @@ pub(crate) struct Record {
     pub timestamp_ms: u64,
     pub request_id: u32,
     pub elapsed_ms: Option<u64>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub conversation_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub task_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -73,32 +71,6 @@ pub(crate) enum Event {
         written_bytes: usize,
         frame_bytes: usize,
     },
-    InputReceived {
-        input_id: Option<String>,
-        mode: Option<InputMode>,
-    },
-    InputAccepted {
-        input_id: Option<String>,
-    },
-    InputPlaced {
-        input_id: Option<String>,
-        entry_id: Option<String>,
-    },
-    InputRejected {
-        input_id: Option<String>,
-    },
-    Ready,
-    FirstActivity,
-    ToolStarted {
-        call_id: Option<String>,
-    },
-    ToolFinished {
-        call_id: Option<String>,
-    },
-    Compaction {
-        active: bool,
-        failed: bool,
-    },
     HostCall {
         call_id: Option<String>,
         command: Option<String>,
@@ -122,11 +94,7 @@ pub(crate) enum Event {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         browser: Option<BrowserCall>,
     },
-    InterruptReceived,
-    ControlIgnored,
-    Interrupted,
     Detached,
-    Answer,
     Failure {
         code: ErrorCode,
     },
@@ -318,61 +286,27 @@ impl BrowserCall {
 #[derive(Clone)]
 pub(crate) struct Trace {
     started: Option<Instant>,
-    conversation_id: Option<String>,
     task_id: Option<String>,
     agent_id: Option<String>,
-    active: bool,
 }
 impl Trace {
     pub fn new(command: &RuntimeCommand) -> Self {
         let mut trace = Self {
             started: Some(Instant::now()),
-            conversation_id: None,
             task_id: None,
             agent_id: None,
-            active: false,
         };
         match command {
-            RuntimeCommand::RunTask {
-                task_id, agent_id, ..
-            }
-            | RuntimeCommand::RevokeAllocation {
+            RuntimeCommand::RevokeAllocation {
                 task_id, agent_id, ..
             } => {
                 trace.task_id = Some(task_id.to_string());
                 trace.agent_id = agent_id.as_deref().and_then(token);
             }
-            RuntimeCommand::ReadTask { task_id } => {
+            RuntimeCommand::ReadTask { task_id }
+            | RuntimeCommand::ReconcileLegacyWorker { task_id }
+            | RuntimeCommand::BindCodexThread { task_id, .. } => {
                 trace.task_id = Some(task_id.to_string());
-            }
-            RuntimeCommand::ReadHistory {
-                task_id, agent_id, ..
-            }
-            | RuntimeCommand::ConversationSettings {
-                task_id, agent_id, ..
-            } => {
-                trace.task_id = task_id.as_ref().map(ToString::to_string);
-                trace.agent_id = agent_id.as_deref().and_then(token);
-            }
-            RuntimeCommand::ReadConversation {
-                conversation_id, ..
-            }
-            | RuntimeCommand::OpenConversation {
-                conversation_id, ..
-            }
-            | RuntimeCommand::AttachConversation {
-                conversation_id, ..
-            }
-            | RuntimeCommand::ConversationInput {
-                conversation_id, ..
-            }
-            | RuntimeCommand::ConversationInterrupt {
-                conversation_id, ..
-            }
-            | RuntimeCommand::ConversationUsage {
-                conversation_id, ..
-            } => {
-                trace.conversation_id = token(conversation_id);
             }
             _ => {}
         }
@@ -381,109 +315,18 @@ impl Trace {
     pub fn unowned() -> Self {
         Self {
             started: None,
-            conversation_id: None,
             task_id: None,
             agent_id: None,
-            active: false,
         }
     }
-    pub fn input(&self, command: &RuntimeCommand) -> Option<Event> {
-        match command {
-            RuntimeCommand::Chat { input_id, .. } => Some(Event::InputReceived {
-                input_id: input_id.as_deref().and_then(token),
-                mode: None,
-            }),
-            RuntimeCommand::SubmitInput { input_id, mode, .. }
-            | RuntimeCommand::MainInput { input_id, mode, .. }
-            | RuntimeCommand::ConversationInput { input_id, mode, .. } => {
-                Some(Event::InputReceived {
-                    input_id: token(input_id),
-                    mode: Some(*mode),
-                })
-            }
-            RuntimeCommand::WorkerInput { input_id, .. } => Some(Event::InputReceived {
-                input_id: token(input_id),
-                mode: None,
-            }),
-            RuntimeCommand::Interrupt
-            | RuntimeCommand::MainInterrupt
-            | RuntimeCommand::ConversationInterrupt { .. } => Some(Event::InterruptReceived),
-            _ => None,
-        }
-    }
-    pub fn observe(&mut self, event: &RuntimeEventKind) -> [Option<Event>; 2] {
+}
+impl Event {
+    pub fn terminal(event: &RuntimeEventKind) -> Option<Self> {
         match event {
-            RuntimeEventKind::MainReady {
-                conversation_id, ..
-            }
-            | RuntimeEventKind::TaskReady {
-                conversation_id, ..
-            }
-            | RuntimeEventKind::History {
-                conversation_id, ..
-            }
-            | RuntimeEventKind::Answer {
-                conversation_id, ..
-            } => self.conversation_id = token(conversation_id),
-            RuntimeEventKind::ConversationSettings { settings } => {
-                self.conversation_id = token(&settings.conversation_id);
-                self.task_id = settings.task_id.as_ref().map(ToString::to_string);
-                self.agent_id = settings.agent_id.as_deref().and_then(token);
-            }
-            RuntimeEventKind::ConversationReady { conversation, .. } => {
-                self.conversation_id = token(&conversation.conversation_id);
-                self.task_id = conversation.task_id.as_ref().map(ToString::to_string);
-                self.agent_id = conversation.agent_id.as_deref().and_then(token);
-            }
-            _ => {}
-        }
-        let first = if !self.active
-            && matches!(
-                event,
-                RuntimeEventKind::Activity { .. } | RuntimeEventKind::Answer { .. }
-            ) {
-            self.active = true;
-            Some(Event::FirstActivity)
-        } else {
-            None
-        };
-        let observed = match event {
-            RuntimeEventKind::MainReady { .. }
-            | RuntimeEventKind::TaskReady { .. }
-            | RuntimeEventKind::ConversationReady { .. } => Some(Event::Ready),
-            RuntimeEventKind::InputAccepted { input_id, .. } => Some(Event::InputAccepted {
-                input_id: token(input_id),
-            }),
-            RuntimeEventKind::InputPlaced { input_id, entry_id } => Some(Event::InputPlaced {
-                input_id: token(input_id),
-                entry_id: token(entry_id),
-            }),
-            RuntimeEventKind::InputRejected { input_id, .. } => Some(Event::InputRejected {
-                input_id: token(input_id),
-            }),
-            RuntimeEventKind::Activity {
-                activity: ModelActivity::ToolStarted { call_id, .. },
-            } => Some(Event::ToolStarted {
-                call_id: token(call_id),
-            }),
-            RuntimeEventKind::Activity {
-                activity: ModelActivity::ToolFinished { call_id, .. },
-            } => Some(Event::ToolFinished {
-                call_id: token(call_id),
-            }),
-            RuntimeEventKind::Activity {
-                activity: ModelActivity::Compaction { active, failed },
-            } => Some(Event::Compaction {
-                active: *active,
-                failed: *failed,
-            }),
-            RuntimeEventKind::Interrupted => Some(Event::Interrupted),
-            RuntimeEventKind::Answer { .. } => Some(Event::Answer),
-            RuntimeEventKind::Failure { code, .. } => Some(Event::Failure { code: code.clone() }),
-            RuntimeEventKind::Done => Some(Event::Done),
+            RuntimeEventKind::Failure { code, .. } => Some(Self::Failure { code: code.clone() }),
+            RuntimeEventKind::Done => Some(Self::Done),
             _ => None,
-        };
-        [first, observed]
+        }
     }
 }
 
@@ -607,7 +450,7 @@ impl Diagnostics {
                 Ok(())
             })();
             if result.is_err() {
-                eprintln!("Runtime diagnostics unavailable; chat continues.");
+                eprintln!("Runtime diagnostics unavailable.");
             }
         });
         Self { sender, dropped: 0 }
@@ -619,7 +462,6 @@ impl Diagnostics {
                 .map_or(0, millis),
             request_id,
             elapsed_ms: trace.started.map(|started| millis(started.elapsed())),
-            conversation_id: trace.conversation_id.clone(),
             task_id: trace.task_id.clone(),
             agent_id: trace.agent_id.clone(),
             dropped_before: self.dropped,
@@ -792,7 +634,7 @@ impl Writer {
         }
         fs::set_permissions(&directory, fs::Permissions::from_mode(0o700))?;
         // A retired runtime may still be draining its bounded queue. Only the
-        // background writer waits here; chat admission never waits on this lock.
+        // background writer waits here; command admission never waits on this lock.
         let lock = OpenOptions::new()
             .read(true)
             .write(true)
@@ -1052,10 +894,10 @@ impl Writer {
 
 #[cfg(test)]
 mod tests {
-    use crate::protocol::{InputMode, MainInputContext, RuntimeCommand, RuntimeRequest};
+    use crate::protocol::RuntimeCommand;
     use crate::runtime::diagnostics::{
         Diagnostics, Event, Record, RetentionPolicy, RetentionWatermark, Trace, WATERMARK_BYTES,
-        Writer, command_kind,
+        Writer,
     };
     use std::{
         fs,
@@ -1118,13 +960,11 @@ mod tests {
             timestamp_ms: 1234,
             request_id: sequence,
             elapsed_ms: Some(12),
-            conversation_id: Some("conversation-one".into()),
             task_id: None,
             agent_id: None,
             dropped_before: 0,
-            event: Event::InputReceived {
-                input_id: Some("opaque-input-id".into()),
-                mode: Some(InputMode::Steer),
+            event: Event::CommandSent {
+                command: "search_tasks".into(),
             },
         }
     }
@@ -1520,134 +1360,5 @@ mod tests {
             .collect::<Vec<_>>();
         assert_eq!(retained.last(), Some(&99));
         assert!(retained.windows(2).all(|pair| pair[1] == pair[0] + 1));
-    }
-
-    #[test]
-    fn native_input_and_interrupt_diagnostics_retain_identity_mode_and_operation_only() {
-        let state = tempfile::tempdir().unwrap();
-        let directory = state.path().join("diagnostics");
-        let mut writer = Writer::open(directory.clone(), 8192).unwrap();
-        let (sender, mut received) = mpsc::channel(16);
-        let mut diagnostics = Diagnostics { sender, dropped: 0 };
-        let commands = [
-            RuntimeCommand::MainInput {
-                origin: None,
-                attachments: None,
-                input_id: "main-input".into(),
-                input: "A private input body".into(),
-                mode: InputMode::Steer,
-                context: Some(MainInputContext {
-                    instructions: "Private instructions".into(),
-                    origin_host_id: Some("private-origin".into()),
-                    cwd: "/private/workspace".into(),
-                    hosts: Vec::new(),
-                }),
-            },
-            RuntimeCommand::ConversationInput {
-                origin: None,
-                attachments: None,
-                conversation_id: "saved-conversation".into(),
-                input_id: "saved-input".into(),
-                input: "Another private input body".into(),
-                mode: InputMode::FollowUp,
-                context: None,
-            },
-            RuntimeCommand::MainInterrupt,
-            RuntimeCommand::ConversationInterrupt {
-                conversation_id: "saved-conversation".into(),
-            },
-        ];
-        for (index, command) in commands.into_iter().enumerate() {
-            let id = u32::try_from(index + 1).unwrap();
-            let trace = Trace::new(&command);
-            diagnostics.record(
-                id,
-                &trace,
-                trace
-                    .input(&command)
-                    .expect("Typed admission and stop commands need lifecycle receipts"),
-            );
-            let bytes = serde_json::to_vec(&RuntimeRequest {
-                version: 1,
-                id,
-                command,
-            })
-            .unwrap();
-            diagnostics.record(
-                id,
-                &trace,
-                Event::CommandSent {
-                    command: command_kind(&bytes).unwrap(),
-                },
-            );
-        }
-        while let Ok(record) = received.try_recv() {
-            writer.append(&record).unwrap();
-        }
-        drop(writer);
-        let records = fs::read_to_string(directory.join("runtime.jsonl"))
-            .unwrap()
-            .lines()
-            .map(|line| serde_json::from_str::<Record>(line).unwrap())
-            .collect::<Vec<_>>();
-        assert_eq!(records.len(), 8);
-        let expected = [
-            (
-                None,
-                Event::InputReceived {
-                    input_id: Some("main-input".into()),
-                    mode: Some(InputMode::Steer),
-                },
-            ),
-            (
-                None,
-                Event::CommandSent {
-                    command: "main_input".into(),
-                },
-            ),
-            (
-                Some("saved-conversation"),
-                Event::InputReceived {
-                    input_id: Some("saved-input".into()),
-                    mode: Some(InputMode::FollowUp),
-                },
-            ),
-            (
-                Some("saved-conversation"),
-                Event::CommandSent {
-                    command: "conversation_input".into(),
-                },
-            ),
-            (None, Event::InterruptReceived),
-            (
-                None,
-                Event::CommandSent {
-                    command: "main_interrupt".into(),
-                },
-            ),
-            (Some("saved-conversation"), Event::InterruptReceived),
-            (
-                Some("saved-conversation"),
-                Event::CommandSent {
-                    command: "conversation_interrupt".into(),
-                },
-            ),
-        ];
-        for (record, (conversation, event)) in records.iter().zip(expected) {
-            let expected = Record {
-                timestamp_ms: record.timestamp_ms,
-                request_id: record.request_id,
-                elapsed_ms: record.elapsed_ms,
-                conversation_id: conversation.map(str::to_owned),
-                task_id: None,
-                agent_id: None,
-                dropped_before: 0,
-                event,
-            };
-            assert_eq!(
-                serde_json::to_string(record).unwrap(),
-                serde_json::to_string(&expected).unwrap()
-            );
-        }
     }
 }

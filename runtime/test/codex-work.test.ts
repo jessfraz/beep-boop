@@ -147,7 +147,7 @@ test("recovery recreates an unconfirmed empty chat on the original machine and p
   try {
     app.tasks.useCodex(transport);
     const task = await app.tasks.create({ title: "Review", outcome: "Verify the answer", execution: "coordinator" });
-    await app.tasks.enqueue(task.id, "Review the latest answer", "stable-request");
+    await app.tasks.enqueueNative(task.id, { content: "Review the latest answer", id: "stable-request" });
     await assert.rejects(app.tasks.runBackground(task.id), /lost create response/);
     await app.close(); app = await openScheduled(directory); app.tasks.useCodex(transport);
     await app.tasks.runBackground(task.id);
@@ -156,7 +156,7 @@ test("recovery recreates an unconfirmed empty chat on the original machine and p
     assert.deepEqual(saved.sources, [{ provider: "codex", account: "original-host", thread_id: "surviving-thread" }]);
     const explicit = await app.tasks.create({ title: "External chat", outcome: "Inspect the current answer" });
     await app.tasks.codex!.bind(explicit.id, "original-host", "external-thread");
-    await app.tasks.enqueue(explicit.id, "Check this", "external-input");
+    await app.tasks.enqueueNative(explicit.id, { content: "Check this", id: "external-input" });
     await assert.rejects(app.tasks.runBackground(explicit.id), /could not find/);
     assert.equal(creates, 3); assert.equal((await app.tasks.get(explicit.id)).pending.length, 1);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
@@ -183,9 +183,9 @@ test("stopping native work interrupts only its owning turn and withdraws queued 
   });
   try {
     const task = await app.tasks.create({ title: "Check", outcome: "Read the current state", execution: "coordinator" });
-    await app.tasks.enqueue(task.id, "First input", "first");
+    await app.tasks.enqueueNative(task.id, { content: "First input", id: "first" });
     const running = assert.rejects(app.tasks.runBackground(task.id), /detached/);
-    await observing; await app.tasks.enqueue(task.id, "Queued follow-up", "second");
+    await observing; await app.tasks.enqueueNative(task.id, { content: "Queued follow-up", id: "second" });
     assert.equal(await app.tasks.interruptBackground(task.conversation_id), true); await running;
     assert.equal((await app.tasks.get(task.id)).pending.length, 0);
     await app.tasks.runBackground(task.id); assert.equal(starts, 1);

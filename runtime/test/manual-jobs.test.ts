@@ -9,17 +9,15 @@ import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { ToolResultEntry, type Harness } from "@earendil-works/pi-durable";
-import { getCurrentSystemPrompt, getCurrentTools } from "@earendil-works/pi-ai/utils/transcript";
 import { BackgroundScheduler, JobRunReceiptEntry } from "../src/background.js";
 import { runScheduled, scheduledTaskId } from "../src/scheduled.js";
 import type { ScheduledOccurrence } from "../src/generated/ScheduledOccurrence.js";
 import type { RuntimeCommand } from "../src/generated/RuntimeCommand.js";
 import type { JobRunReceipt } from "../src/generated/JobRunReceipt.js";
 import type { TaskStore } from "../src/tasks.js";
-import { UserNoticeEntry } from "../src/transcript.js";
 import { DAY, START, exampleJob, FakeClock, openBackground, planned, pump } from "./fixtures/background-runtime.js";
 import { openManual } from "./fixtures/manual-runtime.js";
-import { openScheduled } from "./fixtures/scheduled-runtime.js";
+import { nativeJobs, openScheduled } from "./fixtures/scheduled-runtime.js";
 
 function request(requestId: string, scheduleId: string | null = null): Extract<RuntimeCommand, { type: "run_job" }> {
   return { type: "run_job", job_id: "example-review", schedule_id: scheduleId, request_id: requestId };
@@ -292,15 +290,12 @@ test("a manually admitted task executes its reviewed focus through the actual ba
     const job = exampleJob("reviewed", "MANUAL_REVIEWED_DOMAIN_POLICY"); job.cwd = "/workspace/manual-review";
     const schedule = job.schedules[0]; assert.ok(schedule); schedule.focus = "Research"; schedule.prompt = "MANUAL_REVIEWED_FOCUS";
     await scheduler.syncJobs([job]);
-    app.faux.setResponses([async (context) => {
-      const prompt = getCurrentSystemPrompt(context.messages);
-      assert.match(prompt, /MANUAL_REVIEWED_DOMAIN_POLICY/); assert.match(prompt, /FRESH_GLOBAL_POLICY/); assert.match(prompt, /FRESH_PROJECT_POLICY/);
-      assert.equal(getCurrentTools(context.messages).some((tool) => tool.name === "run_job"), false, "A job worker cannot enqueue another run into its own lane");
-      const inputs = context.messages.filter((message) => message.role === "user").flatMap((message) =>
-        typeof message.content === "string" ? [message.content] : message.content.flatMap((part) => part.type === "text" ? [part.text] : []));
-      assert.ok(inputs.some((input) => input.includes("MANUAL_REVIEWED_FOCUS")));
-      return fauxAssistantMessage(fauxToolCall("exec", { program: "example", args: [], timeout_seconds: 1 }), { stopReason: "toolUse" });
-    }, fauxAssistantMessage("The requested manual review completed.")]);
+    const native = nativeJobs(app);
+    native.answer = turn => {
+      assert.match(turn.prompt, /MANUAL_REVIEWED_DOMAIN_POLICY/);
+      assert.match(turn.prompt, /MANUAL_REVIEWED_FOCUS/);
+      return "The requested manual review completed.";
+    };
     const receipt = await scheduler.runJob(request("real-worker"));
     assert.deepEqual(await savedReceipt(app, "real-worker"), receipt);
     await ownedRun(app, receipt);
@@ -309,10 +304,9 @@ test("a manually admitted task executes its reviewed focus through the actual ba
       return (await scheduler.status()).pending === 0;
     });
     await pump(async () => (await scheduler.status()).pending === 0);
-    const task = await app.tasks.get(receipt.task_id), conversation = await app.tasks.conversation(task.conversation_id);
-    assert.deepEqual(task.model, job.model); assert.equal(task.worker.state, "unassigned"); assert.equal((await app.tasks.workerHost(task.id)).cwd, job.cwd);
-    const input = await app.session.commit((tx) => tx.submissionByRequest(conversation.id, "manual:real-worker"), BACKGROUND_CONTEXT);
-    assert.equal(input?.status, "done");
+    const task = await app.tasks.get(receipt.task_id);
+    assert.deepEqual(task.model, job.model); assert.equal(task.worker.state, "unassigned");
+    assert.equal(task.workflow?.job.cwd, job.cwd); assert.equal(task.pending.length, 0);
     const finished = (await scheduler.getJob(job.id)).last_run;
     assert.ok(finished);
     assert.deepEqual(finished.state, { status: "completed" });
@@ -320,15 +314,7 @@ test("a manually admitted task executes its reviewed focus through the actual ba
     assert.equal(finished.output, "The requested manual review completed.");
     assert.equal(finished.output_truncated, false);
     assert.ok(finished.started_at !== null && finished.finished_at !== null && finished.finished_at >= finished.started_at);
-    const page = await conversation.entries({}, 100, undefined, BACKGROUND_CONTEXT);
-    assert.equal(page.items.filter((entry) => entry.model?.some((message) => message.role === "user")).length, 1);
-    const effect = app.commands.find((command) => command.type === "exec"); assert.ok(effect?.type === "exec"); assert.equal(effect.cwd, job.cwd);
-    const root = await app.session.root(BACKGROUND_CONTEXT);
-    const notices = (await root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items.filter(UserNoticeEntry.is);
-    assert.equal(notices.length, 1); assert.equal(notices[0]?.data.text, "The requested manual review completed.");
-    assert.deepEqual(notices[0]?.data.notice_origin, { job_id: job.id, title: job.title });
     assert.deepEqual(await scheduler.runJob(request("real-worker")), receipt);
-    assert.equal((await app.tasks.list()).length, 2); assert.equal(app.commands.filter((command) => command.type === "exec").length, 1);
-    assert.deepEqual((await root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items.filter(UserNoticeEntry.is).map(entry => entry.id), notices.map(entry => entry.id));
+    assert.equal((await app.tasks.list()).length, 2); assert.equal(native.starts.length, 1);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });

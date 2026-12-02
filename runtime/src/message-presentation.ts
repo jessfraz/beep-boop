@@ -3,7 +3,7 @@ import type { MessagePresentation } from "./generated/MessagePresentation.js";
 import type { AgentAction } from "./generated/AgentAction.js";
 import type { ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentStatePresentation } from "./generated/AgentStatePresentation.js";
-import { validEvent, validRequest } from "./protocol.js";
+import { validHistoryMessage, validRequest } from "./protocol.js";
 
 export type MessageContent = Pick<HistoryMessage, "role" | "text" | "tool" | "presentation">;
 export function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
@@ -109,9 +109,8 @@ function hostResult(result: ToolResultMessage) {
 function savedPresentation(result: ToolResultMessage): MessageContent | undefined {
   // Pi's UI-only details retain the same Rust-owned message fields, not arbitrary arguments.
   if (!object(result.details)) return undefined;
-  const frame: unknown = { version: 1, id: 0, event: { type: "message", message: { ...result.details, entry_id: "0",
-    continuation: false, final_chunk: true } } };
-  const message = validEvent(frame) && frame.event.type === "message" ? frame.event.message : undefined;
+  const value: unknown = { ...result.details, entry_id: "0", continuation: false, final_chunk: true };
+  const message = validHistoryMessage(value) ? value : undefined;
   return message?.role === "tool" && (message.presentation?.type === "command" || message.presentation?.type === "agent_coordination") ? message : undefined;
 }
 

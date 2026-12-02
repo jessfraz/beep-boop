@@ -88,7 +88,7 @@ pub async fn local_node(
         coordinator: coordinator.map(str::to_owned),
         launch,
         capabilities: Some(crate::protocol::WorkerCapabilities {
-            resume_agent: true,
+            inspect_legacy_worker: true,
             browser: true,
             browser_user_tabs: true,
         }),

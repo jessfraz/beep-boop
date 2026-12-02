@@ -48,6 +48,18 @@ flowchart TB
    checks use those records to continue the work. A successful RPC acknowledges
    delivery. Task resolution requires evidence of the requested outcome.
 
+## Execution adapter
+
+Source adapters record provider IDs and versions in the journal. Routing
+selects a task and records the input it needs to run. The execution adapter
+maps that input to a host, native chat and turn. Beep Boop keeps the receipt
+so a reconnect can recover the same turn.
+
+Codex is the implemented adapter. A second agent would need equivalents for
+starting or continuing a chat, finding an accepted input after a disconnect,
+reading its outcome and stopping its turn. The source adapters, job schedules
+and source journal can be reused.
+
 ## Process and storage ownership
 
 | Owner | Responsibility |

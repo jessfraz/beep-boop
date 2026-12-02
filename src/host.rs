@@ -18,9 +18,9 @@ use tokio::{
 use crate::{
     embeddings::{EmbeddingProvider, llama::LlamaProvider},
     history::{HistorySource, codex::CodexHistory},
-    protocol::{HostCommand, HostDelivery, HostResult, TaskId, WorkerHost, WorkerRef},
+    protocol::{HostCommand, HostDelivery, HostResult},
     resources::{ResourceBackend, git::GitBackend},
-    rex::{BlockId, HostId, RexClient, RexError, SessionId, WindowId, WorkerBinding, WorkerResume},
+    rex::{HostId, RexClient, RexError},
 };
 
 pub const DEFAULT_TIMEOUT_SECONDS: u16 = 15 * 60;
@@ -319,6 +319,9 @@ pub(crate) async fn execute(command: HostCommand) -> HostResult {
 
 async fn execute_inner(command: HostCommand) -> Result<HostResult> {
     match command {
+        HostCommand::InspectLegacyWorker { binding } => Ok(HostResult::LegacyWorkerAbsent {
+            absent: RexClient::new(None).legacy_session_absent(&binding).await?,
+        }),
         HostCommand::AttachmentWrite { .. } => {
             anyhow::bail!("Attachment transfer needs its owning host executor")
         }
@@ -338,20 +341,6 @@ async fn execute_inner(command: HostCommand) -> Result<HostResult> {
             );
             Ok(HostResult::ProjectGuidance {
                 snapshot: crate::instructions::project_snapshot(Path::new(&cwd))?,
-            })
-        }
-        HostCommand::InspectWorker { binding } => {
-            let binding = ExecutionBinding::try_from(&binding)?;
-            let client = RexClient::new(None);
-            let identity = client.whoami().await?;
-            ensure!(
-                identity.host_id == binding.host_id,
-                "Worker belongs to another host"
-            );
-            Ok(HostResult::WorkerPresence {
-                presence: client
-                    .worker_presence(&binding.native, &identity.host_id)
-                    .await?,
             })
         }
         HostCommand::OnNode { .. }
@@ -454,168 +443,7 @@ async fn execute_inner(command: HostCommand) -> Result<HostResult> {
                 .context("Could not save the edit")?;
             Ok(HostResult::Written)
         }
-        HostCommand::SpawnWorker {
-            host,
-            task_id,
-            allocation_id,
-            title,
-            parent,
-        } => {
-            let parent = parent
-                .as_ref()
-                .map(ExecutionBinding::try_from)
-                .transpose()?;
-            spawn_worker(&host, &task_id, &allocation_id, &title, parent.as_ref()).await
-        }
-        HostCommand::SpawnSubagent {
-            host,
-            parent,
-            task_id,
-            agent_id,
-            allocation_id,
-            title,
-        } => {
-            let parent = ExecutionBinding::try_from(&parent)?;
-            let client = RexClient::new(None);
-            let identity = client.whoami().await?;
-            ensure!(
-                identity.host_id == parent.host_id,
-                "Subagent must use its task's host"
-            );
-            let native = &parent.native;
-            client
-                .inspect_session(&native.session_id)
-                .await?
-                .verify_binding(native, &identity.host_id)?;
-            let args = worker_args(&host, &task_id, &allocation_id, Some(&agent_id));
-            match client
-                .create_worker_window(
-                    &native.session_id,
-                    &title,
-                    &host.agent_program,
-                    &args,
-                    Path::new(&host.cwd),
-                )
-                .await
-            {
-                Ok(binding) => {
-                    if !confirmed_binding(&client, &binding, &identity.host_id).await {
-                        return Ok(HostResult::CreationUncertain {
-                            session_id: Some(binding.session_id.to_string()),
-                        });
-                    }
-                    promote(&client, &binding.session_id).await;
-                    Ok(HostResult::Spawned {
-                        binding: ExecutionBinding {
-                            host_id: identity.host_id,
-                            native: binding,
-                        }
-                        .into(),
-                    })
-                }
-                Err(RexError::CreationUncertain { session_id }) => {
-                    Ok(HostResult::CreationUncertain {
-                        session_id: session_id.map(|id| id.to_string()),
-                    })
-                }
-                Err(error) => Err(error.into()),
-            }
-        }
-        HostCommand::ResumeWorker {
-            host,
-            binding,
-            task_id,
-            allocation_id,
-        } => {
-            resume_bound_worker(
-                host,
-                ExecutionBinding::try_from(&binding)?,
-                task_id,
-                allocation_id,
-                None,
-            )
-            .await
-        }
-        HostCommand::ResumeAgentWorker {
-            host,
-            binding,
-            task_id,
-            agent_id,
-            allocation_id,
-        } => {
-            resume_bound_worker(
-                host,
-                ExecutionBinding::try_from(&binding)?,
-                task_id,
-                allocation_id,
-                Some(agent_id),
-            )
-            .await
-        }
     }
-}
-
-// Child identity is a distinct wire command: older nodes must reject it before
-// effects instead of silently starting a parent with a child's allocation.
-async fn resume_bound_worker(
-    host: WorkerHost,
-    binding: ExecutionBinding,
-    task_id: TaskId,
-    allocation_id: String,
-    agent_id: Option<String>,
-) -> Result<HostResult> {
-    let client = RexClient::new(None);
-    let native = &binding.native;
-    let identity = client.whoami().await?;
-    ensure!(
-        identity.host_id == binding.host_id,
-        "Worker host identity changed"
-    );
-    let presence = client.worker_presence(native, &identity.host_id).await?;
-    if matches!(presence, crate::protocol::WorkerPresence::MissingSession) {
-        anyhow::bail!("The task session was closed; reconcile its allocation before reopening");
-    }
-    if matches!(presence, crate::protocol::WorkerPresence::MissingTerminal) {
-        return match client
-            .create_worker_window(
-                &native.session_id,
-                "Chat",
-                &host.agent_program,
-                &worker_args(&host, &task_id, &allocation_id, agent_id.as_deref()),
-                Path::new(&host.cwd),
-            )
-            .await
-        {
-            Ok(restored) if confirmed_binding(&client, &restored, &identity.host_id).await => {
-                promote(&client, &restored.session_id).await;
-                Ok(HostResult::Spawned {
-                    binding: ExecutionBinding {
-                        host_id: binding.host_id,
-                        native: restored,
-                    }
-                    .into(),
-                })
-            }
-            Ok(_) => Ok(HostResult::CreationUncertain {
-                session_id: Some(binding.native.session_id.to_string()),
-            }),
-            Err(RexError::CreationUncertain { session_id }) => Ok(HostResult::CreationUncertain {
-                session_id: session_id.map(|id| id.to_string()),
-            }),
-            Err(error) => Err(error.into()),
-        };
-    }
-    // A running client drains new pending inputs itself. An exited pane
-    // needs a new execution in this same session, handled by Rex below.
-    resume_worker(
-        &client,
-        &host,
-        &task_id,
-        &allocation_id,
-        &binding,
-        agent_id.as_deref(),
-    )
-    .await
 }
 
 async fn require_local_host(expected: &str) -> Result<()> {
@@ -626,194 +454,6 @@ async fn require_local_host(expected: &str) -> Result<()> {
         "Resource belongs to another host"
     );
     Ok(())
-}
-
-struct ExecutionBinding {
-    host_id: HostId,
-    native: WorkerBinding,
-}
-
-impl TryFrom<&WorkerRef> for ExecutionBinding {
-    type Error = RexError;
-    fn try_from(binding: &WorkerRef) -> std::result::Result<Self, Self::Error> {
-        Ok(Self {
-            host_id: HostId::parse(&binding.host_id)?,
-            native: WorkerBinding {
-                session_id: SessionId::parse(&binding.session_id)?,
-                window_id: WindowId::parse(&binding.window_id)?,
-                block_id: BlockId::parse(&binding.block_id)?,
-                // The protocol records identity, not a live Rex revision.
-                revision: 0,
-            },
-        })
-    }
-}
-
-impl From<ExecutionBinding> for WorkerRef {
-    fn from(binding: ExecutionBinding) -> Self {
-        Self {
-            host_id: binding.host_id.to_string(),
-            session_id: binding.native.session_id.to_string(),
-            window_id: binding.native.window_id.to_string(),
-            block_id: binding.native.block_id.to_string(),
-        }
-    }
-}
-
-fn worker_args(
-    host: &WorkerHost,
-    task_id: &TaskId,
-    allocation_id: &str,
-    agent_id: Option<&str>,
-) -> Vec<String> {
-    let mut args = Vec::new();
-    if let Some(launch) = &host.launch {
-        for (flag, value) in [
-            ("--state-dir", &launch.state_dir),
-            ("--runtime", &launch.runtime),
-            ("--config", &launch.config),
-            ("--instructions", &launch.instructions),
-        ] {
-            if let Some(value) = value {
-                args.extend([flag.into(), value.clone()]);
-            }
-        }
-    }
-    if let Some(coordinator) = &host.coordinator {
-        args.extend(["--coordinator".into(), coordinator.clone()]);
-    }
-    args.extend([
-        "run-task".into(),
-        task_id.to_string(),
-        "--allocation-id".into(),
-        allocation_id.into(),
-    ]);
-    if let Some(agent_id) = agent_id {
-        args.extend(["--agent-id".into(), agent_id.into()]);
-    }
-    if let Some(model) = host
-        .launch
-        .as_ref()
-        .and_then(|launch| launch.model.as_ref())
-    {
-        args.extend(model.cli_args());
-    }
-    args
-}
-
-async fn spawn_worker(
-    host: &WorkerHost,
-    task_id: &TaskId,
-    allocation_id: &str,
-    title: &str,
-    parent: Option<&ExecutionBinding>,
-) -> Result<HostResult> {
-    let client = RexClient::new(None);
-    let expected = host.host_id.as_deref().map(HostId::parse).transpose()?;
-    let identity = client.whoami().await?;
-    ensure!(
-        expected.is_none_or(|id| id == identity.host_id),
-        "Worker host differs from this node's native Rex identity"
-    );
-    let result = if let Some(parent) = parent {
-        ensure!(
-            identity.host_id == parent.host_id,
-            "The feedback terminal must use its originating host"
-        );
-        let native = &parent.native;
-        client
-            .inspect_session(&native.session_id)
-            .await?
-            .verify_binding(native, &identity.host_id)?;
-        client
-            .create_worker_window(
-                &native.session_id,
-                title,
-                &host.agent_program,
-                &worker_args(host, task_id, allocation_id, None),
-                Path::new(&host.cwd),
-            )
-            .await
-    } else {
-        client
-            .create_session(
-                title,
-                &host.agent_program,
-                &worker_args(host, task_id, allocation_id, None),
-                Path::new(&host.cwd),
-            )
-            .await
-    };
-    match result {
-        Ok(binding) => {
-            if !confirmed_binding(&client, &binding, &identity.host_id).await {
-                return Ok(HostResult::CreationUncertain {
-                    session_id: Some(binding.session_id.to_string()),
-                });
-            }
-            promote(&client, &binding.session_id).await;
-            Ok(HostResult::Spawned {
-                binding: ExecutionBinding {
-                    host_id: identity.host_id,
-                    native: binding,
-                }
-                .into(),
-            })
-        }
-        Err(RexError::CreationUncertain { session_id }) => Ok(HostResult::CreationUncertain {
-            session_id: session_id.map(|id| id.to_string()),
-        }),
-        Err(error) => Err(error.into()),
-    }
-}
-
-async fn confirmed_binding(client: &RexClient, binding: &WorkerBinding, host: &HostId) -> bool {
-    match client.inspect_session(&binding.session_id).await {
-        Ok(view) => view.verify_binding(binding, host).is_ok(),
-        Err(_) => false,
-    }
-}
-
-async fn promote(client: &RexClient, session: &SessionId) {
-    if client.promote_session(session).await.is_err() {
-        eprintln!("Rex could not update session order; worker is retained.");
-    }
-}
-
-async fn resume_worker(
-    client: &RexClient,
-    host: &WorkerHost,
-    task_id: &TaskId,
-    allocation_id: &str,
-    binding: &ExecutionBinding,
-    agent_id: Option<&str>,
-) -> Result<HostResult> {
-    promote(client, &binding.native.session_id).await;
-    match client
-        .resume_worker(
-            &binding.native,
-            &host.agent_program,
-            &worker_args(host, task_id, allocation_id, agent_id),
-            Path::new(&host.cwd),
-        )
-        .await
-    {
-        Ok(WorkerResume::Running) => Ok(HostResult::Written),
-        Ok(WorkerResume::Pending) => Ok(HostResult::WorkerPresence {
-            presence: crate::protocol::WorkerPresence::Pending,
-        }),
-        Ok(WorkerResume::Started(replacement)) => Ok(HostResult::Spawned {
-            binding: ExecutionBinding {
-                host_id: binding.host_id.clone(),
-                native: replacement,
-            }
-            .into(),
-        }),
-        Err(RexError::CreationUncertain { session_id }) => Ok(HostResult::CreationUncertain {
-            session_id: session_id.map(|id| id.to_string()),
-        }),
-        Err(error) => Err(error.into()),
-    }
 }
 
 struct ProcessGroup(libc::pid_t);
@@ -993,34 +633,6 @@ mod tests {
         host::{ProcessOutput, ProcessRequest, execute, run_process, run_process_until},
         protocol::{HostCommand, HostResult},
     };
-
-    #[test]
-    fn execution_bindings_validate_each_native_identity_once_before_execution() {
-        use crate::{host::ExecutionBinding, protocol::WorkerRef};
-        let valid = WorkerRef {
-            host_id: "11111111-1111-4111-8111-111111111111".into(),
-            session_id: "session:22222222-2222-4222-8222-222222222222".into(),
-            window_id: "window:33333333-3333-4333-8333-333333333333".into(),
-            block_id: "block:44444444-4444-4444-8444-444444444444".into(),
-        };
-        let binding = ExecutionBinding::try_from(&valid).unwrap();
-        assert_eq!(binding.host_id.as_str(), valid.host_id);
-        assert_eq!(binding.native.session_id.as_str(), valid.session_id);
-        assert_eq!(binding.native.window_id.as_str(), valid.window_id);
-        assert_eq!(binding.native.block_id.as_str(), valid.block_id);
-        let mut wrong_kind = valid.clone();
-        wrong_kind.session_id = valid.block_id.clone();
-        assert!(matches!(
-            ExecutionBinding::try_from(&wrong_kind),
-            Err(crate::rex::RexError::InvalidId)
-        ));
-        let mut nil_host = valid;
-        nil_host.host_id = "00000000-0000-0000-0000-000000000000".into();
-        assert!(matches!(
-            ExecutionBinding::try_from(&nil_host),
-            Err(crate::rex::RexError::InvalidId)
-        ));
-    }
 
     #[tokio::test]
     async fn interrupt_releases_embedding_waiting_behind_the_owned_provider() {

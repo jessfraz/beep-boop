@@ -7,7 +7,7 @@ import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { ToolCall } from "@earendil-works/pi-ai";
 import { SourceJournal } from "./sources.js";
 import { publishMainNotice, TaskError, TaskStore } from "./tasks.js";
-import { isQuotaExhaustion } from "./quota.js";
+import { isQuotaExhaustion, quotaRecoveryText } from "./quota.js";
 
 /** A stable UUID keeps the ordinary task API authoritative across replay. */
 export function scheduledTaskId(occurrence: string): string {
@@ -149,10 +149,7 @@ async function recoverScheduledTask(session: Harness, tasks: TaskStore, sources:
     const recoveryId = explicit !== undefined || explicitPending ? explicitId : "quota-recovery:" + original.id;
     const recovery = recoveryId === explicitId ? explicit : await session.commit(tx => tx.submissionByRequest(conversation.id, recoveryId), BACKGROUND_CONTEXT);
     if (recovery === undefined && recoveryId !== explicitId) {
-      await tasks.enqueue(id, `Continue the unanswered scheduled input ${JSON.stringify(requestId)} after quota exhaustion. ` +
-        "Its original input and completed tool results remain in this conversation. Verify prior effects and continue only unfinished work; do not repeat completed actions. " +
-        "Preserve existing authorization and waiting decisions. Before finishing, use record_task with " +
-        `reconciles_input=${JSON.stringify(requestId)}, a verified summary, and the actual current task state.`, recoveryId, undefined, "follow_up");
+      await tasks.enqueueNative(id, { id: recoveryId, content: quotaRecoveryText(requestId), mode: "follow_up" });
     }
     // A terminal recovery is evidence to inspect, never permission for another
     // automatic attempt after an abort, unrelated error or missing reconciliation.
@@ -202,7 +199,10 @@ export async function runScheduled(occurrence: ScheduledOccurrence, signal: Abor
   const codex = tasks.codex;
   if (codex !== undefined) {
     if (submission?.status === "done") { await requestedResult(occurrence, conversation, tasks, id); return; }
-    if (submission !== undefined) throw new TaskError("This occurrence was admitted by its previous execution owner; its effects require reconciliation");
+    if (submission !== undefined && !(submission.status === "queued" && task.pending.some(input => input.id === occurrence.id)) &&
+        await session.commit(tx => tasks.piInputBlocksCodexIn(tx, id, conversation.id, occurrence.id), BACKGROUND_CONTEXT)) {
+      throw new TaskError("This occurrence was admitted by its previous execution owner; its effects require reconciliation");
+    }
     const receipt = () => session.commit(tx => codex.turnIn(tx, id, occurrence.id), BACKGROUND_CONTEXT);
     let turn = await receipt();
     if (turn === null && !task.pending.some(input => input.id === occurrence.id)) await tasks.enqueueScheduled(id, occurrencePrompt(occurrence), occurrence);

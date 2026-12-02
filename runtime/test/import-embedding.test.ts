@@ -114,12 +114,10 @@ test("native import indexes on the preferred worker, falls back and returns with
     send(10, { type: "import_codex", hosts: [storage.name], embedding_host: "COMPUTE" });
     const first = await next(10); assert.ok(first); assert.equal(first.event.command.type, "on_node", "The actual index must dispatch its first batch to the selected worker");
     assert.ok(first.event.command.type === "on_node" && first.event.command.host_id === compute.host_id);
-    send(20, { type: "chat", input: "foreground-fixture", input_id: "foreground-input", model: DEFAULT_MODEL, instructions: "Brief answers.",
-      cwd: "/example/project", origin_host_id: null, hosts: [] });
-    await wait(20, (event) => event.type === "done");
-    assert.ok(frames.some((frame) => frame.id === 20 && frame.event.type === "input_placed"));
-    assert.ok(frames.some((frame) => frame.id === 20 && frame.event.type === "answer" && frame.event.text === "Foreground chat is responsive."));
-    assert.equal(frames.some((frame) => frame.id === 10 && frame.event.type === "done"), false, "Foreground work must finish while indexing is held");
+    send(20, { type: "environment", telemetry: false });
+    await wait(20, event => event.type === "done");
+    assert.ok(frames.some(frame => frame.id === 20 && frame.event.type === "environment"));
+    assert.equal(frames.some(frame => frame.id === 10 && frame.event.type === "done"), false);
     await request(4, { type: "set_connected_nodes", host_ids: [storage.host_id] }); embedded(first);
     const offline = await next(10); assert.ok(offline); assert.equal(offline.event.command.type, "embed", "A disconnected worker must not hold compute");
     await request(5, { type: "set_connected_nodes", host_ids: [storage.host_id, compute.host_id] }); embedded(offline);

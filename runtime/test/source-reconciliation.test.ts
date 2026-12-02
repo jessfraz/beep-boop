@@ -43,15 +43,17 @@ test("successful cold recovery checks compact receipts without materializing his
         sources, summary: `Earlier retained progress ${index}`, state: { state: "progress" } };
       await app.session.commit(tx => app.sources.recordIn(tx, outcome, true), BACKGROUND_CONTEXT);
     }
-    app.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("record_task", { summary: "The original input is reconciled.", reconciles_input: requestId,
-        state: { state: "waiting", actor: "Independent upstream work", next_check: null } }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("Verified the unfinished work."),
-    ]);
-    await app.tasks.enqueue(task.id, "Recover the exact retained input.", "recovery-input");
-    await app.tasks.runBackground(task.id);
-    const recovery = await app.session.commit(tx => tx.submissionByRequest(conversation.id, "recovery-input"), BACKGROUND_CONTEXT);
-    assert.equal(recovery?.status, "done");
+    const recovery = await app.session.commit(async tx => {
+      const entry = await tx.appendEntry(UserEntry, conversation.id, { model: [{ role: "user", content: "Recover retained work", timestamp: 2 }] });
+      const answer = await tx.appendEntry(AssistantEntry, conversation.id, { model: [fauxAssistantMessage("Verified the unfinished work.")] });
+      const recovery = await tx.createSubmission({ type: "input", conversationId: conversation.id, requestId: "recovery-input",
+        status: "done", entry: entry.id, answer: answer.id });
+      await app.sources.recordIn(tx, { task_id: task.id, conversation_id: task.conversation_id, entry_id: answer.id.toString(),
+        tool_call_id: "retained-record", summary: "The original input is reconciled.", state: { state: "progress" }, sources,
+        reconciliation: { original: { request_id: requestId, submission_id: original.id.toString() },
+          recovery_inputs: [{ request_id: "recovery-input", submission_id: recovery.id.toString() }] } }, false);
+      return recovery;
+    }, BACKGROUND_CONTEXT);
     await app.close(); app = await openScheduled(directory); await app.sources.prepare();
     const originals = new Set<number>();
     let cursor: Cursor | undefined;
@@ -159,33 +161,4 @@ test("legacy recovery receipt preparation is scoped, interruptible and durable a
     assert.equal(await check(), true, "Completed legacy attestation survives reopen without modifying the original input");
     await app.sources.prepareReconciliations(taskId, retained.conversation, requestId, new AbortController().signal);
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("recording reconciliation does not settle a recovery that subsequently fails", { timeout: 20_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-reconciliation-failed-turn-")), app = await openScheduled(directory);
-  try {
-    const task = await app.tasks.create({ title: "Owned interrupted work", outcome: "Continue unfinished work", execution: "coordinator", model: fixtureModel });
-    const conversation = await app.tasks.conversation(task.conversation_id), requestId = "original-failed-input";
-    const read = (id: string) => app.session.commit(tx => tx.submissionByRequest(conversation.id, id), BACKGROUND_CONTEXT);
-    app.faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "The fixture model stopped" })]);
-    await app.tasks.enqueue(task.id, "Original authorized work", requestId);
-    await assert.rejects(app.tasks.runBackground(task.id));
-    const original = await read(requestId); assert.equal(original?.status, "unanswered");
-    for (const successful of [false, true]) {
-      const recoveryId = successful ? "completed-recovery" : "failed-recovery";
-      app.faux.setResponses([
-        fauxAssistantMessage(fauxToolCall("record_task", { summary: "Verified the interrupted original.", reconciles_input: requestId,
-          state: { state: "waiting", actor: "Upstream work", next_check: null } }), { stopReason: "toolUse" }),
-        successful ? fauxAssistantMessage("The verified recovery finished.")
-          : fauxAssistantMessage("", { stopReason: "error", errorMessage: "The fixture recovery stopped after recording" }),
-      ]);
-      await app.tasks.enqueue(task.id, "Inspect completed effects and reconcile only this exact original input.", recoveryId);
-      const running = app.tasks.runBackground(task.id);
-      if (successful) await running; else await assert.rejects(running);
-      assert.equal((await read(recoveryId))?.status, successful ? "done" : "unanswered");
-      await app.sources.prepareReconciliations(task.id, conversation.id, requestId);
-      assert.equal(await app.session.commit(tx => app.sources.reconcilesIn(tx, task.id, conversation.id, requestId), BACKGROUND_CONTEXT), successful);
-      assert.deepEqual(await read(requestId), original, "Recovery never rewrites the failed original input");
-    }
-  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });

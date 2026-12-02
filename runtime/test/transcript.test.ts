@@ -1,10 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { spawn } from "node:child_process";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
@@ -15,8 +13,7 @@ import { activity, history, isUserNotice, transcript } from "../src/transcript.j
 import { HistoryStore } from "../src/history.js";
 import type { HistoryMessage } from "../src/generated/HistoryMessage.js";
 import type { HistoryItem } from "../src/generated/HistoryItem.js";
-import { validEvent } from "../src/protocol.js";
-import type { RuntimeEvent } from "../src/generated/RuntimeEvent.js";
+import { validHistoryMessage } from "../src/protocol.js";
 import { publishMainNotice } from "../src/tasks.js";
 
 test("native history pagination stays on one conversation, survives reopen and never renders signatures or tool arguments", async () => {
@@ -25,9 +22,8 @@ test("native history pagination stays on one conversation, survives reopen and n
   const storage = await SqliteStorage.open(database); const models = createModels();
   const faux = fauxProvider({ provider: "openai", models: [{ id: "fixture" }] }); models.setProvider(faux.provider);
   const session = await Harness.open(storage, { models, registry: createRegistry(), identity: { attribution: null } }, BACKGROUND_CONTEXT);
-  let rootId = "";
   try {
-    const root = await session.root(BACKGROUND_CONTEXT); rootId = root.id.toString();
+    const root = await session.root(BACKGROUND_CONTEXT);
     for (let index = 0; index < 45; index += 1) await root.commit((tx) => tx.appendEntry(root.id, {
       kind: "fixture.history", model: [
         { role: "user", content: `Stored question ${index}`, timestamp: index },
@@ -59,23 +55,7 @@ test("native history pagination stays on one conversation, survives reopen and n
     await assert.rejects(history(other, first.at(-1)?.next_cursor ?? null, session), /does not belong/);
     assert.equal(faux.state.callCount, 0);
   } finally { await session.close(BACKGROUND_CONTEXT); }
-  const child = spawn(process.execPath, ["--no-warnings", fileURLToPath(new URL("../src/bridge.js", import.meta.url)), directory],
-    { stdio: ["pipe", "pipe", "pipe"], env: { ...process.env, OPENAI_API_KEY: "" } });
-  try {
-    let output = ""; let errors = "";
-    child.stdout.setEncoding("utf8").on("data", (chunk: string) => { output += chunk; });
-    child.stderr.setEncoding("utf8").on("data", (chunk: string) => { errors += chunk; });
-    const exited = new Promise<number | null>((resolve, reject) => { child.once("error", reject); child.once("close", resolve); });
-    child.stdin.end(JSON.stringify({ version: 1, id: 1, command: { type: "read_history", task_id: null, agent_id: null, cursor: null } }) + "\n");
-    assert.equal(await exited, 0, errors);
-    const events: RuntimeEvent[] = output.trim().split("\n").map((line) => {
-      const value: unknown = JSON.parse(line); assert.ok(validEvent(value)); return value;
-    });
-    const page = events.find((frame) => frame.event.type === "history")?.event;
-    assert.ok(page?.type === "history"); assert.equal(page.conversation_id, rootId);
-    assert.ok(page.messages.some((message) => message.text === "A newer message must not shift older pages"));
-    assert.equal(events.at(-1)?.event.type, "done");
-  } finally { child.kill(); await rm(directory, { recursive: true, force: true }); }
+  await rm(directory, { recursive: true, force: true });
 });
 
 test("published notices render their answer while retaining provenance in native model context", async () => {
@@ -146,7 +126,7 @@ test("native transcript chunks carry exact finality at 8KB and surrogate boundar
         assert.equal(first >= 0xdc00 && first <= 0xdfff, false); assert.equal(last >= 0xd800 && last <= 0xdbff, false);
       }
       const frames = await history(root, null, session);
-      for (const event of frames) assert.ok(validEvent({ version: 1, id: 1, event }));
+      for (const event of frames) assert.ok(event.messages.every(message => validHistoryMessage(message)));
       assert.deepEqual(frames.flatMap((frame) => frame.messages).filter((message) => message.entry_id === entry.id.toString()), projected);
     }
     assert.deepEqual([...combinations].sort(), ["false:false", "false:true", "true:false", "true:true"]);
@@ -199,7 +179,7 @@ test("native phases and old inert Codex metadata project consistently before and
     const conversation = await store.conversation(imported.conversation_id); assert.ok(conversation);
     const original = (await conversation.entries({ order: "ascending" }, 20, undefined, BACKGROUND_CONTEXT)).items;
     const importedFrames = await history(conversation, null, session);
-    for (const event of importedFrames) assert.ok(validEvent({ version: 1, id: 1, event }), "Projected semantic roles must satisfy the generated wire contract");
+    for (const event of importedFrames) assert.ok(event.messages.every(message => validHistoryMessage(message)), "Projected semantic roles must satisfy the generated wire contract");
     const projected = importedFrames.flatMap((frame) => frame.messages);
     assert.deepEqual(projected.map((message) => message.role), ["commentary", "final", "assistant", "assistant", "assistant", "partial_answer", "assistant", "assistant"]);
     assert.deepEqual((await conversation.entries({ order: "ascending" }, 20, undefined, BACKGROUND_CONTEXT)).items, original, "Rendering must never rewrite retained evidence");
@@ -342,7 +322,7 @@ test("native history pages mark only their final frame independently of worker l
     assert.deepEqual(frames.map((frame) => frame.page_complete), frames.map((_, index) => index === frames.length - 1));
     assert.ok(frames.at(-1)?.next_cursor, "Page completion is independent from exhausting older history");
     assert.ok(frames.slice(0, -1).every((frame) => frame.next_cursor === null));
-    for (const event of frames) assert.ok(validEvent({ version: 1, id: 1, event }));
+    for (const event of frames) assert.ok(event.messages.every(message => validHistoryMessage(message)));
     const tail = frames.at(-1); assert.ok(tail);
     const older = await history(root, tail.next_cursor, session);
     assert.equal(older.at(-1)?.page_complete, true); assert.equal(older.at(-1)?.next_cursor, null);

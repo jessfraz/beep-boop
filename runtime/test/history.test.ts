@@ -1,3 +1,4 @@
+import { retainedChild } from "./fixtures/retained-task.js";
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
@@ -8,7 +9,7 @@ import { DatabaseSync } from "node:sqlite";
 import { Retrieval } from "../src/retrieval.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
-import { createModels, fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
+import { createModels, fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { HistoryStore, ImportedItemEntry, ImportedThreadEntry, importedText } from "../src/history.js";
@@ -24,12 +25,8 @@ import type { HistoryImportBatch } from "../src/generated/HistoryImportBatch.js"
 import type { HistoryItem } from "../src/generated/HistoryItem.js";
 import type { HistoryAssetRef } from "../src/generated/HistoryAssetRef.js";
 import type { WorkerHost } from "../src/generated/WorkerHost.js";
-import type { WorkerRef } from "../src/generated/WorkerRef.js";
-import type { SearchMode } from "../src/generated/SearchMode.js";
 
 const host: WorkerHost = { host_id: null, name: "fixture", rex_server: null, coordinator: null, cwd: "/workspace/current", agent_program: "/example/agent" };
-const binding: WorkerRef = { host_id: "11111111-1111-4111-8111-111111111111", session_id: "session:22222222-2222-4222-8222-222222222222",
-  window_id: "window:33333333-3333-4333-8333-333333333333", block_id: "block:44444444-4444-4444-8444-444444444444" };
 function item(id: string, text: string, role: HistoryItem["role"] = "user", version = "v1"): HistoryItem {
   return { id, turn_id: "turn-one", kind: role === "user" ? "userMessage" : "agentMessage", role, text, version, order: Number(id.slice(-1)) || 0,
     timestamp_ms: 1, data: { type: role === "user" ? "userMessage" : "agentMessage", text }, assets: [] };
@@ -45,7 +42,7 @@ async function open(directory: string) {
   const session = await Harness.open(storage, { models, registry, identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const imported = new HistoryStore(session, join(directory, "assets"), storage); const tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(imported);
   const executions = new Executions(); const tools = createAppTools(tasks, executions);
-  registry.install(tools.main); registry.install(tools.worker); registry.install(tools.host);
+  registry.install(tools.main); registry.install(tools.host);
   return { session, storage, imported, tasks, faux, executions, tools, registry };
 }
 
@@ -369,87 +366,6 @@ test("generated images retain their original evidence without indexing binary pr
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
-test("adoption reuses the historical Pi conversation and activates only the new instruction under current rules", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-adopt-")); const app = await open(directory);
-  try {
-    const old = item("item1", "The old quote named a violet capacitor.");
-    old.data = { type: "functionCall", name: "exec", arguments: { program: "must-never-execute", old_system: "Obsolete authority" } };
-    const imported = await app.imported.import(batch([old, item("item2", "The quote remained unresolved.", "assistant")]));
-    const input = { id: randomUUID(), outcome: "Resolve the current quote", model: fixtureModel, evidence: "The old quote named a violet capacitor." };
-    const [first, duplicate] = await Promise.all([app.tasks.adopt(imported.conversation.conversation_id, input),
-      app.tasks.adopt(imported.conversation.conversation_id, { ...input, id: randomUUID() })]);
-    assert.equal(first.id, duplicate.id); assert.equal(first.conversation_id, imported.conversation.conversation_id);
-    assert.equal(first.worker.state, "unassigned"); assert.equal((await app.tasks.list()).length, 1); assert.equal(app.faux.state.callCount, 0);
-    await app.tasks.enqueue(first.id, "Current authorized request");
-    await app.tasks.dispatch(first.id, host, async () => ({ type: "spawned", binding }));
-    const bound = await app.tasks.get(first.id); assert.ok(bound.worker.state === "bound");
-    app.faux.setResponses([fauxAssistantMessage("Current request completed.")]);
-    await app.tasks.run({ type: "run_task", task_id: first.id, allocation_id: bound.worker.allocation_id, binding,
-      instructions: "Current rules only", model: fixtureModel, cwd: host.cwd }, () => () => {});
-    assert.equal(app.faux.state.callCount, 1);
-    const conversation = await app.tasks.conversation(first.conversation_id); const context = await conversation.context(BACKGROUND_CONTEXT);
-    const users = context.messages.filter((message) => message.role === "user").flatMap((message) => typeof message.content === "string" ? [message.content]
-      : message.content.flatMap((part) => part.type === "text" ? [part.text] : []));
-    assert.deepEqual(users, ["Current authorized request"]);
-    const visible = (await history(conversation, null, app.session)).flatMap((frame) => frame.messages);
-    assert.ok(visible.some((message) => message.text === old.text)); assert.ok(visible.some((message) => message.text === "Current request completed."));
-  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("native tools search and inspect several historical candidates before explicitly adopting only the chosen conversation", async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-history-tools-")); const app = await open(directory);
-  try {
-    const chosen = await app.imported.import(batch([item("item1", "Supplier approved the violet component.")]));
-    const otherBatch = batch([item("item1", "Another unresolved violet component quote.")]); otherBatch.thread.id = "native-two";
-    const other = await app.imported.import(otherBatch); const entry = chosen.entry_ids.at(-1); assert.ok(entry);
-    const root = await app.session.root(BACKGROUND_CONTEXT); let creates = 0; let resumes = 0; let queries = 0;
-    const modes: SearchMode[] = [];
-    const candidates = [chosen, other].map((result) => ({ conversation_id: result.conversation.conversation_id, score: 1,
-      matches: [{ entry_id: result.entry_ids.at(-1)!, text: "Related historical quote", source_refs: [] }] }));
-    const unbind = app.executions.bind(root.id.toString(), { cwd: host.cwd, hosts: [host], model: fixtureModel,
-      async search(_query, _refs, _limit, mode = "semantic") { queries += 1; modes.push(mode); return { candidates, gaps: [] }; }, async call(command) {
-        if (command.type === "spawn_worker") { creates += 1; return { type: "spawned", binding }; }
-        assert.equal(command.type, "resume_worker"); resumes += 1; return { type: "written" };
-      } });
-    const lastResult = (context: TranscriptContext): unknown => {
-      const result = context.messages.findLast((message) => message.role === "toolResult");
-      assert.ok(result?.role === "toolResult"); const text = result.content.filter((part) => part.type === "text").map((part) => part.text).join("");
-      return JSON.parse(text);
-    };
-    await app.tasks.inference.configure(root, fixtureModel, { instructions: "Use current instructions and inspect historical evidence", cwd: host.cwd, extensions: [app.tools.main] });
-    app.faux.setResponses([
-      fauxAssistantMessage(fauxToolCall("search_tasks", { query: "Continue the approved part quote", mode: "keyword" }), { stopReason: "toolUse" }),
-      async (context) => {
-        const result = lastResult(context); assert.ok(result !== null && typeof result === "object" && "matches" in result && Array.isArray(result.matches));
-        assert.equal(result.matches.length, 2); assert.deepEqual(await app.tasks.list(), []); assert.equal(creates, 0);
-        return fauxAssistantMessage(fauxToolCall("read_task", { conversation_id: chosen.conversation.conversation_id, entry_ids: [entry] }), { stopReason: "toolUse" });
-      },
-      async (context) => {
-        const result = lastResult(context); assert.ok(result !== null && typeof result === "object" && "originals" in result && Array.isArray(result.originals));
-        const original: unknown = result.originals[0]; assert.ok(original !== null && typeof original === "object" && "data" in original && typeof original.data === "string");
-        assert.deepEqual(JSON.parse(original.data), { type: "userMessage", text: "Supplier approved the violet component." });
-        return fauxAssistantMessage(fauxToolCall("delegate_task", { input: "Continue the approved quote" }), { stopReason: "toolUse" });
-      },
-      async (context) => {
-        const result = lastResult(context); assert.ok(result !== null && typeof result === "object" && "related_conversations" in result);
-        assert.equal(creates, 0); assert.deepEqual(await app.tasks.list(), []);
-        return fauxAssistantMessage(fauxToolCall("delegate_task", { conversation_id: chosen.conversation.conversation_id, input: "Continue the approved quote" }), { stopReason: "toolUse" });
-      },
-      fauxAssistantMessage("Continued the selected historical quote."),
-      fauxAssistantMessage(fauxToolCall("delegate_task", { conversation_id: chosen.conversation.conversation_id, input: "Check the same quote again" }), { stopReason: "toolUse" }),
-      fauxAssistantMessage("The existing task has the follow-up."),
-    ]);
-    await (await root.submit({ type: "input", content: "Continue the related quote" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
-    const task = (await app.tasks.list())[0]; assert.ok(task); assert.equal(task.conversation_id, chosen.conversation.conversation_id);
-    assert.equal(creates, 1); assert.equal(queries, 3); assert.equal((await app.imported.get("native-two"))?.adopted_task_id, null);
-    assert.deepEqual(modes, ["keyword", "semantic", "semantic"]);
-    await (await root.submit({ type: "input", content: "And check the same one again" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
-    assert.equal(creates, 1); assert.equal(resumes, 1); assert.equal((await app.tasks.list()).length, 1);
-    assert.deepEqual(modes, ["keyword", "semantic", "semantic"], "An explicit task ID needs no additional search");
-    assert.equal((await app.tasks.get(task.id)).pending.length, 2); unbind();
-  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
-});
-
 test("Pi chat entries stay out of Codex search", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-live-history-index-")); const app = await open(directory);
   try {
@@ -492,7 +408,7 @@ test("reconciliation drops existing Pi search rows and retains only original Cod
     const unknown = await app.session.createConversation({ ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT);
     const root = await app.session.root(BACKGROUND_CONTEXT);
     const task = await app.tasks.create({ title: "Human task", outcome: "Retain human work", model: fixtureModel });
-    const child = await app.tasks.createAgent(task.id, { id: "review", title: "Human review", outcome: "Review the human task", input: "Review", inputId: "review", model: fixtureModel });
+    const child = await retainedChild(app, task.id, { id: "review", title: "Human review", outcome: "Review the human task", input: "Review", inputId: "review", model: fixtureModel });
     for (const [conversation, text] of [[root, "lapisroot visible human request"],
       [await app.tasks.conversation(task.conversation_id), "topaztask visible task request"],
       [await app.tasks.conversation(child.conversation_id), "sapphirereview visible agent evidence"],

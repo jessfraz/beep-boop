@@ -170,7 +170,7 @@ async fn action<T: Serialize, R: serde::de::DeserializeOwned>(
                 "agent_messages_cancel" => ReadStage::Cancellation,
                 _ => ReadStage::Collection,
             },
-            reason: crate::rex::read_failure(error),
+            reason: error,
         })?;
     serde_json::from_slice(&bytes).map_err(|_| ReadFailure::InvalidCapture.into())
 }
