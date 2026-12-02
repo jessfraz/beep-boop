@@ -27,7 +27,8 @@ beep-boop history search "ERR_SURFACE_413" --mode keyword
 ```
 
 The background history job checks registered hosts hourly. A manual import
-can run between checks. Both include archived chats. Offline hosts and
+can run between checks. Both include archived chats. Each import reads new
+chats across the selected hosts before refreshing previously retained chats. Offline hosts and
 unavailable attachments appear as coverage gaps. Retained Codex evidence
 remains searchable while its source host is offline.
 
