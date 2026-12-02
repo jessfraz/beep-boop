@@ -213,7 +213,7 @@ async function openApplication(): Promise<Application> {
         await retrieval.sync(call, false, signal);
         return;
       }
-      await importer.run(available.nodes, available.online_host_ids, [], call, () => {}, () => retrieval.sync(call, false, signal));
+      await importer.run(available.nodes, available.online_host_ids, [], call, () => {}, indexCall => retrieval.sync(indexCall, false, signal));
       signal.throwIfAborted();
     },
     jobActor: (job) => openJobActor(job, tasks),
@@ -379,16 +379,10 @@ async function handle(request: RuntimeRequest): Promise<void> {
           node.host_id.toLocaleLowerCase() === selected || node.name.normalize("NFKC").trim().toLocaleLowerCase() === selected);
         if (selected !== undefined && embeddingHost === undefined) throw new EnvironmentError("Choose a registered embedding host by name or ID.");
         const call: HostCall = (operation) => hostRequests.call(id, operation);
-        const indexCall: HostCall = async (operation) => {
-          if (operation.type !== "embed" || embeddingHost === undefined || !application.environment.isConnected(embeddingHost.host_id)) return call(operation);
-          const result = await call({ type: "on_node", host_id: embeddingHost.host_id, command: operation });
-          // Embedding is pure compute. A failed worker reply can be retried
-          // locally; returned vectors still undergo normal index validation.
-          return result.type === "failed" ? call(operation) : result;
-        };
         await application.importer.run(available.nodes, available.online_host_ids, command.hosts,
           call, (progress) => emit(id, { type: "import_progress", progress }),
-          () => application.retrieval.sync(indexCall, true));
+          indexCall => application.retrieval.sync(indexCall, true), embeddingHost === undefined ? undefined :
+            () => application.environment.isConnected(embeddingHost.host_id) ? embeddingHost.host_id : undefined);
         break;
       }
       case "import_status": emit(id, { type: "import_progress", progress: await (await app()).importer.status() }); break;

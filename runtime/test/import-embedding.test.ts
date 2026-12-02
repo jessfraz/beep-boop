@@ -111,8 +111,14 @@ test("native import indexes on the preferred worker, falls back and returns with
       settings: { model: DEFAULT_MODEL, instructions: "Brief fixture instructions.", context_repositories: [], sources: [] } } });
     await request(2, { type: "register_node", node: compute });
     await request(3, { type: "set_connected_nodes", host_ids: [storage.host_id, compute.host_id] });
-    send(10, { type: "import_codex", hosts: [storage.name], embedding_host: "COMPUTE" });
-    const first = await next(10); assert.ok(first); assert.equal(first.event.command.type, "on_node", "The actual index must dispatch its first batch to the selected worker");
+    send(10, { type: "import_codex", hosts: [storage.name] });
+    const active = await next(10); assert.ok(active); assert.equal(active.event.command.type, "embed");
+    send(11, { type: "import_codex", hosts: [compute.name], embedding_host: "COMPUTE" });
+    await wait(11, event => event.type === "import_progress" && event.progress.phase === "indexing");
+    send(12, { type: "import_codex", hosts: [] });
+    await wait(12, event => event.type === "import_progress" && event.progress.phase === "indexing");
+    embedded(active);
+    const first = await next(10); assert.ok(first); assert.equal(first.event.command.type, "on_node", "The running import must dispatch its next batch to the explicitly selected worker");
     assert.ok(first.event.command.type === "on_node" && first.event.command.host_id === compute.host_id);
     send(20, { type: "environment", telemetry: false });
     await wait(20, event => event.type === "done");
@@ -127,6 +133,8 @@ test("native import indexes on the preferred worker, falls back and returns with
     assert.ok(returned.event.command.type === "on_node"); assert.deepEqual(fallback.event.command, returned.event.command.command, "Lost pure compute is retried with the same batch locally"); embedded(fallback);
     const restored = await next(10); assert.ok(restored); assert.equal(restored.event.command.type, "on_node", "A failed batch must not make fallback sticky"); embedded(restored);
     for (let frame = await next(10); frame !== undefined; frame = await next(10)) embedded(frame);
+    await Promise.all([11, 12].map(id => wait(id, event => event.type === "done")));
+    assert.ok(calls.every(frame => frame.id !== 11 && frame.id !== 12), "Joined requests must leave all host effects with the running import");
     assert.ok(frames.some((frame) => frame.id === 10 && frame.event.type === "import_progress" && frame.event.progress.phase === "complete"));
     send(30, { type: "search_history", query: "Quartzfixture", limit: 8, mode: "keyword" });
     for (let frame = await next(30); frame !== undefined; frame = await next(30)) { assert.equal(frame.event.command.type, "embed"); embedded(frame); }

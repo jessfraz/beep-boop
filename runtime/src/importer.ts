@@ -39,6 +39,7 @@ function addGap(progress: ImportProgress, gap: string, priority = true): void {
 /** One coordinator import; later callers attach to its progress instead of starting another walk. */
 export class CodexImporter {
   private active: Promise<ImportProgress> | undefined;
+  private embeddingHost: (() => string | undefined) | undefined;
   private readonly listeners = new Set<(progress: ImportProgress) => void>();
   constructor(private readonly session: Harness, private readonly history: HistoryStore, private readonly assetRoot: string) {}
   isRunning(): boolean { return this.active !== undefined; }
@@ -52,25 +53,38 @@ export class CodexImporter {
     return progress;
   }
   async run(nodes: AgentNode[], online: string[], requested: string[], call: HostCall,
-    notify: (progress: ImportProgress) => void, index: () => Promise<void>): Promise<ImportProgress> {
+    notify: (progress: ImportProgress) => void, index: (call: HostCall) => Promise<void>,
+    embeddingHost?: () => string | undefined): Promise<ImportProgress> {
     this.listeners.add(notify);
+    if (embeddingHost !== undefined) this.embeddingHost = embeddingHost;
     try {
       if (this.active !== undefined) { notify(await this.status()); return await this.active; }
+      // A joining client can choose the GPU for future batches. The original
+      // caller keeps ownership of every effect, including local fallback.
+      const indexHistory = () => index(async operation => {
+        const host = this.embeddingHost?.();
+        if (operation.type !== "embed" || host === undefined) return call(operation);
+        const result = await call({ type: "on_node", host_id: host, command: operation });
+        return result.type === "failed" ? call(operation) : result;
+      });
       // Claim the job before awaiting its checkpoint so concurrent callers attach.
       this.active = (async () => {
         const saved = await this.session.snapshot(Progress, BACKGROUND_CONTEXT);
         const indexing = saved?.indexing ?? (saved?.progress?.phase === "indexing" ? saved.progress : null);
-        if (requested.length === 0 && indexing !== null) return this.finish(structuredClone(indexing), index);
+        if (requested.length === 0 && indexing !== null) return this.finish(structuredClone(indexing), indexHistory);
         const selected = requested.length === 0 ? nodes : requested.map((value) => {
           const node = nodes.find((node) => node.host_id === value || node.name.toLocaleLowerCase() === value.toLocaleLowerCase());
           if (node === undefined) throw new Error("Choose a registered history host"); return node;
         });
         const hosts = [...new Map(selected.map((node) => [node.host_id, node])).values()];
         if (hosts.length === 0) throw new Error("No registered hosts are available for Codex import");
-        return this.walk(hosts, online, call, index);
+        return this.walk(hosts, online, call, indexHistory);
       })();
       return await this.active;
-    } finally { this.listeners.delete(notify); if (this.listeners.size === 0) this.active = undefined; }
+    } finally {
+      this.listeners.delete(notify);
+      if (this.listeners.size === 0) { this.active = undefined; this.embeddingHost = undefined; }
+    }
   }
   private async publish(progress: ImportProgress, indexing: ImportProgress | null = null): Promise<void> {
     const snapshot = structuredClone(progress);
