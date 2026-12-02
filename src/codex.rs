@@ -508,15 +508,7 @@ impl Codex {
                         )
                         .await;
                     match turns {
-                        Err(error)
-                            if rpc_error(
-                                &error,
-                                -32600,
-                                &format!(
-                                    "thread {thread_id} is not materialized yet; thread/turns/list is unavailable before first user message"
-                                ),
-                            ) =>
-                        {
+                        Err(error) if unmaterialized(&error, thread_id) => {
                             return Ok(None);
                         }
                         _ => return Err(error),
@@ -547,8 +539,10 @@ impl Codex {
 
     pub async fn turn_state(&mut self, thread_id: &str, turn_id: &str) -> Result<TurnState> {
         let mut cursor = None;
+        let mut retries = [50, 100, 250, 500, 1000].into_iter();
+        let mut checking_latest = false;
         loop {
-            let page: Page<Turn> = self
+            let response: Result<Page<Turn>> = self
                 .rpc(
                     "thread/turns/list",
                     ListTurns {
@@ -559,7 +553,15 @@ impl Codex {
                         sort_direction: "desc",
                     },
                 )
-                .await?;
+                .await;
+            let page = match response {
+                Ok(page) => page,
+                Err(error) if cursor.is_none() && unmaterialized(&error, thread_id) => Page {
+                    data: Vec::new(),
+                    next_cursor: None,
+                },
+                Err(error) => return Err(error),
+            };
             if let Some(turn) = page.data.into_iter().find(|turn| turn.id == turn_id) {
                 return match turn.status {
                     Status::InProgress => Ok(TurnState::Running),
@@ -575,10 +577,19 @@ impl Codex {
                     Status::Interrupted => Ok(TurnState::Interrupted),
                 };
             }
-            cursor = continuation(cursor.as_deref(), page.next_cursor)?;
-            if cursor.is_none() {
-                bail!("Codex turn {turn_id} has no history record in thread {thread_id}");
+            if !checking_latest {
+                cursor = continuation(cursor.as_deref(), page.next_cursor)?;
+                if cursor.is_some() {
+                    continue;
+                }
             }
+            // Admission precedes publication to paginated history. Only the
+            // newest page can gain the just-accepted turn during this window.
+            let Some(wait_ms) = retries.next() else {
+                bail!("Codex turn {turn_id} has no history record in thread {thread_id}");
+            };
+            checking_latest = true;
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         }
     }
 
@@ -617,6 +628,16 @@ fn continuation(previous: Option<&str>, next: Option<String>) -> Result<Option<S
         "Codex returned an invalid continuation cursor"
     );
     Ok(next)
+}
+
+fn unmaterialized(error: &anyhow::Error, thread_id: &str) -> bool {
+    rpc_error(
+        error,
+        -32600,
+        &format!(
+            "thread {thread_id} is not materialized yet; thread/turns/list is unavailable before first user message"
+        ),
+    )
 }
 
 fn rpc_error(error: &anyhow::Error, code: i64, message: &str) -> bool {
