@@ -117,6 +117,8 @@ test("native import indexes on the preferred worker, falls back and returns with
     await wait(11, event => event.type === "import_progress" && event.progress.phase === "indexing");
     send(12, { type: "import_codex", hosts: [] });
     await wait(12, event => event.type === "import_progress" && event.progress.phase === "indexing");
+    await request(13, { type: "import_codex", hosts: ["unknown"], embedding_host: storage.host_id });
+    assert.ok(frames.some(frame => frame.id === 13 && frame.event.type === "failure" && frame.event.code === "invalid_request" && frame.event.message.includes("registered history host")));
     embedded(active);
     const first = await next(10); assert.ok(first); assert.equal(first.event.command.type, "on_node", "The running import must dispatch its next batch to the explicitly selected worker");
     assert.ok(first.event.command.type === "on_node" && first.event.command.host_id === compute.host_id);

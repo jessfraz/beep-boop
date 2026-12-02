@@ -38,12 +38,13 @@ Repeat `--host` to select the machines whose chats to read. Use
 name or ID. The coordinator stores the index and computes embeddings locally
 if the selected worker disconnects or reports a failure.
 
-Only one import runs at a time. A command issued during an active import
-follows its progress. Supplying `--embedding-host` changes the worker for
-subsequent batches, including during background recovery. Source reads keep
-their original hosts. To scan a different set of machines, wait for the
-import to finish, then run it with the desired hosts. After a restart, an
-import without host arguments resumes pending indexing before the next scan.
+Only one import runs at a time. After a restart, an import without host
+arguments resumes pending indexing. During that recovery, the first command
+with explicit `--host` arguments starts reading those machines while the
+existing index batch runs. Once a source scan begins, later commands follow
+its progress and keep its host selection. Supplying `--embedding-host` changes
+the worker for subsequent batches. The import finishes after indexing chats
+committed during the scan.
 
 On each host, the reader pages through the native catalog. Codex can omit
 persisted chats with an empty sidebar preview. Beep Boop looks up their IDs
