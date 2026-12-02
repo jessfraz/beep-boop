@@ -105,6 +105,10 @@ export class HistoryStore {
     const state = await this.session.snapshot(Threads, identity(threadId), BACKGROUND_CONTEXT);
     return state?.record === null || state?.record === undefined ? undefined : detached(state.record);
   }
+  async has(threadId: string): Promise<boolean> {
+    const state = await this.session.snapshot(Threads, identity(threadId), BACKGROUND_CONTEXT);
+    return state?.native_id != null;
+  }
   async nativeHost(threadId: string): Promise<string | undefined> {
     const state = await this.session.snapshot(Threads, identity(threadId), BACKGROUND_CONTEXT);
     return state?.host_id ?? state?.snapshot?.host_id;

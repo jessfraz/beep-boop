@@ -115,7 +115,7 @@ export class CodexImporter {
         if (unchanged && saved.complete) {
           await this.history.reconcileLineage(thread);
           progress.threads_unchanged += 1;
-        } else if (discovering && saved !== undefined) {
+        } else if (discovering && (saved !== undefined || await this.history.has(thread.id))) {
           const pending = refreshes.get(node);
           if (pending === undefined) refreshes.set(node, [thread]);
           else pending.push(thread);
