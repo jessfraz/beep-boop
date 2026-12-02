@@ -1,7 +1,8 @@
 # Builds and package publication
 
-Run `make check` inside `nix develop`. It generates the shared bindings, installs
-and builds the runtime, then runs the checks owned by the Makefile.
+Run `make check` inside `nix develop`. It generates the Rust-to-TypeScript protocol
+bindings and JSON schemas, installs and builds the background runtime, then
+runs the checks owned by the Makefile.
 The exporter owns TypeScript's `.js` import extension without an environment
 override.
 

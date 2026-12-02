@@ -1,4 +1,4 @@
-# CLI performance
+# Source routing and retrieval performance
 
 After building runtime and test output with `nix develop --command make runtime`,
 source-pipeline qualification includes explicit native replay commands:
@@ -130,61 +130,9 @@ that aggregate deadline; the fixed sequence completed in about 121 milliseconds.
 Separate native checks preserve duplicate references and their order, overlap
 semantics, ownership indexes, transactional rollback and reopen behavior.
 
-## CLI interaction qualification
+## Retained-history search qualification
 
-The separate **CLI performance** CI job compares a change with its pull request
-base or previous main commit on the same runner. It builds both in release mode,
-alternates baseline and candidate launches, and saves every timing in JSON.
-
-The clock starts before launching the real CLI through the existing PTY fixture.
-It stops when a sentence from persisted conversation history appears in the
-terminal's visible cells. A `vt100` screen parser applies cursor movement,
-clearing and wrapping. A menu, composer, ANSI-stripped byte match, or text already
-scrolled offscreen does not satisfy the measurement.
-
-Current scenarios open the chief's 40-message history with cold and warm
-coordinators, and resume a saved 5,000-message conversation. The corpus also
-contains 3,000 unrelated saved discussions. All use real Pi/SQLite storage,
-the coordinator, native history pagination and the regular TUI. Each version
-runs its own Rust
-coordinator and TypeScript runtime. Seeding and coordinator startup
-are outside the timed interval. Every CLI launch is fresh. The cold scenario
-also starts a fresh service for each sample; other scenarios retain theirs.
-The first pair warms the services and is recorded but excluded from the gate.
-The isolated environment exposes only Node on PATH, and provider requests are
-rejected. No model, credentials, network provider or Rex is involved. `/resume`
-opens saved history and `/exit` closes each sample; no model prompt is submitted.
-
-Seven measured pairs run per scenario. Each candidate gets the greater of a
-25% or 20-millisecond allowance over its paired baseline. CI fails when the
-median fraction of that budget exceeds 1. Pairing prevents uneven runner
-stalls from turning separate medians into a false regression.
-There are no automatic retries or discarded slow samples. A missing conversation
-or failed CLI also fails the job. `performance/results.json` contains the raw
-samples and thresholds. A JSONL file retains completed samples if a later run
-fails; a failure JSON records the error.
-
-Run locally after building both revisions' runtime and CLI:
-
-```sh
-nix develop --command cargo build --release --bin beep-boop \
-  --example terminal-fixture --example cli-performance
-nix develop --command target/release/examples/cli-performance \
-  --baseline /path/to/base/target/release/beep-boop \
-  --baseline-runtime /path/to/base/runtime/dist/src/bridge.js \
-  --candidate target/release/beep-boop \
-  --candidate-runtime runtime/dist/src/bridge.js \
-  --terminal target/release/examples/terminal-fixture \
-  --seed runtime/dist/test/fixtures/performance.js \
-  --output performance/results.json
-```
-
-Add a scenario to the typed `Scenario` enum in `examples/cli_performance.rs` and
-seed its synthetic retained data in `runtime/test/fixtures/performance.ts`.
-The paired sampling and regression gate apply to every enum variant. Keep
-conversation text synthetic and test the real path the scenario is measuring.
-
-The same job measures native search and cached indexing against 65,536
+The search performance CI job measures native search and cached indexing against 65,536
 file-backed chunks with 1,024-dimensional synthetic vectors. Dense retrieval,
 full-text retrieval with hydration, and vector-cache reuse have separate paired
 measurements. Seeding, candidate preparation and inference stay outside the
@@ -216,8 +164,6 @@ CLI searches took 11–18 seconds end to end; their query embeddings took
 under ongoing background work, not CI thresholds.
 
 Explicit keyword mode still runs dense retrieval for tie-breaking and fallback.
-Automatic chat context uses keyword-only retrieval on its separate reader, so
-it does not wait for that scan.
 
 Large projections now scan compact binary vectors for 4,096 candidates and
 rerank their original float vectors. The compact table is derived in bounded

@@ -1,5 +1,5 @@
 {
-  description = "Beep Boop, a local agent CLI";
+  description = "Beep Boop background sources and scheduled work";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/3ec636362e1816bc2f0888fa0fa2c69f1bc9e504";
 
@@ -73,7 +73,6 @@
             ./examples
             ./Cargo.toml
             ./Cargo.lock
-            ./ios/Tests/AgentCoreTests/Fixtures/tool-merge-traces.json
           ];
         };
         cargoLock.lockFile = ./Cargo.lock;
@@ -86,12 +85,6 @@
           # Integration fixtures belong to checks, outside the installed runtime.
           ln -s ${runtimeChecks}/lib/beep-boop-runtime runtime
           patchShebangs tests/fixtures
-          fixtureProfileFlags=()
-          if [ "$cargoCheckType" != debug ]; then
-            fixtureProfileFlags=(--profile "$cargoCheckType")
-          fi
-          cargo build --offline --target ${pkgs.stdenv.hostPlatform.rust.rustcTarget} \
-            "''${fixtureProfileFlags[@]}" --example terminal-fixture
         '';
         postInstall = ''
           wrapProgram "$out/bin/beep-boop" \
@@ -113,7 +106,7 @@
       default = {
         type = "app";
         program = "${self.packages.${system}.default}/bin/beep-boop";
-        meta.description = "Beep Boop, an agent CLI with durable conversations and Rex workers";
+        meta.description = "Beep Boop background sources and scheduled work";
       };
     });
     devShells = eachSystem (system: let

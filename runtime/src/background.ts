@@ -396,7 +396,7 @@ export class BackgroundScheduler {
       const state = await tx.doc(State), retired: NativeTaskId<null>[] = [];
       const names: Extract<BackgroundTriggerKey, { type: "builtin" }>["name"][] = ["sources", "source_triage", "resources", "history"];
       for (const name of names) {
-        const seconds = name === "resources" ? 300 : settings.poll_interval_seconds;
+        const seconds = name === "history" ? 3600 : name === "resources" ? 300 : settings.poll_interval_seconds;
         // Both source callbacks own --no-sources semantics. The judgment timer
         // also resumes admitted work and due checks when polling cannot finish.
         const replaced = await this.replaceIn(tx, state, { type: "builtin", name }, JSON.stringify([seconds, settings.sources]),

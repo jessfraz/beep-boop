@@ -1,6 +1,6 @@
 //! Request ownership and connection controls, independent of wire transport.
 
-use crate::protocol::{HostCommand, RuntimeCommand};
+use crate::protocol::RuntimeCommand;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum View {
@@ -45,9 +45,10 @@ impl RequestLifecycle {
             | RuntimeCommand::Interrupt
             | RuntimeCommand::HostReply { .. }
             | RuntimeCommand::Watch
-            | RuntimeCommand::ConnectWorker { .. }
-            | RuntimeCommand::Native { .. } => return None,
-            RuntimeCommand::ConversationUsage { .. }
+            | RuntimeCommand::ConnectWorker { .. } => return None,
+            RuntimeCommand::CodexThreads { .. }
+            | RuntimeCommand::BindCodexThread { .. }
+            | RuntimeCommand::ConversationUsage { .. }
             | RuntimeCommand::Attachment { .. }
             | RuntimeCommand::SyncJobs { .. }
             | RuntimeCommand::JobStatus
@@ -84,7 +85,7 @@ impl RequestLifecycle {
             | RuntimeCommand::RetryHistoryIndex
             | RuntimeCommand::TaskInput { .. }
             | RuntimeCommand::AnnotateTranscript { .. }
-            | RuntimeCommand::Notifications { .. }
+            | RuntimeCommand::ListNotices { .. }
             | RuntimeCommand::SearchHistory { .. }
             | RuntimeCommand::ReadConversation { .. }
             | RuntimeCommand::OpenConversation { .. }
@@ -107,40 +108,15 @@ impl RequestLifecycle {
         }
     }
 
-    pub fn is_worker(self) -> bool {
-        matches!(self, Self::Worker { .. })
-    }
-
-    pub fn accepts_input(self) -> bool {
+    fn accepts_input(self) -> bool {
         matches!(
             self,
             Self::Chat | Self::Worker { interactive: true } | Self::View(View::Main)
         )
     }
 
-    pub fn input_ready(self, ready: bool) -> bool {
-        self.accepts_input() && (self == Self::Chat || ready)
-    }
-
-    pub fn is_view(self) -> bool {
-        matches!(self, Self::View(_))
-    }
-
     pub fn is_service_owned(self) -> bool {
         matches!(self, Self::Background | Self::Coordinator)
-    }
-
-    pub fn delegates_host_call(self, command: &HostCommand) -> bool {
-        self.is_worker()
-            && !matches!(
-                command,
-                HostCommand::Browser { .. }
-                    | HostCommand::OnNode { .. }
-                    | HostCommand::ReadContext { .. }
-                    | HostCommand::SearchContext { .. }
-                    | HostCommand::ReloadGuidance
-                    | HostCommand::Embed { .. }
-            )
     }
 
     /// Release a connection's attachment once, without revoking admitted work.
@@ -148,7 +124,7 @@ impl RequestLifecycle {
         std::mem::replace(self, Self::Detached).disconnect_command()
     }
 
-    pub fn disconnect_command(self) -> Option<RuntimeCommand> {
+    fn disconnect_command(self) -> Option<RuntimeCommand> {
         match self {
             Self::Worker { interactive: true } => Some(RuntimeCommand::DetachWorker),
             Self::View(View::Main | View::MainObserver) => Some(RuntimeCommand::DetachMain),

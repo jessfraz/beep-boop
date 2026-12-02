@@ -6,16 +6,29 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createModels } from "@earendil-works/pi-ai";
-import { createRegistry, Harness, UserEntry } from "@earendil-works/pi-durable";
+import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { EmbeddingSpace } from "../src/generated/EmbeddingSpace.js";
-import { HistoryStore } from "../src/history.js";
+import { HistoryStore, ImportedItemEntry } from "../src/history.js";
 import { ConversationModels } from "../src/models.js";
 import { Retrieval } from "../src/retrieval.js";
 import { TaskStore, type HostCall } from "../src/tasks.js";
 
 const space: EmbeddingSpace = { id: "background-retrieval", model_revision: "fixture", model_digest: "fixture",
   dimensions: 3, pooling: "last", normalization: "l2", instruction_version: 1 };
+
+async function addCodexItem(history: HistoryStore, id: string, text: string) {
+  const saved = await history.import({host_id: "fixture-host", thread: {id: "fixture-thread", title: "Connector",
+    cwd: "/workspace", created_at: 1, updated_at: 2, version: "v1", version_reliable: false, archived: false,
+    forked_from_id: null, parent_thread_id: null}, items: [{id, turn_id: id, kind: "userMessage", role: "user",
+    text, version: "v1", order: 1, timestamp_ms: 1, data: { type: "userMessage", text }, assets: []}],
+    next_cursor: null, gaps: [], complete: true});
+  const conversation = await history.conversation(saved.conversation.conversation_id);
+  assert.ok(conversation);
+  const entries = await conversation.entries({ order: "descending" }, 20, undefined, BACKGROUND_CONTEXT);
+  const item = entries.items.find(entry => ImportedItemEntry.is(entry) && entry.data.item.id === id);
+  assert.ok(item); return item;
+}
 
 test("closing retrieval fences queued and future work without opening SQLite", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-retrieval-close-"));
@@ -60,14 +73,9 @@ test("retired indexing cannot publish a late embedding and remains resumable", a
     return { type: "embeddings", batch: { space, vectors: command.texts.map(() => [1, 0, 0]) } };
   };
   try {
-    const conversation = await session.root(BACKGROUND_CONTEXT);
-    await conversation.commit((tx) => tx.appendEntry(UserEntry, conversation.id, {
-      model: [{ role: "user", content: "Original connector specification", timestamp: 1 }],
-    }), BACKGROUND_CONTEXT);
+    await addCodexItem(histories, "1", "Original connector specification");
     await retrieval.sync(embedding);
-    const pending = await conversation.commit((tx) => tx.appendEntry(UserEntry, conversation.id, {
-      model: [{ role: "user", content: "Revised connector torque", timestamp: 2 }],
-    }), BACKGROUND_CONTEXT);
+    const pending = await addCodexItem(histories, "2", "Revised connector torque");
     await assert.rejects(sync(async (command) => {
       controller.abort(new Error("Index invocation retired"));
       return embedding(command);
@@ -108,14 +116,9 @@ test("semantic reads retain the published generation while background indexing o
   };
   let indexing: Promise<void> | undefined, query: Promise<Awaited<ReturnType<Retrieval["search"]>>> | undefined;
   try {
-    const conversation = await session.root(BACKGROUND_CONTEXT);
-    const original = await conversation.commit((tx) => tx.appendEntry(UserEntry, conversation.id, {
-      model: [{ role: "user", content: "Automobile published connector specification", timestamp: 1 }],
-    }), BACKGROUND_CONTEXT);
+    const original = await addCodexItem(histories, "1", "Automobile published connector specification");
     await retrieval.sync(embedding("background"));
-    const pending = await conversation.commit((tx) => tx.appendEntry(UserEntry, conversation.id, {
-      model: [{ role: "user", content: "Automobile revised connector torque", timestamp: 2 }],
-    }), BACKGROUND_CONTEXT);
+    const pending = await addCodexItem(histories, "2", "Automobile revised connector torque");
     holding = true;
     // A lookup arriving just before the background lane must never steal its
     // dirty document work or wait for that work before reading the old view.
@@ -125,7 +128,7 @@ test("semantic reads retain the published generation while background indexing o
     assert.deepEqual(documentOwners, ["background"], "Foreground search must never take ownership of document indexing");
     const published = await query;
     assert.equal(released, false, "The published read must finish while the real document host effect remains held");
-    assert.equal(published.candidates[0]?.conversation_id, conversation.id.toString());
+    assert.equal(published.candidates[0]?.conversation_id, original.conversationId.toString());
     assert.ok(published.candidates[0]?.matches.some((match) => match.entry_id === original.id.toString()));
     assert.ok(published.candidates.every((candidate) => candidate.matches.every((match) => match.entry_id !== pending.id.toString())));
     assert.ok(published.gaps.length > 0, "Pending native text must remain explicit partial coverage");

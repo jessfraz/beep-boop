@@ -10,7 +10,7 @@ export type SearchMutation =
   | { type: "space"; space: EmbeddingSpace }
   | { type: "stage"; conversation_id: string; run: string; chunks: StagedChunk[]; sources: SourceSet[] }
   | { type: "publish"; conversation_id: string; run: string; watermark: string; revision: number; gaps: string[]; vectors: boolean }
-  | { type: "delete"; conversation_id: string; vectors: boolean }
+  | { type: "delete"; ids: string[]; vectors: boolean }
   | { type: "reset" };
 
 /** A complete generation is visible only after its single transaction commits. */
@@ -43,45 +43,45 @@ export function mutatePublished(database: DatabaseSync, mutation: SearchMutation
     } else if (mutation.type === "reset") {
       database.exec("DELETE FROM conversations; DROP TABLE IF EXISTS chunk_vectors; DROP TABLE IF EXISTS chunk_candidates; DELETE FROM metadata WHERE key IN ('space','binary_candidates_v1')");
       collectSourceSets(database);
+    } else if (mutation.type === "delete") {
+      const placeholders = mutation.ids.map(() => "?").join(",");
+      const chunks = "SELECT id FROM chunks WHERE conversation_id IN (" + placeholders + ")";
+      if (hasCandidates(database)) deleteCandidates(database, database.prepare(chunks).iterate(...mutation.ids));
+      if (mutation.vectors) database.prepare("DELETE FROM chunk_vectors WHERE rowid IN (" + chunks + ")").run(...mutation.ids);
+      database.prepare("DELETE FROM conversations WHERE id IN (" + placeholders + ")").run(...mutation.ids);
+      collectSourceSets(database);
     } else {
       const { conversation_id } = mutation;
       const candidates = hasCandidates(database);
-      if (mutation.type === "delete") {
-        if (candidates) deleteCandidates(database, database.prepare("SELECT id FROM chunks WHERE conversation_id=?").iterate(conversation_id));
-        if (mutation.vectors) database.prepare("DELETE FROM chunk_vectors WHERE rowid IN (SELECT id FROM chunks WHERE conversation_id=?)").run(conversation_id);
-        database.prepare("DELETE FROM conversations WHERE id=?").run(conversation_id);
-        collectSourceSets(database);
-      } else {
-        // A generation replaces logical contents, not every physical vector.
-        // Retaining unchanged rowids avoids rewriting large vector blobs when
-        // a long conversation gains a message or only its provenance changes.
-        const obsolete = `SELECT c.id FROM chunks c WHERE c.conversation_id=? AND NOT EXISTS (
-          SELECT 1 FROM staging s WHERE s.conversation_id=c.conversation_id AND s.run=?
-          AND s.entry_id=c.entry_id AND s.part=c.part AND s.hash=c.hash)`;
-        if (candidates) deleteCandidates(database, database.prepare(obsolete).iterate(conversation_id, mutation.run));
-        if (mutation.vectors) database.prepare(`DELETE FROM chunk_vectors WHERE rowid IN (${obsolete})`).run(conversation_id, mutation.run);
-        database.prepare(`DELETE FROM chunks WHERE id IN (${obsolete})`).run(conversation_id, mutation.run);
-        database.prepare(`INSERT INTO chunks(conversation_id,entry_id,ordinal,part,hash,text,source_set)
-          SELECT s.conversation_id,s.entry_id,s.ordinal,s.part,s.hash,s.text,s.source_set FROM staging s
-          WHERE s.conversation_id=? AND s.run=? AND NOT EXISTS (SELECT 1 FROM chunks c
-          WHERE c.conversation_id=s.conversation_id AND c.entry_id=s.entry_id AND c.part=s.part)
-          ORDER BY s.ordinal,s.part`).run(conversation_id, mutation.run);
-        if (mutation.vectors) database.prepare(`INSERT INTO chunk_vectors(rowid,embedding)
-          SELECT c.id,s.embedding FROM staging s JOIN chunks c ON c.conversation_id=s.conversation_id AND c.entry_id=s.entry_id AND c.part=s.part
-          WHERE s.conversation_id=? AND s.run=? AND NOT EXISTS (SELECT 1 FROM chunk_vectors v WHERE v.rowid=c.id)`).run(conversation_id, mutation.run);
-        if (candidates) publishCandidates(database, conversation_id, mutation.run);
-        database.prepare(`UPDATE chunks SET ordinal=s.ordinal,source_set=s.source_set FROM staging s
-          WHERE s.conversation_id=? AND s.run=? AND chunks.conversation_id=s.conversation_id
-          AND chunks.entry_id=s.entry_id AND chunks.part=s.part
-          AND (chunks.ordinal<>s.ordinal OR chunks.source_set<>s.source_set)`).run(conversation_id, mutation.run);
-        database.prepare(`INSERT INTO chunk_source_sets(chunk_id,set_id)
-          SELECT c.id,s.source_set FROM staging s JOIN chunks c ON c.conversation_id=s.conversation_id AND c.entry_id=s.entry_id AND c.part=s.part
-          WHERE s.conversation_id=? AND s.run=? ON CONFLICT(chunk_id) DO UPDATE SET set_id=excluded.set_id WHERE set_id<>excluded.set_id`).run(conversation_id, mutation.run);
-        database.prepare("UPDATE conversations SET watermark=?,dirty=CASE WHEN revision=? THEN 0 ELSE 1 END,gaps=? WHERE id=?")
-          .run(mutation.watermark, mutation.revision, JSON.stringify(mutation.gaps), conversation_id);
-        database.prepare("DELETE FROM staging WHERE conversation_id=?").run(conversation_id);
-        collectSourceSets(database);
-      }
+      // A generation replaces logical contents, not every physical vector.
+      // Retaining unchanged rowids avoids rewriting large vector blobs when
+      // a long conversation gains a message or only its provenance changes.
+      const obsolete = `SELECT c.id FROM chunks c WHERE c.conversation_id=? AND NOT EXISTS (
+        SELECT 1 FROM staging s WHERE s.conversation_id=c.conversation_id AND s.run=?
+        AND s.entry_id=c.entry_id AND s.part=c.part AND s.hash=c.hash)`;
+      if (candidates) deleteCandidates(database, database.prepare(obsolete).iterate(conversation_id, mutation.run));
+      if (mutation.vectors) database.prepare(`DELETE FROM chunk_vectors WHERE rowid IN (${obsolete})`).run(conversation_id, mutation.run);
+      database.prepare(`DELETE FROM chunks WHERE id IN (${obsolete})`).run(conversation_id, mutation.run);
+      database.prepare(`INSERT INTO chunks(conversation_id,entry_id,ordinal,part,hash,text,source_set)
+        SELECT s.conversation_id,s.entry_id,s.ordinal,s.part,s.hash,s.text,s.source_set FROM staging s
+        WHERE s.conversation_id=? AND s.run=? AND NOT EXISTS (SELECT 1 FROM chunks c
+        WHERE c.conversation_id=s.conversation_id AND c.entry_id=s.entry_id AND c.part=s.part)
+        ORDER BY s.ordinal,s.part`).run(conversation_id, mutation.run);
+      if (mutation.vectors) database.prepare(`INSERT INTO chunk_vectors(rowid,embedding)
+        SELECT c.id,s.embedding FROM staging s JOIN chunks c ON c.conversation_id=s.conversation_id AND c.entry_id=s.entry_id AND c.part=s.part
+        WHERE s.conversation_id=? AND s.run=? AND NOT EXISTS (SELECT 1 FROM chunk_vectors v WHERE v.rowid=c.id)`).run(conversation_id, mutation.run);
+      if (candidates) publishCandidates(database, conversation_id, mutation.run);
+      database.prepare(`UPDATE chunks SET ordinal=s.ordinal,source_set=s.source_set FROM staging s
+        WHERE s.conversation_id=? AND s.run=? AND chunks.conversation_id=s.conversation_id
+        AND chunks.entry_id=s.entry_id AND chunks.part=s.part
+        AND (chunks.ordinal<>s.ordinal OR chunks.source_set<>s.source_set)`).run(conversation_id, mutation.run);
+      database.prepare(`INSERT INTO chunk_source_sets(chunk_id,set_id)
+        SELECT c.id,s.source_set FROM staging s JOIN chunks c ON c.conversation_id=s.conversation_id AND c.entry_id=s.entry_id AND c.part=s.part
+        WHERE s.conversation_id=? AND s.run=? ON CONFLICT(chunk_id) DO UPDATE SET set_id=excluded.set_id WHERE set_id<>excluded.set_id`).run(conversation_id, mutation.run);
+      database.prepare("UPDATE conversations SET watermark=?,dirty=CASE WHEN revision=? THEN 0 ELSE 1 END,gaps=? WHERE id=?")
+        .run(mutation.watermark, mutation.revision, JSON.stringify(mutation.gaps), conversation_id);
+      database.prepare("DELETE FROM staging WHERE conversation_id=?").run(conversation_id);
+      collectSourceSets(database);
     }
     requireOpen();
     database.exec("COMMIT");

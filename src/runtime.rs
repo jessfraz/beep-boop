@@ -16,7 +16,7 @@ use anyhow::{Context, Result, ensure};
 use tokio::{
     io::{AsyncBufRead, AsyncBufReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, Command},
-    sync::{broadcast, mpsc, oneshot, watch},
+    sync::{mpsc, oneshot, watch},
     task::JoinHandle,
     time::timeout,
 };
@@ -40,16 +40,9 @@ pub struct RuntimeCall {
     pub events: mpsc::Receiver<RuntimeEventKind>,
 }
 
-#[derive(Clone)]
-pub struct RuntimeNotice {
-    pub request_id: u32,
-    pub event: RuntimeEventKind,
-}
-
 pub struct Runtime {
     commands: mpsc::Sender<CommandMessage>,
     alive: watch::Receiver<bool>,
-    notices: broadcast::Sender<RuntimeNotice>,
     actor: Option<JoinHandle<Result<()>>>,
     shutdown: watch::Sender<bool>,
     service_diagnostics: Mutex<Diagnostics>,
@@ -93,14 +86,6 @@ struct Pending {
 
 impl Runtime {
     pub fn start(script: &Path, state: &Path) -> Result<Self> {
-        Self::start_with_notifications(script, state, None)
-    }
-
-    pub fn start_with_notifications(
-        script: &Path,
-        state: &Path,
-        apns: Option<&crate::notifications::ApnsConfig>,
-    ) -> Result<Self> {
         ensure!(
             script.is_file(),
             "Pi runtime is not built; build the runtime first"
@@ -125,13 +110,6 @@ impl Runtime {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
-        // This is a local child bootstrap, never a public command or shared
-        // setting. Workers and ad-hoc runtimes must not inherit this capability.
-        command.env_remove("AGENT_APNS_CONFIG");
-        if let Some(config) = apns {
-            config.validate()?;
-            command.env("AGENT_APNS_CONFIG", serde_json::to_string(config)?);
-        }
         // Pi retains this open-file description after exec. Killing its Rust
         // supervisor cannot release ownership while the real writer survives.
         unsafe {
@@ -154,8 +132,6 @@ impl Runtime {
         let (commands, incoming) = mpsc::channel(64);
         let (life, alive) = watch::channel(true);
         let (shutdown, stopping) = watch::channel(false);
-        let (notices, _) = broadcast::channel(64);
-        let notifications = notices.clone();
         let diagnostics = Diagnostics::start(state);
         let service_diagnostics = Mutex::new(diagnostics.fork());
         let (quiescing, _) = watch::channel(false);
@@ -169,7 +145,6 @@ impl Runtime {
                     shutdown: stopping,
                 },
                 guard,
-                notifications,
                 diagnostics,
             )
             .await;
@@ -179,7 +154,6 @@ impl Runtime {
         Ok(Self {
             commands,
             alive,
-            notices,
             actor: Some(actor),
             shutdown,
             service_diagnostics,
@@ -285,10 +259,6 @@ impl Runtime {
                 return;
             }
         }
-    }
-
-    pub fn subscribe(&self) -> broadcast::Receiver<RuntimeNotice> {
-        self.notices.subscribe()
     }
 
     pub(crate) fn record_shutdown(&self, signal: ShutdownSignal) {
@@ -431,7 +401,6 @@ async fn run_actor<R: AsyncBufRead + Unpin>(
     output: R,
     control: ActorControl,
     _writer_guard: File,
-    notices: broadcast::Sender<RuntimeNotice>,
     mut diagnostics: Diagnostics,
 ) -> Result<()> {
     let ActorControl {
@@ -558,9 +527,6 @@ async fn run_actor<R: AsyncBufRead + Unpin>(
                         };
                         format!("Pi returned {event} for unknown request ID {}", frame.id)
                     })?;
-                    if matches!(frame.event, RuntimeEventKind::Notice { .. }) {
-                        let _ = notices.send(RuntimeNotice { request_id: frame.id, event: frame.event.clone() });
-                    }
                     if let RuntimeEventKind::HostCall { call_id, command } = &frame.event {
                         let timing = HostTiming::new(&bytes, command);
                         diagnostics.record(frame.id, &call.trace, timing.received(call_id));
@@ -618,7 +584,7 @@ pub fn decode_coordinator_event(frame: &[u8]) -> Result<RuntimeEventKind> {
             serde_json::error::Category::Eof => "incomplete JSON",
         };
         anyhow::anyhow!(
-            "Coordinator returned an invalid event ({category}; {} bytes at {}:{}). Reopen beep-boop chat after an update; saved work is retained.",
+            "Coordinator returned an invalid event ({category}; {} bytes at {}:{}). Check that the client and coordinator versions match.",
             frame.len(), error.line(), error.column(),
         )
     })

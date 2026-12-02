@@ -596,6 +596,226 @@
         "summary"
       ]
     },
+    "CodexResponse": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "thread_ids": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "owners"
+            }
+          },
+          "required": [
+            "type",
+            "thread_ids"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "page": {
+              "$ref": "#/$defs/CodexThreadPage"
+            },
+            "type": {
+              "type": "string",
+              "const": "threads"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "missing_thread"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "thread_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "thread"
+            }
+          },
+          "required": [
+            "type",
+            "thread_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "turn_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "accepted"
+            }
+          },
+          "required": [
+            "type",
+            "turn_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "busy"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "uncertain"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "turn_id": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "found"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "running"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "completed"
+            }
+          },
+          "required": [
+            "type",
+            "text"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "message": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "failed"
+            }
+          },
+          "required": [
+            "type",
+            "message"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "type": {
+              "type": "string",
+              "const": "interrupted"
+            }
+          },
+          "required": [
+            "type"
+          ]
+        }
+      ]
+    },
+    "CodexThread": {
+      "type": "object",
+      "properties": {
+        "cwd": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "cwd"
+      ]
+    },
+    "CodexThreadPage": {
+      "type": "object",
+      "properties": {
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodexThread"
+          }
+        }
+      },
+      "required": [
+        "threads"
+      ]
+    },
     "ContextMatch": {
       "type": "object",
       "properties": {
@@ -1320,6 +1540,22 @@
         {
           "type": "object",
           "properties": {
+            "response": {
+              "$ref": "#/$defs/CodexResponse"
+            },
+            "type": {
+              "type": "string",
+              "const": "codex"
+            }
+          },
+          "required": [
+            "type",
+            "response"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "next_offset": {
               "type": "integer",
               "format": "uint32",
@@ -1911,298 +2147,6 @@
         "fast"
       ]
     },
-    "NativeRequest": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "request": {
-              "$ref": "#/$defs/AttachmentRequest"
-            },
-            "type": {
-              "type": "string",
-              "const": "attachment"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "request"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "input_ids": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "source_status": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "observe"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "input_ids"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "attachments": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "items": {
-                "$ref": "#/$defs/AttachmentRef"
-              }
-            },
-            "input_id": {
-              "type": "string"
-            },
-            "mode": {
-              "$ref": "#/$defs/InputMode"
-            },
-            "origin": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/InputOrigin"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "text": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "submit"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "input_id",
-            "text",
-            "mode"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "conversation_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "cursor": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "history"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "job_id": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/JobId"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "jobs"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "job_id": {
-              "$ref": "#/$defs/JobId"
-            },
-            "type": {
-              "type": "string",
-              "const": "retry_job"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "job_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "cursor": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "query": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "conversations"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "query"
-          ]
-        },
-        {
-          "description": "Closing this observation detaches the view, not its executor.",
-          "type": "object",
-          "properties": {
-            "conversation_id": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "inspect"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "conversation_id"
-          ]
-        },
-        {
-          "description": "Main-only local controls. Never submits a composer input.",
-          "type": "object",
-          "properties": {
-            "catalog": {
-              "type": "boolean",
-              "default": false
-            },
-            "change": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/ConversationChange"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "settings"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "agent_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "call_id": {
-              "type": "string"
-            },
-            "entry_id": {
-              "type": "string"
-            },
-            "task_id": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/TaskId"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "tool_details"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "entry_id",
-            "call_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "interrupt"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "request": {
-              "$ref": "#/$defs/NotificationRequest"
-            },
-            "type": {
-              "type": "string",
-              "const": "notifications"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "request"
-          ]
-        }
-      ]
-    },
     "NativeWorktreeIdentity": {
       "type": "object",
       "properties": {
@@ -2232,65 +2176,6 @@
         "git_dir",
         "branch",
         "head"
-      ]
-    },
-    "NotificationRequest": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "installation_id": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "status"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "installation_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "installation_id": {
-              "type": "string"
-            },
-            "token": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "register"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "installation_id",
-            "token"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "installation_id": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "unregister"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "installation_id"
-          ]
-        }
       ]
     },
     "OccurrencePlan": {
@@ -2647,6 +2532,56 @@
     },
     "RuntimeCommand": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "archived": {
+              "type": "boolean"
+            },
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "host_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "codex_threads"
+            }
+          },
+          "required": [
+            "type",
+            "host_id",
+            "archived"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "host_id": {
+              "type": "string"
+            },
+            "task_id": {
+              "$ref": "#/$defs/TaskId"
+            },
+            "thread_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "bind_codex_thread"
+            }
+          },
+          "required": [
+            "type",
+            "task_id",
+            "host_id",
+            "thread_id"
+          ]
+        },
         {
           "type": "object",
           "properties": {
@@ -3164,23 +3099,6 @@
           "required": [
             "type",
             "description"
-          ]
-        },
-        {
-          "description": "Native clients share the authenticated local/tailnet transport.",
-          "type": "object",
-          "properties": {
-            "request": {
-              "$ref": "#/$defs/NativeRequest"
-            },
-            "type": {
-              "type": "string",
-              "const": "native"
-            }
-          },
-          "required": [
-            "type",
-            "request"
           ]
         },
         {
@@ -3770,17 +3688,19 @@
         {
           "type": "object",
           "properties": {
-            "request": {
-              "$ref": "#/$defs/NotificationRequest"
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
             },
             "type": {
               "type": "string",
-              "const": "notifications"
+              "const": "list_notices"
             }
           },
           "required": [
-            "type",
-            "request"
+            "type"
           ]
         },
         {

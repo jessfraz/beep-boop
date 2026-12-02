@@ -47,7 +47,7 @@ async function open(directory: string) {
   return { session, models, registry, tasks, sources, retrieval, entries, evidence, admit, close };
 }
 
-test("correcting settled source links refreshes parent and child search provenance across reopen without losing evidence or reembedding", async () => {
+test("correcting settled source links preserves task provenance without indexing Pi chats", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-source-relink-")); let app = await open(directory);
   let embedded = 0;
   const call: HostCall = async (command) => {
@@ -69,7 +69,7 @@ test("correcting settled source links refreshes parent and child search provenan
     await app.retrieval.sync(call);
     const before = await app.entries(old.conversation_id), childBefore = await app.entries(child.conversation_id);
     const initial = await app.retrieval.search("", [sourceReference(source.source)], 8, call, false, "keyword");
-    assert.deepEqual(new Set(initial.candidates.map((candidate) => candidate.conversation_id)), new Set([old.conversation_id, child.conversation_id]));
+    assert.deepEqual(initial.candidates, []);
     const embeddings = embedded;
     await app.close(); app = await open(directory);
     await app.sources.decide([key], { type: "task", task_id: correct.id });
@@ -86,7 +86,7 @@ test("correcting settled source links refreshes parent and child search provenan
     assert.deepEqual(result.matches.map((match) => match.conversation_id), [correct.conversation_id],
       "Restart catchup must remove both parent and child published exact-source matches");
     const oldResults = await app.retrieval.snapshot("oldamethyst childcobalt", [], 8);
-    assert.equal(oldResults.candidates.length, 2);
+    assert.equal(oldResults.candidates.length, 0);
     assert.ok(oldResults.candidates.every((candidate) => candidate.matches.every((match) => !match.source_refs.includes(sourceReference(source.source)))));
     assert.equal(embedded, embeddings, "Changing routing must reuse the existing text vectors");
     const after = await app.entries(old.conversation_id), childAfter = await app.entries(child.conversation_id);
@@ -174,7 +174,7 @@ test("public task updates can remove a verified legacy link without sweeping amb
     assert.deepEqual((await app.tasks.get(old.id)).sources, [manual]);
     await app.retrieval.sync(call);
     const found = await app.retrieval.search("", [sourceReference(source.source)], 8, call, false, "keyword");
-    assert.deepEqual(found.candidates.map((candidate) => candidate.conversation_id), [correct.conversation_id]);
+    assert.deepEqual(found.candidates, []);
     assert.deepEqual((await app.entries(old.conversation_id)).slice(0, originals.length), originals);
     unbind(); await app.close(); app = await open(directory);
     assert.deepEqual((await app.tasks.get(old.id)).sources, [manual]);

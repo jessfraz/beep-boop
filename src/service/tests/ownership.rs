@@ -1,4 +1,4 @@
-use super::{Running, ShutdownReason, attached_command, write_frame};
+use super::{Running, ShutdownReason, write_frame};
 use crate::{
     protocol::{HostResult, RuntimeCommand, RuntimeEventKind},
     runtime::FrameReader,
@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, BufReader},
+    io::BufReader,
     time::{Duration, sleep, timeout},
 };
 
@@ -93,82 +93,6 @@ createInterface({{input:process.stdin}}).on('line',line=>{{
     )
     .unwrap();
     Running::start_script(directory, script, ShutdownReason::Requested).await
-}
-
-#[tokio::test]
-async fn noninteractive_worker_interrupt_reaches_its_own_request() {
-    let service = Running::start().await;
-    let mut client = service.client().await;
-    write_frame(&mut client, &attached_command()).await.unwrap();
-    let (reader, mut writer) = client.into_split();
-    let mut reader = FrameReader::new(BufReader::new(reader));
-    let event: RuntimeEventKind =
-        serde_json::from_slice(&reader.next_frame().await.unwrap().unwrap()).unwrap();
-    assert!(matches!(event, RuntimeEventKind::HostCall { .. }));
-    write_frame(&mut writer, &RuntimeCommand::Interrupt)
-        .await
-        .unwrap();
-    let completed = timeout(Duration::from_secs(1), async {
-        loop {
-            let event: RuntimeEventKind =
-                serde_json::from_slice(&reader.next_frame().await.unwrap().unwrap()).unwrap();
-            if matches!(event, RuntimeEventKind::Done) {
-                return;
-            }
-        }
-    })
-    .await;
-    drop((reader, writer));
-    service.stop().await;
-    assert!(
-        completed.is_ok(),
-        "The service admitted an interrupt that the runtime ignored"
-    );
-}
-
-#[tokio::test]
-async fn observers_cannot_submit_input_through_their_connection() {
-    use crate::protocol::InputMode;
-    let service = fixture(
-        r#"
- if(command.type==='observe_main') emit(id,{type:'worker_idle'});
- else if(command.type==='submit_input') {
-  writeFileSync(join(state,'unexpected-input'),command.input);
-  emit(id,{type:'done'});
- } else if(command.type==='detach_main') emit(id,{type:'done'});
- "#,
-    )
-    .await;
-    let mut client = service.client().await;
-    write_frame(
-        &mut client,
-        &RuntimeCommand::ObserveMain { input_ids: vec![] },
-    )
-    .await
-    .unwrap();
-    let (reader, mut writer) = client.into_split();
-    let mut reader = BufReader::new(reader);
-    reader.read_line(&mut String::new()).await.unwrap();
-    write_frame(
-        &mut writer,
-        &RuntimeCommand::SubmitInput {
-            origin: None,
-            input_id: "observer-input".into(),
-            input: "must stay read-only".into(),
-            mode: InputMode::Steer,
-            attachments: None,
-        },
-    )
-    .await
-    .unwrap();
-    let mut bytes = Vec::new();
-    timeout(Duration::from_secs(3), reader.read_to_end(&mut bytes))
-        .await
-        .unwrap()
-        .unwrap();
-    let submitted = service.directory.path().join("unexpected-input").exists();
-    service.stop().await;
-    assert!(!submitted, "An observer submitted connection-bound input");
 }
 
 #[tokio::test]

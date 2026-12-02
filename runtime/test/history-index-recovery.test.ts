@@ -58,7 +58,7 @@ test("explicit history recovery creates new replay-safe work and retains its que
     await pump(() => initialCalls === 1);
     await app.scheduler.runJob({ type: "run_job", job_id: exampleJob().id, schedule_id: null, request_id: "unrelated-owned-run" });
     await pump(() => otherCalls === 1);
-    clock.advance(60_000);
+    clock.advance(3_600_000);
     await pump(async () => (await app.session.snapshot(State, BACKGROUND_CONTEXT))?.lanes
       .find(lane => lane.id === historyLane)?.pending.length === 1);
     const seeded = await app.session.snapshot(State, BACKGROUND_CONTEXT); assert.ok(seeded);

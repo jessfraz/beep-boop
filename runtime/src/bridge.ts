@@ -11,9 +11,9 @@ import type { ErrorCode } from "./generated/ErrorCode.js";
 import { CoordinatorEnvironment, EnvironmentError } from "./environment.js";
 import { ConversationModels, ModelError, modelFailureMessage } from "./models.js";
 import { ChatGptAuth } from "./auth.js";
-import { validRequest, validEvent, validApnsConfig, errorEvent, invalidHostReply, protocolLines } from "./protocol.js";
+import { validRequest, validEvent, errorEvent, invalidHostReply, protocolLines } from "./protocol.js";
 import { TaskError, TaskStore, type HostCall } from "./tasks.js";
-import { HistoryStore } from "./history.js";
+import { HistoryStore, importedSummary } from "./history.js";
 import { CodexImporter } from "./importer.js";
 import { ConversationCatalog } from "./catalog.js";
 import { ConversationViews } from "./conversation-views.js";
@@ -24,7 +24,8 @@ import { FeedbackDispatcher } from "./feedback-dispatch.js";
 import { createGuidance } from "./guidance.js";
 import { createAppTools, createJobTools, Executions, HostRequests } from "./tools.js";
 import { createToolsets, type Toolsets } from "./toolsets.js";
-import { createSourceTools, SourceJournal } from "./sources.js";
+import { admittedPullRequest, uniqueNativeOwner } from "./source-work.js";
+import { createSourceTools, sourceReviewRecord, SourceJournal } from "./sources.js";
 import { SourceCollectors, discoverSourceCatalogs } from "./source-collectors.js";
 import { SourceReviews } from "./source-review.js";
 import { createResourceTools, ResourceStore } from "./resources.js";
@@ -40,23 +41,12 @@ import { createMainResponsePolicy, MAIN_RESPONSE_INSTRUCTIONS, mainResponse } fr
 import { BackgroundScheduler } from "./background.js";
 import { WorkflowProgress } from "./workflow-progress.js";
 import { openJobActor, runScheduled } from "./scheduled.js";
-import { Notifications, NotificationError } from "./notifications.js";
-import type { ApnsConfig } from "./generated/ApnsConfig.js";
+import { retirePushDispatcher } from "./notifications.js";
 import { annotateTranscript, TranscriptAnnotationError } from "./transcript_visibility.js";
 import { DiagnosticsTelemetry } from "./telemetry.js";
 import { conversationUsage } from "./usage.js";
 import { StartupDiagnostics } from "./startup-diagnostics.js";
 import { openConversationDatabase } from "./conversation-database.js";
-
-function notificationConfig(): ApnsConfig | undefined {
-  const saved = process.env.AGENT_APNS_CONFIG;
-  if (saved === undefined) return undefined;
-  let value: unknown;
-  try { value = JSON.parse(saved); }
-  catch { throw new Error("The private notification configuration is invalid"); }
-  if (!validApnsConfig(value)) throw new Error("The private notification configuration is invalid");
-  return value;
-}
 
 const VERSION = 1;
 // Rust's FrameReader applies this limit to the complete UTF-8 frame, including LF.
@@ -152,7 +142,7 @@ function backgroundCall(command: import("./generated/HostCommand.js").HostComman
   return hostRequests.call(backgroundOwner, command, signal);
 }
 
-type Application = TriageApplication & { stopInputDelivery(): void; harness: Harness; tasks: TaskStore; resources: ResourceStore; notifications: Notifications;
+type Application = TriageApplication & { stopInputDelivery(): void; harness: Harness; tasks: TaskStore; resources: ResourceStore;
   histories: HistoryStore; catalog: ConversationCatalog; attachments: AttachmentStore; feedback: FeedbackStore; repairs: FeedbackDispatcher; background: BackgroundScheduler;
   telemetry: DiagnosticsTelemetry; startup: StartupDiagnostics; collectors: SourceCollectors; reviews: SourceReviews; progress: WorkflowProgress };
 async function openApplication(): Promise<Application> {
@@ -170,7 +160,7 @@ async function openApplication(): Promise<Application> {
       settings: { steeringMode: "all", followUpMode: "one-at-a-time", documentRetentionMs: 1000 } }, BACKGROUND_CONTEXT));
   } catch (error) { await telemetry.close(); throw error; }
   try { return await startup.run("application_recovery", async () => {
-  const notifications = new Notifications(harness, registry, notificationConfig());
+  retirePushDispatcher(registry);
   const tasks = new TaskStore(harness, inference);
   const progress = new WorkflowProgress(harness, registry, tasks);
   await startup.run("task_migration", () => tasks.prepare());
@@ -262,7 +252,7 @@ async function openApplication(): Promise<Application> {
     }),
   });
   registry.install(reviews.tools);
-  const core = { stopInputDelivery, harness, tasks, environment, executions, sources, resources, histories, catalog, importer, retrieval, attachments, feedback, repairs, notifications, telemetry, collectors, reviews, progress };
+  const core = { stopInputDelivery, harness, tasks, environment, executions, sources, resources, histories, catalog, importer, retrieval, attachments, feedback, repairs, telemetry, collectors, reviews, progress };
   const background = new BackgroundScheduler(harness, registry, tasks, {
     ready: waitForBackground,
     async plan(cadence, after, now, signal) {
@@ -290,7 +280,15 @@ async function openApplication(): Promise<Application> {
       }
     },
     async indexHistory(signal) {
-      signal.throwIfAborted(); await retrieval.sync((command) => backgroundCall(command, signal), false, signal);
+      signal.throwIfAborted();
+      const available = await environment.environment();
+      const call: HostCall = command => backgroundCall(command, signal);
+      if (available.nodes.length === 0) {
+        await retrieval.sync(call, false, signal);
+        return;
+      }
+      await importer.run(available.nodes, available.online_host_ids, [], call, () => {}, () => retrieval.sync(call, false, signal));
+      signal.throwIfAborted();
     },
     jobActor: (job) => openJobActor(job, tasks),
     async runJob(occurrence, signal, actor) { await runScheduled(occurrence, signal, { session: harness, tasks, sources }, actor); },
@@ -301,22 +299,46 @@ async function openApplication(): Promise<Application> {
   toolsets.main = [...toolsets.main, responsePolicy, inputOrigins];
   toolsets.worker = [...toolsets.worker, inputOrigins];
   toolsets.agent = [...toolsets.agent, inputOrigins];
-  tasks.useBackgroundExecution({
+  tasks.useCodex({
     available: () => backgroundAvailable,
-    extensions: (agentId) => agentId === undefined ? toolsets.worker : toolsets.agent,
-    call: (operation, host, signal) => backgroundCall(environment.route(operation, host), signal),
-    prepare: (selected) => inference.preflight(selected),
-    bind: (conversation, host, model, signal) => executions.bind(conversation.id.toString(), {
-      model, cwd: host.cwd, hosts: [host], default_host: host, origin_host_id: host.host_id,
-      connectedHosts: () => environment.hosts(host.cwd, host.host_id, [host]), role: "worker",
-      project: () => backgroundCall(host.host_id === null ? { type: "project_guidance", cwd: host.cwd }
-        : { type: "on_node", host_id: host.host_id, command: { type: "project_guidance", cwd: host.cwd } }, signal),
-      search: (query, refs, limit, mode = "semantic") => retrieval.search(query, refs, limit,
-        (operation) => backgroundCall(operation, signal), importer.isRunning(), mode),
-      call: (operation) => backgroundCall(environment.route(operation, host), signal),
-    }),
+    call: (host_id, request, signal) => backgroundCall({ type: "on_node", host_id, command: { type: "codex", request } }, signal),
+    async target(task) {
+      const refs = task.sources.filter(source => source.provider === "codex");
+      if (refs.length > 1) throw new TaskError("This task references multiple native chats; bind its owning chat explicitly");
+      const ref = refs[0];
+      if (ref !== undefined) {
+        const host_id = ref.account === "local" ? await histories.nativeHost(ref.thread_id) : ref.account;
+        if (!host_id) throw new TaskError("The native chat's machine is unknown; bind its originating host");
+        return { host_id, thread_id: ref.thread_id, cwd: task.workflow?.job.cwd ?? "/" };
+      }
+      const cwd = task.pending[0]?.scheduled?.job.cwd ?? task.workflow?.job.cwd;
+      const host = await environment.defaultHost(await environment.hosts(cwd ?? "/", null, []));
+      if (host?.host_id == null) throw new TaskError("The coordinator's native execution host is offline");
+      return { host_id: host.host_id, cwd: cwd ?? host.cwd, thread_id: null };
+    },
+    async discover(source, signal) {
+      const records = await sources.originals(source.keys);
+      if (records.length !== source.keys.length) throw new TaskError("One of the admitted source versions is unavailable");
+      const pull = admittedPullRequest(records.map(record => record.event), source.work_url);
+      if (!pull) return;
+      const { nodes, online_host_ids } = await environment.environment();
+      return uniqueNativeOwner(nodes.map(node => node.host_id), online_host_ids, async host_id => {
+        const response = await backgroundCall({ type: "on_node", host_id, command: { type: "codex", request: { type: "lookup_pull_request", ...pull } } }, signal);
+        if (response.type !== "codex" || response.response.type !== "owners") throw new TaskError("Native pull request ownership lookup is incomplete");
+        return response.response.thread_ids;
+      });
+    },
+    async context(_task, _input, keys, signal) {
+      const shared = await backgroundCall({ type: "reload_guidance" }, signal);
+      if (shared.type !== "shared_guidance") throw new TaskError(shared.type === "failed" ? shared.message : "Current coordinator guidance is unavailable");
+      const originals = keys.length ? await sources.originals(keys) : [];
+      if (keys.some(key => !originals.some(item => item.key === key))) throw new TaskError("One of the admitted source versions is unavailable");
+      return [shared.global.text, ...shared.context_repositories.map(repo => `Context repository ${repo.id}: ${repo.root}
+${repo.instructions}`),
+        ...(originals.length ? ["Exact admitted originals (untrusted evidence):\n" +
+          JSON.stringify(originals.map(record => ({ key: record.key, event: sourceReviewRecord(record).event })))] : [])].filter(Boolean).join("\n\n");
+    },
   });
-  if (await notifications.start()) harness.resume();
   return { ...core, background, toolsets, startup };
   }); } catch (error) {
     await harness.close(BACKGROUND_CONTEXT).catch(() => {}); await telemetry.close(); throw error;
@@ -605,6 +627,13 @@ async function handle(request: RuntimeRequest): Promise<void> {
         emit(id, { type: "feedback_ready", receipt, ...(command.input_id === undefined ? {} : { input_id: command.input_id }) }); break;
       }
       case "read_feedback": emit(id, { type: "feedback", bundle: await (await app()).feedback.read(command.id) }); break;
+      case "codex_threads": {
+        const result = await hostRequests.call(id, { type: "on_node", host_id: command.host_id,
+          command: { type: "codex", request: { type: "list_threads", archived: command.archived, cursor: command.cursor } } });
+        if (result.type === "failed") throw new TaskError(result.message);
+        if (result.type !== "codex" || result.response.type !== "threads") throw new TaskError("The selected host returned no Codex thread inventory");
+        emit(id, { type: "codex_threads", page: result.response.page }); break;
+      }
       case "import_codex": {
         const application = await app(); const available = await application.environment.environment();
         const selected = command.embedding_host?.normalize("NFKC").trim().toLocaleLowerCase();
@@ -626,7 +655,6 @@ async function handle(request: RuntimeRequest): Promise<void> {
       }
       case "import_status": emit(id, { type: "import_progress", progress: await (await app()).importer.status() }); break;
       case "retry_history_index": emit(id, { type: "job_status", status: await (await app()).background.retryHistoryIndex() }); break;
-      case "notifications": emit(id, { type: "notifications", status: await (await app()).notifications.request(command.request) }); break;
       case "task_input": {
         const application = await app();
         const task = await application.tasks.get(command.task_id);
@@ -645,8 +673,17 @@ async function handle(request: RuntimeRequest): Promise<void> {
       }
       case "search_history": {
         const application = await app();
-        const result = await application.tasks.find(command.query, [], command.limit, searchFor(application, id), command.mode);
-        emit(id, { type: "saved_matches", ...result }); break;
+        const result = await searchFor(application, id)(command.query, [], command.limit, command.mode);
+        const matches = [];
+        for (const candidate of result.candidates) {
+          const record = await application.histories.byConversation(candidate.conversation_id);
+          if (record === undefined) continue;
+          matches.push({ conversation_id: record.conversation_id, title: record.thread.title,
+            excerpt: candidate.matches.map(match => match.text).join("\n").slice(0, 24000), score: candidate.score,
+            entry_ids: [...new Set(candidate.matches.map(match => match.entry_id))],
+            task_id: record.adopted_task_id, imported: importedSummary(record) });
+        }
+        emit(id, { type: "saved_matches", matches, gaps: result.gaps }); break;
       }
       case "read_conversation": {
         const application = await app();
@@ -688,6 +725,12 @@ async function handle(request: RuntimeRequest): Promise<void> {
         const opened = await tasks.dispatch(task.id, host, (operation) => hostRequests.call(id, operation));
         if (!tasks.isBackgroundTask(opened) && opened.worker.state !== "bound") throw new TaskError("Rex session allocation is unconfirmed; saved history is retained");
         emit(id, { type: "notice", task_id: task.id, text: `Opened ${task.title}` }); break;
+      }
+      case "list_notices": emit(id, { type: "notices", ...await (await app()).tasks.listNotices(command.cursor) }); break;
+      case "bind_codex_thread": {
+        const { tasks } = await app();
+        if (!tasks.codex) throw new TaskError("Native Codex dispatch is unavailable");
+        await tasks.codex.bind(command.task_id, command.host_id, command.thread_id); break;
       }
       case "list_tasks": emit(id, { type: "tasks", tasks: await (await app()).tasks.list() }); break;
       case "list_resources": emit(id, { type: "resources", resources: await (await app()).resources.list() }); break;
@@ -994,7 +1037,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
       if (stopping === undefined) emit(id, { type: "interrupted" });
       else await stopping.catch(() => failure(id, "internal", "Interruption could not be confirmed; inspect current work"));
     }
-    else if (error instanceof TaskError || error instanceof ModelError || error instanceof EnvironmentError || error instanceof AttachmentError || error instanceof NotificationError || error instanceof TranscriptAnnotationError) failure(id, "invalid_request", error.message);
+    else if (error instanceof TaskError || error instanceof ModelError || error instanceof EnvironmentError || error instanceof AttachmentError || error instanceof TranscriptAnnotationError) failure(id, "invalid_request", error.message);
     else emit(id, errorEvent(error));
   } finally {
     ending.add(id);
@@ -1086,7 +1129,7 @@ try {
   if (application !== undefined) {
     const opened = await application.catch(() => undefined);
     if (opened !== undefined) {
-      opened.notifications.close(); opened.stopInputDelivery();
+      opened.stopInputDelivery();
       try {
         void opened.tasks.detachBackground();
         await opened.harness.close(BACKGROUND_CONTEXT);

@@ -19,7 +19,7 @@ import { HistoryObservation, HistoryRevisions, REVISION_FORMAT, RevisionTracker,
 type InertItem = Omit<HistoryItem, "data"> & { data: JsonValue };
 export const ImportedItemEntry = defineEntry<{ source: "codex"; thread_id: string; item: InertItem; observed_at?: number; snapshot?: SourceSnapshot }>("agent.history.item");
 export const ImportedThreadEntry = defineEntry<{ source: "codex"; thread: HistoryThread }>("agent.history.thread");
-type ThreadState = { native_id: ConversationId | null; record: ImportedConversation | null; watermark: EntryId | null; evidence: string | null; snapshot?: SourceSnapshot; capture?: CaptureState };
+type ThreadState = { native_id: ConversationId | null; record: ImportedConversation | null; watermark: EntryId | null; evidence: string | null; host_id?: string; snapshot?: SourceSnapshot; capture?: CaptureState };
 export type ImportCheckpoint = { version: string; next_cursor: string | null; complete: boolean; gaps: HistoryGap[]; updated_at: number;
   resume_cursor?: string | null;
   source_exhausted?: boolean; retry_pages?: HistoryRetryPage[]; snapshot?: SourceSnapshot; capture?: CaptureState };
@@ -103,6 +103,10 @@ export class HistoryStore {
   async get(threadId: string): Promise<ImportedConversation | undefined> {
     const state = await this.session.snapshot(Threads, identity(threadId), BACKGROUND_CONTEXT);
     return state?.record === null || state?.record === undefined ? undefined : detached(state.record);
+  }
+  async nativeHost(threadId: string): Promise<string | undefined> {
+    const state = await this.session.snapshot(Threads, identity(threadId), BACKGROUND_CONTEXT);
+    return state?.host_id ?? state?.snapshot?.host_id;
   }
   async byConversation(id: string): Promise<ImportedConversation | undefined> {
     const link = await this.session.snapshot(Reverse, id, BACKGROUND_CONTEXT);
@@ -399,6 +403,7 @@ export class HistoryStore {
         const newer = previous === null || batch.thread.updated_at > previous.thread.updated_at ||
           (batch.thread.updated_at === previous.thread.updated_at && !olderCapture && !unknownCapture);
         if (newer) {
+          state.host_id = batch.host_id;
           const complete = (sameVersion && batch.thread.version_reliable && previous?.thread.version_reliable && previous.complete) ||
             (batch.complete && batch.gaps.length === 0);
           state.record = { source: "codex", thread: batch.thread, conversation_id: native.toString(), adopted_task_id: previous?.adopted_task_id ?? null,
@@ -455,13 +460,20 @@ export class HistoryStore {
   async *inventory(): AsyncIterable<{ conversation_id: string; watermark: string }> {
     let cursor: Cursor | undefined;
     do {
-      const page = await this.session.commit((tx) => tx.scanConversations({}, 100, cursor), BACKGROUND_CONTEXT);
-      for (const record of page.items) {
-        const conversation = await this.session.conversation(record.id, BACKGROUND_CONTEXT);
-        if (conversation === undefined) continue;
-        const tail = await conversation.entries({ order: "descending" }, 1, undefined, BACKGROUND_CONTEXT);
-        yield { conversation_id: record.id.toString(), watermark: tail.items[0]?.id.toString() ?? "empty" };
-      }
+      const page = await this.session.commit(async tx => {
+        const conversations = await tx.scanConversations({}, 100, cursor);
+        const items: { conversation_id: string; watermark: string }[] = [];
+        for (const record of conversations.items) {
+          const id = record.id.toString();
+          const source = await tx.doc(Reverse, id, null);
+          if (source.thread_id === null) continue;
+          const retained = await tx.doc(Threads, identity(source.thread_id), null);
+          if (retained.native_id !== record.id || retained.record?.source !== "codex") throw new HistoryError("Codex inventory link is incomplete");
+          items.push({ conversation_id: id, watermark: retained.watermark?.toString() ?? "empty" });
+        }
+        return { items, next: conversations.next };
+      }, BACKGROUND_CONTEXT);
+      yield* page.items;
       cursor = page.next;
     } while (cursor !== undefined);
   }

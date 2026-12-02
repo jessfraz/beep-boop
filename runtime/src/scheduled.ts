@@ -199,6 +199,21 @@ export async function runScheduled(occurrence: ScheduledOccurrence, signal: Abor
   await session.commit((tx) => tasks.inference.assignClassIn(tx, conversation,
     occurrence.job.priority === "critical" ? "critical" : "cron", occurrence.job.priority === "critical" ? occurrence.job.id : undefined), BACKGROUND_CONTEXT);
   let submission = await session.commit((tx) => tx.submissionByRequest(conversation.id, occurrence.id), BACKGROUND_CONTEXT);
+  const codex = tasks.codex;
+  if (codex !== undefined) {
+    if (submission?.status === "done") { await requestedResult(occurrence, conversation, tasks, id); return; }
+    if (submission !== undefined) throw new TaskError("This occurrence was admitted by its previous execution owner; its effects require reconciliation");
+    const receipt = () => session.commit(tx => codex.turnIn(tx, id, occurrence.id), BACKGROUND_CONTEXT);
+    let turn = await receipt();
+    if (turn === null && !task.pending.some(input => input.id === occurrence.id)) await tasks.enqueueScheduled(id, occurrencePrompt(occurrence), occurrence);
+    if (turn == null || turn.status === "reserved" || turn.status === "running") {
+      await tasks.runBackground(id, signal);
+      turn = await receipt();
+    }
+    if (turn?.status !== "completed") throw new TaskError(turn?.status === "failed" || turn?.status === "interrupted" ? turn.summary : "The native occurrence is still unconfirmed");
+    if (occurrence.manual !== undefined && !turn.summary.trim()) throw new TaskError("The requested job has no result in its native chat");
+    return;
+  }
   if (submission?.status === "done") { await requestedResult(occurrence, conversation, tasks, id); return; }
   if (submission?.status === "unanswered") {
     await recoverScheduledTask(session, tasks, sources, id, occurrence.id, signal);

@@ -511,6 +511,16 @@ pub struct RuntimeRequest {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeCommand {
+    CodexThreads {
+        host_id: String,
+        cursor: Option<String>,
+        archived: bool,
+    },
+    BindCodexThread {
+        task_id: TaskId,
+        host_id: String,
+        thread_id: String,
+    },
     ConversationUsage {
         conversation_id: String,
     },
@@ -606,10 +616,6 @@ pub enum RuntimeCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         input_id: Option<String>,
-    },
-    /// Native clients share the authenticated local/tailnet transport.
-    Native {
-        request: crate::native::NativeRequest,
     },
     DetachMain,
     ConversationSettings {
@@ -731,8 +737,8 @@ pub enum RuntimeCommand {
         conversation_id: String,
         entries: Vec<TranscriptAnnotation>,
     },
-    Notifications {
-        request: crate::notifications::NotificationRequest,
+    ListNotices {
+        cursor: Option<String>,
     },
     SearchHistory {
         query: String,
@@ -820,6 +826,13 @@ pub struct WorkerLaunch {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+pub struct SourceNotice {
+    pub id: String,
+    pub task_id: Option<String>,
+    pub text: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq, Hash, JsonSchema, TS)]
 pub struct SourceRef {
     pub provider: String,
     pub account: String,
@@ -1097,6 +1110,9 @@ pub struct SourceState {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostCommand {
+    Codex {
+        request: crate::codex_work::CodexRequest,
+    },
     AttachmentWrite {
         attachment: crate::attachments::AttachmentRef,
         offset: u32,
@@ -1215,6 +1231,9 @@ pub enum HostCommand {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum HostResult {
+    Codex {
+        response: crate::codex_work::CodexResponse,
+    },
     AttachmentWritten {
         next_offset: u32,
         path: Option<String>,
@@ -1306,6 +1325,9 @@ pub struct RuntimeEvent {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeEventKind {
+    CodexThreads {
+        page: crate::codex_work::CodexThreadPage,
+    },
     ConversationUsage {
         usage: ConversationUsage,
     },
@@ -1351,8 +1373,9 @@ pub enum RuntimeEventKind {
         next_cursor: Option<String>,
     },
     Configured,
-    Notifications {
-        status: crate::notifications::NotificationStatus,
+    Notices {
+        notices: Vec<SourceNotice>,
+        cursor: Option<String>,
     },
     TranscriptAnnotated {
         conversation_id: String,
@@ -1447,7 +1470,7 @@ pub enum RuntimeEventKind {
         page_complete: bool,
     },
     ToolDetails {
-        details: crate::native::ToolDetails,
+        details: ToolDetails,
     },
     TaskReady {
         conversation_id: String,
@@ -1523,6 +1546,37 @@ pub struct ToolHistory {
     pub call_id: String,
     pub name: String,
     pub status: ToolStatus,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolDetails {
+    Available {
+        call_id: String,
+        name: String,
+        status: ToolStatus,
+        input: ToolDetailContent,
+        output: ToolDetailContent,
+    },
+    Unavailable {
+        call_id: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ToolDetailContent {
+    Text { text: String, truncated: bool },
+    Unavailable { reason: ToolDetailUnavailable },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolDetailUnavailable {
+    NotRecorded,
+    Pending,
+    LookupLimit,
+    Unsupported,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
@@ -1781,6 +1835,9 @@ pub struct ImportedConversation {
 /// Coverage metadata for discovery and status reads, never an import record.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 pub struct ImportedConversationSummary {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub host_id: Option<String>,
     pub source: HistoryProvider,
     pub thread: HistoryThread,
     pub conversation_id: String,

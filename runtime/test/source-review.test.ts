@@ -1335,6 +1335,8 @@ test("a provider signal needing a user decision publishes once without manufactu
   const controller = new AbortController(), text = "The proposed review needs a decision.";
   let proposals: SourceReviewDecision[] = [], conversation = "";
   try {
+    app.tasks.useCodex({ available: () => true, target: async () => assert.fail("a notice cannot allocate a native chat"),
+      context: async () => assert.fail("a notice cannot generate"), call: async () => assert.fail("a notice cannot dispatch") });
     await admit(app.sources, [event("needed-decision", "approval-thread", "Can the proposed review proceed?")]);
     app.faux.setResponses([
       input => { proposals = [{ type: "notify", groups: groups(input).map(group => group.id), keys: [], task_id: null, text }];
@@ -1351,6 +1353,8 @@ test("a provider signal needing a user decision publishes once without manufactu
     const root = await app.session.root(BACKGROUND_CONTEXT);
     const notices = (await root.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT)).items.filter(UserNoticeEntry.is);
     assert.equal(notices.length, 1); assert.equal(notices[0]?.data.text, text);
+    assert.deepEqual(await app.tasks.listNotices(null), { notices: [{ id: notices[0]!.id.toString(), task_id: null, text }], cursor: null });
+    assert.ok(!(await root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items.some(entry => entry.kind === "agent.notice_context"));
   } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 

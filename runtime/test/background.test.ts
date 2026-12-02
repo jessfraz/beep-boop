@@ -152,7 +152,7 @@ test("history indexing has its own durable lane with source polling disabled", a
     await app.scheduler.runJob({ type: "run_job", job_id: "example-review", schedule_id: null, request_id: "while-indexing" });
     await pump(async () => (await app.receipts())?.jobs.length === 1);
     for (let i = 0; i < 2; i++) {
-      clock.advance(60_000);
+      clock.advance(3_600_000);
       await pump(async () => {
         const timers = (await app.session.inspect(BACKGROUND_CONTEXT)).tasks.filter(task => {
           const input = task.record.input;
@@ -167,7 +167,7 @@ test("history indexing has its own durable lane with source polling disabled", a
     await app.session.close(BACKGROUND_CONTEXT);
     app = await openBackground(directory, clock, { indexHistory: async () => { calls += 1; } });
     await app.scheduler.start(settings);
-    clock.advance(60_000); await pump(async () => calls === 3 && (await app.scheduler.status()).pending === 0);
+    clock.advance(3_600_000); await pump(async () => calls === 3 && (await app.scheduler.status()).pending === 0);
   } finally { held.release(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 

@@ -8,7 +8,7 @@ fn binary() -> &'static str {
 
 #[test]
 fn cli_exposes_the_canonical_name_in_help_and_version() {
-    for args in [["--help"].as_slice(), ["chat", "--help"].as_slice()] {
+    for args in [["--help"].as_slice(), ["sources", "--help"].as_slice()] {
         let output = Command::new(binary()).args(args).output().unwrap();
         assert!(output.status.success());
         let help = String::from_utf8(output.stdout).unwrap();

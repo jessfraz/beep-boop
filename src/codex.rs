@@ -1,0 +1,563 @@
+//! Drive native sessions through the same local Codex daemon used by interactive clients.
+mod wire;
+
+use std::{
+    ffi::OsStr,
+    path::{Path, PathBuf},
+    process::Stdio,
+    time::Duration,
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use serde::{Serialize, de::DeserializeOwned};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    process::{Child, ChildStdin, ChildStdout, Command},
+    time::timeout,
+};
+
+use crate::{
+    codex::wire::*,
+    codex_work::{CodexThread, CodexThreadPage},
+};
+
+const MAX_FRAME: u64 = 64 * 1024 * 1024;
+const DEADLINE: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+struct MissingReceipt;
+impl std::fmt::Display for MissingReceipt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Codex request may have been delivered")
+    }
+}
+
+pub struct Codex {
+    _transport: Child,
+    input: ChildStdin,
+    output: BufReader<ChildStdout>,
+    id: u64,
+    reusable: bool,
+}
+
+pub enum Dispatch {
+    Accepted { turn_id: String },
+    Busy,
+    MissingThread,
+    Uncertain,
+}
+
+pub enum TurnState {
+    Running,
+    Completed { text: String },
+    Failed { message: String },
+    Interrupted,
+}
+
+impl Codex {
+    pub async fn connect() -> Result<Self> {
+        let home = std::env::var_os("CODEX_HOME")
+            .map(PathBuf::from)
+            .or_else(|| dirs::home_dir().map(|path| path.join(".codex")))
+            .context("Cannot locate Codex home")?;
+        let socket = home.join("app-server-control/app-server-control.sock");
+        let runtime = std::env::var_os("AGENT_RUNTIME_PATH")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/dist/src/bridge.js")
+            });
+        Self::connect_socket(&socket, &runtime)
+            .await
+            .with_context(|| {
+                format!(
+                    "Connect to the managed Codex daemon at {} (codex app-server daemon start)",
+                    socket.display()
+                )
+            })
+    }
+
+    async fn connect_socket(socket: &Path, runtime: &Path) -> Result<Self> {
+        let mut child = Command::new("node")
+            .args([
+                OsStr::new("-e"),
+                OsStr::new(include_str!("codex/transport.cjs")),
+                runtime.as_os_str(),
+                socket.as_os_str(),
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::inherit())
+            .kill_on_drop(true)
+            .spawn()
+            .context("Start Codex WebSocket client")?;
+        let input = child.stdin.take().context("Codex client stdin")?;
+        let output = BufReader::new(child.stdout.take().context("Codex client stdout")?);
+        let mut client = Self {
+            _transport: child,
+            input,
+            output,
+            id: 0,
+            reusable: true,
+        };
+        let _: serde::de::IgnoredAny = client.rpc("initialize", Initialize::new()).await?;
+        client
+            .input
+            .write_all(b"{\"method\":\"initialized\"}\n")
+            .await?;
+        Ok(client)
+    }
+
+    pub fn is_reusable(&self) -> bool {
+        self.reusable
+    }
+
+    async fn rpc<P: Serialize, R: DeserializeOwned>(
+        &mut self,
+        method: &str,
+        params: P,
+    ) -> Result<R> {
+        ensure!(self.reusable, "Codex connection requires reconnection");
+        self.id += 1;
+        let mut bytes = serde_json::to_vec(&Request {
+            id: self.id,
+            method,
+            params,
+        })?;
+        ensure!(
+            bytes.len() < MAX_FRAME as usize,
+            "Codex request exceeds the transport limit"
+        );
+        bytes.push(b'\n');
+        // Cancellation at any await below leaves this transport unusable. Late
+        // replies must never be mistaken for a subsequent request's receipt.
+        self.reusable = false;
+        let mut sent = false;
+        let reply = timeout(DEADLINE, async {
+            let written = self
+                .input
+                .write(&bytes)
+                .await
+                .context("Write Codex request")?;
+            ensure!(written > 0, "Codex request pipe closed");
+            sent = true;
+            self.input
+                .write_all(&bytes[written..])
+                .await
+                .context("Finish Codex request")?;
+            let mut line = Vec::new();
+            (&mut self.output)
+                .take(MAX_FRAME + 1)
+                .read_until(b'\n', &mut line)
+                .await?;
+            ensure!(
+                line.len() <= MAX_FRAME as usize && line.last() == Some(&b'\n'),
+                "Codex transport closed or returned an incomplete frame"
+            );
+            let reply: Reply<R> =
+                serde_json::from_slice(&line).context("Decode native Codex response")?;
+            ensure!(reply.id == self.id, "Unexpected Codex response ID");
+            Ok::<_, anyhow::Error>(reply)
+        })
+        .await
+        .context("Timed out waiting for Codex")
+        .and_then(|reply| reply)
+        .map_err(|error| {
+            if sent {
+                error.context(MissingReceipt)
+            } else {
+                error
+            }
+        })
+        .with_context(|| format!("Codex {method}"))?;
+        self.reusable = true;
+        match reply.body {
+            ReplyBody::Error { error } => {
+                Err(anyhow::Error::new(error).context(format!("Codex {method}")))
+            }
+            ReplyBody::Result { result } => Ok(result),
+        }
+    }
+
+    pub async fn create_thread(&mut self, cwd: &Path) -> Result<String> {
+        let reply: ThreadReply = self
+            .rpc(
+                "thread/start",
+                StartThread {
+                    cwd,
+                    ephemeral: false,
+                    history_mode: "paginated",
+                },
+            )
+            .await?;
+        ensure!(
+            !reply.thread.id.is_empty(),
+            "Codex returned an empty thread ID"
+        );
+        Ok(reply.thread.id)
+    }
+
+    /// A second owning chat makes automatic PR routing ambiguous.
+    pub async fn pull_request_owners(
+        &mut self,
+        owner: &str,
+        repo: &str,
+        number: u32,
+    ) -> Result<Vec<String>> {
+        ensure!(
+            !owner.is_empty() && !repo.is_empty() && number > 0,
+            "A GitHub pull request identity is required"
+        );
+        let key = (
+            "github.com",
+            owner.to_ascii_lowercase(),
+            repo.to_ascii_lowercase(),
+            number,
+        );
+        let page: Page<AttachmentOwner> = self
+            .rpc(
+                "thread/attachmentOwner/list",
+                AttachmentOwners {
+                    attachment_type: "pull_request",
+                    identity_key: serde_json::to_string(&key)?,
+                    archived: false,
+                    limit: 2,
+                },
+            )
+            .await?;
+        ensure!(
+            page.next_cursor.is_none() || page.data.len() >= 2,
+            "Incomplete Codex attachment owner page"
+        );
+        Ok(page.data.into_iter().map(|row| row.thread_id).collect())
+    }
+
+    pub async fn list_threads(
+        &mut self,
+        archived: bool,
+        cursor: Option<&str>,
+    ) -> Result<CodexThreadPage> {
+        let page: Page<ListedThread> = self
+            .rpc(
+                "thread/list",
+                ListThreads {
+                    archived,
+                    cursor,
+                    limit: 50,
+                    sort_key: "updated_at",
+                    sort_direction: "desc",
+                    model_providers: &[],
+                    source_kinds: &[
+                        "cli",
+                        "vscode",
+                        "exec",
+                        "appServer",
+                        "subAgent",
+                        "subAgentReview",
+                        "subAgentCompact",
+                        "subAgentThreadSpawn",
+                        "subAgentOther",
+                        "unknown",
+                    ],
+                },
+            )
+            .await?;
+        let mut threads = Vec::with_capacity(page.data.len());
+        for thread in page.data {
+            ensure!(!thread.id.is_empty(), "Codex returned an empty thread ID");
+            let title = thread
+                .name
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| {
+                    thread
+                        .preview
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .chars()
+                        .take(160)
+                        .collect()
+                });
+            threads.push(CodexThread {
+                id: thread.id,
+                title,
+                cwd: thread.cwd,
+            });
+        }
+        Ok(CodexThreadPage {
+            threads,
+            next_cursor: continuation(cursor, page.next_cursor)?,
+        })
+    }
+
+    pub async fn start_turn(
+        &mut self,
+        thread_id: &str,
+        input_id: &str,
+        prompt: &str,
+        model: Option<&str>,
+        effort: Option<&str>,
+    ) -> Result<Dispatch> {
+        ensure!(
+            !thread_id.is_empty() && !input_id.is_empty() && !prompt.trim().is_empty(),
+            "A Codex thread, input ID, and prompt are required"
+        );
+        let read: Result<ThreadReply> = self.rpc("thread/read", ThreadId { thread_id }).await;
+        let current = match read {
+            Ok(read) => Some(read.thread),
+            Err(error) if rpc_error(&error, -32600, &format!("thread not loaded: {thread_id}")) => {
+                None
+            }
+            Err(error) => return Err(error),
+        };
+        let thread = match current {
+            Some(thread) if !matches!(thread.status, ThreadStatus::NotLoaded) => thread,
+            _ => {
+                let resumed: Result<ThreadReply> = self
+                    .rpc(
+                        "thread/resume",
+                        Resume {
+                            thread_id,
+                            exclude_turns: true,
+                        },
+                    )
+                    .await;
+                match resumed {
+                    Ok(read) => read.thread,
+                    Err(error)
+                        if rpc_error(
+                            &error,
+                            -32600,
+                            &format!("no rollout found for thread id {thread_id}"),
+                        ) =>
+                    {
+                        return Ok(Dispatch::MissingThread);
+                    }
+                    Err(error) => return Err(error),
+                }
+            }
+        };
+        ensure!(thread.id == thread_id, "Codex returned another thread");
+        match thread.status {
+            ThreadStatus::Active => return Ok(Dispatch::Busy),
+            ThreadStatus::Idle => {}
+            ThreadStatus::SystemError | ThreadStatus::NotLoaded => {
+                bail!("Codex thread is unavailable")
+            }
+        }
+        // The coordinator calls find_turn on uncertain delivery. Also check at
+        // the native boundary so a repeated confirmed request is idempotent.
+        if let Some(turn_id) = self.find_turn(thread_id, input_id).await? {
+            return Ok(Dispatch::Accepted { turn_id });
+        }
+        // Paging history can take time. A human may have started a turn in
+        // another client since the first observation.
+        let latest: ThreadReply = self.rpc("thread/read", ThreadId { thread_id }).await?;
+        ensure!(
+            latest.thread.id == thread_id,
+            "Codex returned another thread"
+        );
+        match latest.thread.status {
+            ThreadStatus::Active => return Ok(Dispatch::Busy),
+            ThreadStatus::Idle => {}
+            _ => bail!("Codex thread became unavailable"),
+        }
+        let reply: Result<TurnReply> = self
+            .rpc(
+                "turn/start",
+                StartTurn {
+                    thread_id,
+                    client_user_message_id: input_id,
+                    input: [Input::Text { text: prompt }],
+                    model,
+                    effort,
+                },
+            )
+            .await;
+        match reply {
+            Ok(reply) if !reply.turn.id.is_empty() => Ok(Dispatch::Accepted {
+                turn_id: reply.turn.id,
+            }),
+            Ok(_) => Ok(Dispatch::Uncertain),
+            // Once any part of the frame may have left the client, an absent
+            // receipt is inconclusive. An internal server error can also occur
+            // after the server has submitted the input to its execution queue.
+            Err(error)
+                if error.is::<MissingReceipt>()
+                    || error
+                        .downcast_ref::<RpcError>()
+                        .is_some_and(|e| !matches!(e.code, -32602..=-32600)) =>
+            {
+                Ok(Dispatch::Uncertain)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    async fn items(
+        &mut self,
+        thread_id: &str,
+        turn_id: Option<&str>,
+        cursor: Option<&str>,
+    ) -> Result<Page<HistoryItem>> {
+        self.rpc(
+            "thread/items/list",
+            ListItems {
+                thread_id,
+                turn_id,
+                cursor,
+                limit: 48,
+                sort_direction: "desc",
+                defer_output: turn_id.map(|_| Defer {
+                    command_execution: true,
+                    mcp_tool_call: true,
+                }),
+            },
+        )
+        .await
+    }
+
+    pub async fn find_turn(&mut self, thread_id: &str, input_id: &str) -> Result<Option<String>> {
+        ensure!(!input_id.is_empty(), "A Codex input ID is required");
+        let mut cursor = None;
+        loop {
+            let page = match self.items(thread_id, None, cursor.as_deref()).await {
+                Ok(page) => page,
+                Err(error)
+                    if cursor.is_none()
+                        && rpc_error(&error, -32601, "thread/items/list is not supported yet") =>
+                {
+                    // An in-memory thread without a rollout returns the same
+                    // items/list error as an incompatible server. The turns API
+                    // distinguishes the former before we permit the first input.
+                    let turns: Result<Page<Turn>> = self
+                        .rpc(
+                            "thread/turns/list",
+                            ListTurns {
+                                thread_id,
+                                cursor: None,
+                                limit: 1,
+                                sort_direction: "desc",
+                                items_view: "notLoaded",
+                            },
+                        )
+                        .await;
+                    match turns {
+                        Err(error)
+                            if rpc_error(
+                                &error,
+                                -32600,
+                                &format!(
+                                    "thread {thread_id} is not materialized yet; thread/turns/list is unavailable before first user message"
+                                ),
+                            ) =>
+                        {
+                            return Ok(None);
+                        }
+                        _ => return Err(error),
+                    }
+                }
+                Err(error) => return Err(error),
+            };
+            for row in page.data {
+                if matches!(row.item, Item::UserMessage { client_id: Some(ref id) } if id == input_id)
+                {
+                    ensure!(!row.turn_id.is_empty(), "Codex returned an empty turn ID");
+                    return Ok(Some(row.turn_id));
+                }
+            }
+            cursor = continuation(cursor.as_deref(), page.next_cursor)?;
+            if cursor.is_none() {
+                return Ok(None);
+            }
+        }
+    }
+
+    pub async fn interrupt_turn(&mut self, thread_id: &str, turn_id: &str) -> Result<()> {
+        let _: serde::de::IgnoredAny = self
+            .rpc("turn/interrupt", TurnId { thread_id, turn_id })
+            .await?;
+        Ok(())
+    }
+
+    pub async fn turn_state(&mut self, thread_id: &str, turn_id: &str) -> Result<TurnState> {
+        let mut cursor = None;
+        loop {
+            let page: Page<Turn> = self
+                .rpc(
+                    "thread/turns/list",
+                    ListTurns {
+                        thread_id,
+                        cursor: cursor.as_deref(),
+                        limit: 48,
+                        items_view: "notLoaded",
+                        sort_direction: "desc",
+                    },
+                )
+                .await?;
+            if let Some(turn) = page.data.into_iter().find(|turn| turn.id == turn_id) {
+                return match turn.status {
+                    Status::InProgress => Ok(TurnState::Running),
+                    Status::Completed => Ok(TurnState::Completed {
+                        text: self.final_text(thread_id, turn_id).await?,
+                    }),
+                    Status::Failed => Ok(TurnState::Failed {
+                        message: turn
+                            .error
+                            .map(|error| error.message)
+                            .unwrap_or_else(|| "Codex turn failed".into()),
+                    }),
+                    Status::Interrupted => Ok(TurnState::Interrupted),
+                };
+            }
+            cursor = continuation(cursor.as_deref(), page.next_cursor)?;
+            if cursor.is_none() {
+                bail!("Codex turn {turn_id} has no history record in thread {thread_id}");
+            }
+        }
+    }
+
+    async fn final_text(&mut self, thread_id: &str, turn_id: &str) -> Result<String> {
+        let mut cursor = None;
+        let mut unphased = None;
+        loop {
+            let page = self
+                .items(thread_id, Some(turn_id), cursor.as_deref())
+                .await?;
+            for row in page.data {
+                ensure!(
+                    row.turn_id == turn_id,
+                    "Codex returned items from another turn"
+                );
+                if let Item::AgentMessage { text, phase } = row.item {
+                    match phase.as_deref() {
+                        Some("final_answer") => return Ok(text),
+                        None if unphased.is_none() => unphased = Some(text),
+                        _ => {}
+                    }
+                }
+            }
+            cursor = continuation(cursor.as_deref(), page.next_cursor)?;
+            if cursor.is_none() {
+                return Ok(unphased.unwrap_or_default());
+            }
+        }
+    }
+}
+
+fn continuation(previous: Option<&str>, next: Option<String>) -> Result<Option<String>> {
+    ensure!(
+        next.as_deref()
+            .is_none_or(|next| !next.is_empty() && Some(next) != previous),
+        "Codex returned an invalid continuation cursor"
+    );
+    Ok(next)
+}
+
+fn rpc_error(error: &anyhow::Error, code: i64, message: &str) -> bool {
+    error
+        .downcast_ref::<RpcError>()
+        .is_some_and(|error| error.code == code && error.message == message)
+}
+
+#[cfg(test)]
+mod tests;

@@ -1140,6 +1140,209 @@
         "fingerprint"
       ]
     },
+    "CodexRequest": {
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "number": {
+              "type": "integer",
+              "format": "uint32",
+              "minimum": 0
+            },
+            "owner": {
+              "type": "string"
+            },
+            "repo": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "lookup_pull_request"
+            }
+          },
+          "required": [
+            "type",
+            "owner",
+            "repo",
+            "number"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "archived": {
+              "type": "boolean"
+            },
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "type": {
+              "type": "string",
+              "const": "list_threads"
+            }
+          },
+          "required": [
+            "type",
+            "archived"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "thread_id": {
+              "type": "string"
+            },
+            "turn_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "interrupt_turn"
+            }
+          },
+          "required": [
+            "type",
+            "thread_id",
+            "turn_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "cwd": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "create_thread"
+            }
+          },
+          "required": [
+            "type",
+            "cwd"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "effort": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "input_id": {
+              "type": "string"
+            },
+            "model": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "prompt": {
+              "type": "string"
+            },
+            "thread_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "start_turn"
+            }
+          },
+          "required": [
+            "type",
+            "thread_id",
+            "input_id",
+            "prompt"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "input_id": {
+              "type": "string"
+            },
+            "thread_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "find_turn"
+            }
+          },
+          "required": [
+            "type",
+            "thread_id",
+            "input_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "thread_id": {
+              "type": "string"
+            },
+            "turn_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "turn_state"
+            }
+          },
+          "required": [
+            "type",
+            "thread_id",
+            "turn_id"
+          ]
+        }
+      ]
+    },
+    "CodexThread": {
+      "type": "object",
+      "properties": {
+        "cwd": {
+          "type": "string"
+        },
+        "id": {
+          "type": "string"
+        },
+        "title": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "title",
+        "cwd"
+      ]
+    },
+    "CodexThreadPage": {
+      "type": "object",
+      "properties": {
+        "next_cursor": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "threads": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/CodexThread"
+          }
+        }
+      },
+      "required": [
+        "threads"
+      ]
+    },
     "ContextRepository": {
       "type": "object",
       "properties": {
@@ -2044,6 +2247,22 @@
         {
           "type": "object",
           "properties": {
+            "request": {
+              "$ref": "#/$defs/CodexRequest"
+            },
+            "type": {
+              "type": "string",
+              "const": "codex"
+            }
+          },
+          "required": [
+            "type",
+            "request"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "attachment": {
               "$ref": "#/$defs/AttachmentRef"
             },
@@ -2729,6 +2948,12 @@
           "items": {
             "$ref": "#/$defs/HistoryGap"
           }
+        },
+        "host_id": {
+          "type": [
+            "string",
+            "null"
+          ]
         },
         "source": {
           "$ref": "#/$defs/HistoryProvider"
@@ -3883,21 +4108,6 @@
         "title"
       ]
     },
-    "NotificationStatus": {
-      "type": "object",
-      "properties": {
-        "configured": {
-          "type": "boolean"
-        },
-        "registered": {
-          "type": "boolean"
-        }
-      },
-      "required": [
-        "configured",
-        "registered"
-      ]
-    },
     "OperatingSystem": {
       "type": "string",
       "enum": [
@@ -4202,6 +4412,22 @@
         {
           "type": "object",
           "properties": {
+            "page": {
+              "$ref": "#/$defs/CodexThreadPage"
+            },
+            "type": {
+              "type": "string",
+              "const": "codex_threads"
+            }
+          },
+          "required": [
+            "type",
+            "page"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "type": {
               "type": "string",
               "const": "conversation_usage"
@@ -4450,17 +4676,26 @@
         {
           "type": "object",
           "properties": {
-            "status": {
-              "$ref": "#/$defs/NotificationStatus"
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
+            "notices": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/SourceNotice"
+              }
             },
             "type": {
               "type": "string",
-              "const": "notifications"
+              "const": "notices"
             }
           },
           "required": [
             "type",
-            "status"
+            "notices"
           ]
         },
         {
@@ -5709,6 +5944,27 @@
       "required": [
         "provider",
         "account"
+      ]
+    },
+    "SourceNotice": {
+      "type": "object",
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "task_id": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "text": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "text"
       ]
     },
     "SourcePipelineDiagnostics": {

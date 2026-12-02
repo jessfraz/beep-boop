@@ -136,6 +136,7 @@ fn failure(error: anyhow::Error) -> HostResult {
 /// One service owns its history connection and warm embedding child.
 pub struct Executor {
     history: CodexHistory,
+    codex: crate::codex_work::CodexHost,
     embeddings: tokio::sync::Mutex<Option<Arc<LlamaProvider>>>,
     state: PathBuf,
     daemon: crate::tailnet::Daemon,
@@ -150,6 +151,7 @@ impl Executor {
     pub fn with_tailscale(state: &Path, daemon: crate::tailnet::Daemon) -> Self {
         Self {
             history: CodexHistory::new(),
+            codex: crate::codex_work::CodexHost::default(),
             embeddings: tokio::sync::Mutex::new(None),
             state: state.to_owned(),
             daemon,
@@ -196,6 +198,7 @@ impl Executor {
             HostCommand::MachineSnapshot => crate::machines::observe(&self.daemon)
                 .await
                 .map(|snapshot| HostResult::MachineSnapshot { snapshot }),
+            HostCommand::Codex { request } => return self.codex.execute(request).await,
             HostCommand::History { request } => self
                 .history
                 .request(request)
@@ -319,7 +322,8 @@ async fn execute_inner(command: HostCommand) -> Result<HostResult> {
         HostCommand::AttachmentWrite { .. } => {
             anyhow::bail!("Attachment transfer needs its owning host executor")
         }
-        HostCommand::History { .. }
+        HostCommand::Codex { .. }
+        | HostCommand::History { .. }
         | HostCommand::Browser { .. }
         | HostCommand::Embed { .. }
         | HostCommand::ReadUsage { .. }

@@ -448,7 +448,7 @@ test("native tools search and inspect several historical candidates before expli
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
-test("live indexing includes full visible text while excluding system instructions, reasoning and notice metadata", async () => {
+test("Pi chat entries stay out of Codex search", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-live-history-index-")); const app = await open(directory);
   try {
     const root = await app.session.root(BACKGROUND_CONTEXT);
@@ -459,13 +459,12 @@ test("live indexing includes full visible text while excluding system instructio
       fauxAssistantMessage([fauxThinking("Provider thinking must not be search evidence"), { type: "text", text: "A visible reply" }]),
     ] }), BACKGROUND_CONTEXT);
     const records = []; for await (const record of app.tasks.records(root.id.toString())) records.push(record);
-    assert.equal(records.length, 1); assert.ok(records[0]?.text.endsWith("cobalt connector.\nA visible reply"));
-    assert.equal(records[0]?.text.includes("Instructions must never"), false); assert.equal(records[0]?.text.includes("Provider thinking"), false);
+    assert.deepEqual(records, []);
     assert.equal(app.faux.state.callCount, 0);
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
-test("native source-triage and unknown conversations stay out of search while human histories remain searchable", async () => {
+test("reconciliation drops existing Pi search rows and retains only original Codex entries", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-human-history-index-")); const app = await open(directory);
   const index = new SearchIndex(":memory:");
   try {
@@ -506,13 +505,18 @@ test("native source-triage and unknown conversations stay out of search while hu
       return { space: { id: "synthetic", model_revision: "one", model_digest: "synthetic", dimensions: 3,
         pooling: "last", normalization: "l2", instruction_version: 1 }, vectors: texts.map(() => [1, 0, 0]) };
     };
+    // A previous release indexed Pi chats and Pi continuations of adopted Codex threads.
+    async function* legacyRows() { yield { entry_id: "old", ordinal: 1, text: "lapisroot obsolete", source_refs: [] }; }
+    await index.upsert(root.id.toString(), "old", legacyRows(), embed);
+    const mixed = await app.tasks.conversation(imported.conversation.conversation_id);
+    await mixed.commit(tx => tx.appendEntry(mixed.id, { kind: "fixture.mixed", model: [{ role: "user", content: "amethystpi continuation", timestamp: 2 }] }), BACKGROUND_CONTEXT);
     await index.reconcile(app.imported.inventory(), (id) => app.tasks.records(id), embed);
-    assert.equal(embedded.some((text) => text.includes("noisequantum") || text.includes("noiseunknown")), false);
-    for (const [query, id] of [["lapisroot", root.id.toString()], ["topaztask", task.conversation_id],
-      ["sapphirereview", child.conversation_id], ["zirconiumhistory", imported.conversation.conversation_id]] satisfies Array<[string, string]>) {
-      const result = await index.search(query, embed, [], 8);
-      assert.ok(result.candidates.some((candidate) => candidate.conversation_id === id && candidate.matches.some((match) => match.text.includes(query))));
-      assert.equal(result.candidates.some((candidate) => candidate.conversation_id === internal || candidate.conversation_id === unknown.id.toString()), false);
+    assert.equal(index.checkpoint(root.id.toString()), undefined);
+    for (const token of ["noisequantum", "noiseunknown", "lapisroot", "topaztask", "sapphirereview", "amethystpi"]) {
+      assert.deepEqual((await index.search(token, undefined, [], 8, "keyword")).candidates, []);
     }
+    const kept = await index.search("zirconiumhistory", undefined, [], 8, "keyword");
+    assert.deepEqual(kept.candidates.map(item => item.conversation_id), [mixed.id.toString()]);
+    assert.equal((await app.tasks.get(task.id)).id, task.id);
   } finally { await index.close(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });

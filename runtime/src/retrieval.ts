@@ -1,7 +1,6 @@
-import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Harness } from "@earendil-works/pi-durable";
 import type { HostCall, TaskStore } from "./tasks.js";
-import type { HistoryStore } from "./history.js";
+import { isHistoryEntry, type HistoryStore } from "./history.js";
 import { SearchIndex, type Embed, type SearchResult } from "./search.js";
 import type { SearchMode } from "./generated/SearchMode.js";
 
@@ -16,7 +15,7 @@ export class Retrieval {
   private closing: Promise<void> | undefined;
   constructor(session: Harness, private readonly histories: HistoryStore, private readonly tasks: TaskStore, private readonly path: string) {
     const observation = session.observeCommits({ advance: (publication) => {
-      for (const change of publication.changes) if (change.type === "entry") {
+      for (const change of publication.changes) if (change.type === "entry" && isHistoryEntry(change.value)) {
         this.dirty.set(change.value.conversationId.toString(), change.value.id.toString());
       }
     }, end: () => {} });
@@ -66,11 +65,8 @@ export class Retrieval {
         if (this.dirty.get(id) === queued) this.dirty.delete(id);
         continue;
       }
-      const conversation = await this.tasks.conversation(id);
-      const tail = await conversation.entries({ order: "descending" }, 1, undefined, BACKGROUND_CONTEXT);
-      const watermark = tail.items[0]?.id.toString() ?? "empty";
-      await index.upsert(id, watermark, this.scan(this.tasks.records(id), signal), embed);
-      if (this.dirty.get(id) === watermark) this.dirty.delete(id);
+      await index.upsert(id, queued, this.scan(this.tasks.records(id), signal), embed);
+      if (this.dirty.get(id) === queued) this.dirty.delete(id);
     }
   }
   /** Full catchup keeps the explicit import request's host-call ownership. */

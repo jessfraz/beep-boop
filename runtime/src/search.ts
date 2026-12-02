@@ -22,7 +22,7 @@ type Row = Record<string, SQLOutputValue>;
 type Chunk = Omit<SearchRecord, "source_refs"> & { part: number; hash: string; source_set: string };
 type RankedChunk = { id: number; value: number };
 const CHUNKER = "message-utf8-2048-overlap-256-v4";
-const SOURCE_PROJECTION = "observed-source-revisions-v2";
+const SOURCE_PROJECTION = "codex-source-revisions-v3";
 const BATCH = 16;
 
 function string(row: Row, key: string): string {
@@ -284,15 +284,22 @@ export class SearchIndex {
     });
   }
   delete(conversation_id: string): Promise<void> {
-    return this.mutate(() => this.publish({ type: "delete", conversation_id, vectors: this.space !== undefined }));
+    return this.removeOwners([conversation_id]);
+  }
+  private removeOwners(ids: string[]): Promise<void> {
+    return this.mutate(() => this.publish({ type: "delete", ids, vectors: this.space !== undefined }));
   }
   async reconcile(inventory: AsyncIterable<SearchWatermark>, records: (id: string) => AsyncIterable<SearchRecord>, embed: Embed): Promise<void> {
-    const seen = new Set<string>();
-    for await (const item of inventory) {
-      seen.add(item.conversation_id); const checkpoint = this.checkpoint(item.conversation_id);
-      if (checkpoint?.watermark !== item.watermark || checkpoint.dirty) await this.upsert(item.conversation_id, item.watermark, records(item.conversation_id), embed);
+    // The complete, retained import ledger includes offline hosts. Finish its
+    // inventory before retiring any owner, independently of embedding uptime.
+    const retained = new Map<string, string>();
+    for await (const item of inventory) retained.set(item.conversation_id, item.watermark);
+    const stale = this.db.prepare("SELECT id FROM conversations").all().map(row => string(row, "id")).filter(id => !retained.has(id));
+    for (let offset = 0; offset < stale.length; offset += 64) await this.removeOwners(stale.slice(offset, offset + 64));
+    for (const [id, watermark] of retained) {
+      const checkpoint = this.checkpoint(id);
+      if (checkpoint?.watermark !== watermark || checkpoint.dirty) await this.upsert(id, watermark, records(id), embed);
     }
-    for (const row of this.db.prepare("SELECT id FROM conversations").all()) if (!seen.has(string(row, "id"))) await this.delete(string(row, "id"));
   }
   async rebuild(inventory: AsyncIterable<SearchWatermark>, records: (id: string) => AsyncIterable<SearchRecord>, embed: Embed): Promise<void> {
     await this.mutate(async () => { await this.publish({ type: "reset" }); this.space = undefined; });
