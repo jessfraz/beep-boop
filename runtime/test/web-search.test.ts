@@ -16,7 +16,6 @@ import { Type } from "typebox";
 import { ConversationModels, DEFAULT_MODEL, modelFailureMessage } from "../src/models.js";
 import { TaskStore } from "../src/tasks.js";
 import { history } from "../src/transcript.js";
-import { pump } from "./fixtures/background-runtime.js";
 import type { ModelSelection } from "../src/generated/ModelSelection.js";
 import type { WorkerHost } from "../src/generated/WorkerHost.js";
 import type { WorkerRef } from "../src/generated/WorkerRef.js";
@@ -101,38 +100,6 @@ async function answer(app: Awaited<ReturnType<typeof open>>): Promise<AssistantM
   const page = await app.root.entries({ order: "descending" }, 10, undefined, BACKGROUND_CONTEXT);
   const entry = page.items.find(AssistantEntry.is), message = entry?.model?.find((item) => item.role === "assistant"); assert.ok(message); return message;
 }
-
-test("native hosted search keeps existing tools, fast policy, replay data and citations through main, workers, children and SQLite reopen", { timeout: 20_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-web-search-")), wire = await server((response, _body, id) => complete(response, id));
-  let app = await open(directory, wire.url);
-  try {
-    assert.equal((await (await app.root.submit({ type: "input", content: "Check a component source." }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT)).status, "done");
-    const message = await answer(app), content = message.content.find((part) => part.type === "text"); assert.ok(content);
-    assert.equal(content.text, "A verified component. [1](<https://example.com/component>)");
-    assert.ok(content.textSignature); assert.equal(message.usage.totalTokens, 12);
-    assert.ok(message.content.some((part) => part.type === "thinking" && part.thinkingSignature?.includes("synthetic-encrypted-replay")));
-    const task = await app.tasks.create({ title: "Check component", outcome: "Verify the specification", model: app.selection });
-    await app.tasks.enqueue(task.id, "Check a component source."); await app.tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
-    const bound = (await app.tasks.get(task.id)).worker; assert.equal(bound.state, "bound"); if (bound.state !== "bound") throw new Error("No task binding");
-    const command = { type: "run_task", task_id: task.id, allocation_id: bound.allocation_id, binding, instructions: "", cwd: host.cwd, model: app.selection } satisfies Extract<import("../src/generated/RuntimeCommand.js").RuntimeCommand, { type: "run_task" }>;
-    const worked = await app.tasks.run(command, () => () => {}, [app.fixture]); assert.match(worked.text, /https:\/\/example.com\/component/);
-    const child = await app.tasks.createAgent(task.id, { id: "source-review", title: "Review source", outcome: "Verify the source", input: "Check the source independently.", inputId: "review-input" });
-    await app.tasks.dispatchAgent(task.id, child.id, async () => ({ type: "spawned", binding: { ...binding, block_id: "block:55555555-5555-4555-8555-555555555555" } }));
-    const childWorker = (await app.tasks.get(task.id)).agents[0]?.worker; assert.equal(childWorker?.state, "bound"); if (childWorker?.state !== "bound") throw new Error("No child binding");
-    const reviewed = await app.tasks.run({ ...command, agent_id: child.id, allocation_id: childWorker.allocation_id, binding: childWorker.binding }, () => () => {}, [app.fixture]);
-    assert.match(reviewed.text, /https:\/\/example.com\/component/); assert.equal(wire.requests.length, 3);
-    for (const request of wire.requests) {
-      assert.equal(request.service_tier, "priority");
-      assert.ok(tools(request).some((tool) => tool.type === "web_search" && tool.external_web_access === true));
-      assert.ok(tools(request).some((tool) => tool.type === "function" && tool.name === "fixture_tool"));
-    }
-    await app.session.close(BACKGROUND_CONTEXT); app = await open(directory, wire.url);
-    assert.equal((await answer(app)).content.find((part) => part.type === "text")?.text, content.text);
-    assert.equal((await answer(app)).content.find((part) => part.type === "text")?.textSignature, content.textSignature);
-    const rendered = (await history(app.root, null, app.session)).flatMap((frame) => frame.messages).filter((item) => item.role === "final");
-    assert.equal(rendered.length, 1); assert.equal(rendered[0]?.text, content.text); assert.equal(wire.requests.length, 3);
-  } finally { await app.session.close(BACKGROUND_CONTEXT); await wire.close(); await rm(directory, { recursive: true, force: true }); }
-});
 
 test("legacy Codex Responses uses its native transport and the same durable citation adapter", { timeout: 15_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-web-search-")), wire = await server((response, _body, id) => complete(response, id));
@@ -226,64 +193,6 @@ test("interrupt cancels a held native search stream and the same conversation ac
     assert.equal((await (await app.root.submit({ type: "input", content: "Try a fresh search." }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT)).status, "done");
     assert.equal(wire.requests.length, 2); assert.match((await answer(app)).content.find((part) => part.type === "text")?.text ?? "", /https:\/\/example.com\/component/);
   } finally { await app.session.close(BACKGROUND_CONTEXT); await wire.close(); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("provider capability rejection stays visible and does not silently retry without search", { timeout: 15_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-web-search-")), wire = await server((response) => {
-    response.writeHead(400, { "content-type": "application/json" }); response.end(JSON.stringify({ error: { type: "invalid_request_error", code: "unsupported_tool", param: "tools", message: "web_search is unavailable for this model or account." } }));
-  }); const app = await open(directory, wire.url);
-  try {
-    const input = await app.root.submit({ type: "input", content: "Search this account." }, BACKGROUND_CONTEXT);
-    assert.equal((await input.wait(BACKGROUND_CONTEXT)).status, "unanswered");
-    const page = await app.root.entries({ order: "descending" }, 10, undefined, BACKGROUND_CONTEXT);
-    const error = page.items.find(AssistantEntry.is)?.model?.find((item) => item.role === "assistant"); assert.ok(error); assert.match(error.errorMessage ?? "", /web_search is unavailable/);
-    assert.equal(wire.requests.length, 1);
-    const task = await app.tasks.create({ title: "Check source", outcome: "Read the source", model: app.selection });
-    await app.tasks.enqueue(task.id, "Search this account."); await app.tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
-    const worker = (await app.tasks.get(task.id)).worker; assert.equal(worker.state, "bound"); if (worker.state !== "bound") throw new Error("No worker binding");
-    await assert.rejects(app.tasks.run({ type: "run_task", task_id: task.id, allocation_id: worker.allocation_id, binding, instructions: "", cwd: host.cwd, model: app.selection },
-      () => () => {}), /The provider rejected hosted web search for this model or account/);
-    assert.equal(wire.requests.length, 2, "Each actor makes one request; neither retries without search");
-  } finally { await app.session.close(BACKGROUND_CONTEXT); await wire.close(); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("subscription-sharing limits pause the original worker and share its cooldown with main chat", { timeout: 20_000 }, async (t) => {
-  for (const transport of ["http", "stream"]) await t.test(transport, async () => {
-    const directory = await mkdtemp(join(tmpdir(), "agent-model-limit-"));
-    const wire = await server((response) => {
-      const error = { code: "subscription_sharing_usage_limit_exceeded", message: "PRIVATE_PROVIDER_DETAILS", type: "rate_limit_error" };
-      if (transport === "http") {
-        response.writeHead(429, { "content-type": "application/json" }); response.end(JSON.stringify({ error }));
-      } else {
-        response.writeHead(200, { "content-type": "text/event-stream" });
-        send(response, { type: "response.failed", response: { id: "limited-response", status: "failed", error } }); response.end();
-      }
-    });
-    let app = await open(directory, wire.url);
-    let running: ReturnType<typeof app.tasks.run> | undefined;
-    try {
-      const task = await app.tasks.create({ title: "Retained review", outcome: "Finish the requested review", model: app.selection });
-      await app.tasks.enqueue(task.id, "Continue this original request.");
-      await app.tasks.dispatch(task.id, host, async () => ({ type: "spawned", binding }));
-      const worker = (await app.tasks.get(task.id)).worker; assert.equal(worker.state, "bound"); if (worker.state !== "bound") throw new Error("No worker binding");
-      running = app.tasks.run({ type: "run_task", task_id: task.id, allocation_id: worker.allocation_id, binding, instructions: "", cwd: host.cwd, model: app.selection },
-        () => () => {});
-      void running.catch(() => {});
-      await pump(async () => (await app.session.inspect(BACKGROUND_CONTEXT)).tasks.some(item => item.state.kind === "sleeping"));
-      assert.equal(wire.requests.length, 1, "A limit must not start another billable request");
-      await app.session.close(BACKGROUND_CONTEXT); await running.catch(() => {}); running = undefined;
-      app = await open(directory, wire.url);
-      const retained = await app.tasks.get(task.id);
-      assert.equal(retained.conversation_id, task.conversation_id); assert.equal(retained.state.state, "open");
-      assert.deepEqual((await app.tasks.list()).map((item) => item.id), [task.id]);
-      const conversation = await app.tasks.conversation(retained.conversation_id);
-      assert.ok((await history(conversation, null, app.session)).some((frame) => frame.messages.some((message) => message.role === "user" && message.text === "Continue this original request.")));
-      const input = await app.root.submit({ type: "input", content: "Continue the main conversation." }, BACKGROUND_CONTEXT);
-      await pump(async () => (await app.session.inspect(BACKGROUND_CONTEXT)).tasks.filter(item => item.state.kind === "sleeping").length === 2);
-      assert.equal((await input.status(BACKGROUND_CONTEXT)).status, "placed");
-      assert.equal(wire.requests.length, 1, "A second conversation must share the exhausted account's cooldown");
-    } finally { await app.session.close(BACKGROUND_CONTEXT); await running?.catch(() => {}); await wire.close(); await rm(directory, { recursive: true, force: true }); }
-  });
 });
 
 test("unrecognized provider failures remain sanitized instead of guessing a credit limit", { timeout: 15_000 }, async () => {

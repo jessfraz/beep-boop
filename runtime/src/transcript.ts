@@ -1,5 +1,5 @@
 import { taskMessageSender } from "./task-messages.js";
-import { validEvent } from "./protocol.js";
+import { validHistoryMessage } from "./protocol.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { JsonValue } from "@earendil-works/chord/json";
 import type { AssistantMessage, ToolCall, ToolResultMessage } from "@earendil-works/pi-ai";
@@ -10,7 +10,6 @@ import type { NoticeOrigin } from "./generated/NoticeOrigin.js";
 import type { HistoryMessage } from "./generated/HistoryMessage.js";
 import type { HistoryRole } from "./generated/HistoryRole.js";
 import type { ModelActivity } from "./generated/ModelActivity.js";
-import type { RuntimeEventKind } from "./generated/RuntimeEventKind.js";
 import type { ToolDetails } from "./generated/ToolDetails.js";
 import type { ToolDetailContent } from "./generated/ToolDetailContent.js";
 import { HistoryError, HistoryStore, ImportedItemEntry, ImportedThreadEntry, isHistoryEntry } from "./history.js";
@@ -108,9 +107,9 @@ function nativeTranscript(entry: EntryRecord, tools?: Map<string, ToolCall>): Hi
   const messages: HistoryMessage[] = [];
   let attachments: HistoryMessage["attachments"];
   if (entry.kind === "agent.input" && object(entry.data) && entry.data.attachments !== undefined) {
-    const frame: unknown = { version: 1, id: 0, event: { type: "message", message: { entry_id: entry.id.toString(), role: "user", text: "", continuation: false, final_chunk: true, attachments: entry.data.attachments } } };
-    if (!validEvent(frame) || frame.event.type !== "message") throw new Error("Invalid durable input attachment metadata");
-    attachments = frame.event.message.attachments;
+    const message: unknown = { entry_id: entry.id.toString(), role: "user", text: "", continuation: false, final_chunk: true, attachments: entry.data.attachments };
+    if (!validHistoryMessage(message)) throw new Error("Invalid durable input attachment metadata");
+    attachments = message.attachments;
   }
   const add = (role: HistoryRole, value: string) => {
     let continuation = false, offset = 0;
@@ -162,8 +161,9 @@ function nativeTranscript(entry: EntryRecord, tools?: Map<string, ToolCall>): Hi
   return messages;
 }
 
+type HistoryPage = { type: "history"; conversation_id: string; messages: HistoryMessage[]; next_cursor: string | null; page_complete: boolean };
 /** Native fork-aware pages, rendered without loading history back into model input. */
-export async function history(conversation: Conversation, value: string | null, reader: Harness): Promise<Extract<RuntimeEventKind, { type: "history" }>[]> {
+export async function history(conversation: Conversation, value: string | null, reader: Harness): Promise<HistoryPage[]> {
   const id = conversation.id.toString();
   const visibility = await readTranscriptVisibility(reader, conversation.id);
   const originals = new HistoryStore(reader);
@@ -201,7 +201,7 @@ export async function history(conversation: Conversation, value: string | null, 
   } while (projected.length === 0 && next !== undefined);
   const next_cursor = next === undefined ? null : JSON.stringify({ conversation_id: id, cursor: next,
     ...(maximum === undefined ? {} : { max_entry_id: maximum }) });
-  const frames: Extract<RuntimeEventKind, { type: "history" }>[] = [];
+  const frames: HistoryPage[] = [];
   let messages: HistoryMessage[] = []; let size = 0;
   for (const message of projected) {
     if (size + message.text.length > 65_536) {

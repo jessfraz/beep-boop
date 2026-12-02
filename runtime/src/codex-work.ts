@@ -1,3 +1,4 @@
+import { peerContext } from "./task-messages.js";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
@@ -142,9 +143,11 @@ export class CodexWork {
       signal.throwIfAborted();
       const task = await this.tasks.get(id), input = task.pending[0];
       if (input === undefined || through !== undefined && input.id !== through) return;
+      if (await this.tasks.prepareCodexQueue(task, signal)) continue;
+      signal.throwIfAborted();
       if (task.worker.state !== "unassigned" || input.attachments?.length) throw new TaskError("The retained input requires its original worker or attachment transport");
       const conversation = await this.tasks.conversation(task.conversation_id);
-      if (await session.commit(tx => tx.submissionByRequest(conversation.id, input.id), BACKGROUND_CONTEXT)) {
+      if (await session.commit(tx => this.tasks.piInputBlocksCodexIn(tx, id, conversation.id, input.id), BACKGROUND_CONTEXT)) {
         throw new TaskError("The old execution already admitted this input; inspect its existing receipt before continuing");
       }
       const source = await this.tasks.sourceInput(id, input);
@@ -166,7 +169,8 @@ export class CodexWork {
           // A workflow evidence packet already supplies its exact originals in
           // context. Its old preview points at coordinator-only tools.
           const work = task.workflow && keys.length && input.id.startsWith("source-review:")
-            ? "Handle only the supplied source versions under the captured workflow. Check current provider state before acting." : input.content;
+            ? "Handle only the supplied source versions under the captured workflow. Check current provider state before acting." :
+              input.sender?.type === "task" ? peerContext(input.content, input.sender) : input.content;
           const prompt = [context, outcomeInstructions, "Task: " + task.title, ...(input.scheduled ? [] : [task.outcome]),
             ...(task.summary ? ["Last recorded task result: " + task.summary] : []), work].filter(Boolean).join("\n\n");
           request = { type: "start_turn", thread_id: target.thread_id, input_id: marker(key), prompt,

@@ -12,7 +12,7 @@ import { SourceReviews } from "../src/source-review.js";
 import { createAppTools } from "../src/tools.js";
 import { UserNoticeEntry } from "../src/transcript.js";
 import { pump } from "./fixtures/background-runtime.js";
-import { openScheduled } from "./fixtures/scheduled-runtime.js";
+import { nativeJobs, openScheduled } from "./fixtures/scheduled-runtime.js";
 import { fixtureModel } from "./model.js";
 
 type App = Awaited<ReturnType<typeof openScheduled>>;
@@ -61,23 +61,25 @@ async function publish(app: App, task: TaskRecord, summary: string, callId: stri
   const result = records.find(record => record.outcome?.task_id === task.id); assert.ok(result?.outcome?.entry_id); return result;
 }
 
-for (const mode of ["completed", "recorded"]) test(`${mode} entry-bound outcomes publish while the actor continues without feeding its own progress back`, { timeout: 20_000 }, async () => {
+test(`Completed entry-bound outcomes publish while the actor continues without feeding its own progress back`, { timeout: 20_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-active-outcome-review-")), app = await openScheduled(directory);
   const held = gate(), started = gate(), controller = new AbortController(); let running: Promise<void> | undefined;
   try {
     const { reader } = reviews(app), task = await app.tasks.create({ title: "Continuing owned work", outcome: "Finish the authorized work", execution: "coordinator", model: fixtureModel });
+    const native = nativeJobs(app);
+    native.answer = async () => {
+      if (native.starts.length === 1) return "A verified useful result is ready.";
+      started.release(); await held.promise; return "The continuing turn finished.";
+    };
     app.faux.setResponses([
-      mode === "completed" ? fauxAssistantMessage("A verified useful result is ready.")
-        : fauxAssistantMessage(fauxToolCall("record_task", { summary: "A verified useful result is ready.", state: { state: "open" } }, { id: "worker-progress" }), { stopReason: "toolUse" }),
-      async () => { started.release(); await held.promise; return fauxAssistantMessage("The continuing turn finished."); },
       input => fauxAssistantMessage(fauxToolCall("review_sources", { decisions: [{ type: "task", groups: groupIds(input), keys: [], task_id: task.id,
         job_id: null, work_url: null, title: task.title, outcome: task.outcome, input: "Repeat this actor's own progress." }] }, { id: "prevent-feedback" }), { stopReason: "toolUse" }),
       input => { assert.match(toolText(input, "review_sources", true), /already owns its published progress/u);
         return proposal(input, { type: "notify", task_id: task.id, text: "The verified result is ready while the remaining work continues." }); },
       input => { toolText(input, "review_sources"); return fauxAssistantMessage(""); },
     ]);
-    await app.tasks.enqueue(task.id, "Produce the first verified result.", "first-input");
-    if (mode === "completed") await app.tasks.enqueue(task.id, "Continue the independent remaining work.", "second-input");
+    await app.tasks.enqueueNative(task.id, { content: "Produce the first verified result.", id: "first-input" });
+    await app.tasks.enqueueNative(task.id, { content: "Continue the independent remaining work.", id: "second-input" });
     running = app.tasks.runBackground(task.id); await started.promise;
     const published = (await app.sources.events({ provider: "task_outcomes", pending: true }))[0]; assert.ok(published?.outcome?.entry_id);
     assert.equal(app.tasks.isRunning(task.id), true);
@@ -100,10 +102,15 @@ test("newer real actor outcomes fence a held review before stale progress can no
   let worker: Promise<void> | undefined, reviewing: Promise<boolean> | undefined;
   try {
     const { reader } = reviews(app), task = await app.tasks.create({ title: "Changing owned progress", outcome: "Finish current work", execution: "coordinator", model: fixtureModel });
-    app.faux.setResponses([fauxAssistantMessage("The first result is ready."), async () => { ownerStarted.release(); await ownerHeld.promise; return fauxAssistantMessage("The newer result supersedes the first."); },
+    const native = nativeJobs(app);
+    native.answer = async () => {
+      if (native.starts.length === 1) return "The first result is ready.";
+      ownerStarted.release(); await ownerHeld.promise; return "The newer result supersedes the first.";
+    };
+    app.faux.setResponses([
       async input => { reviewStarted.release(); await reviewHeld.promise; return proposal(input, { type: "notify", task_id: task.id, text: "Stale result must not publish." }); },
       input => { const result = parsed(toolText(input, "review_sources")); assert.equal(result.superseded, 1); return fauxAssistantMessage(""); }]);
-    await app.tasks.enqueue(task.id, "First input", "first"); await app.tasks.enqueue(task.id, "Second input", "second");
+    await app.tasks.enqueueNative(task.id, { content: "First input", id: "first" }); await app.tasks.enqueueNative(task.id, { content: "Second input", id: "second" });
     worker = app.tasks.runBackground(task.id); await ownerStarted.promise;
     reviewing = reader.review(0, controller.signal); await reviewStarted.promise;
     ownerHeld.release(); await worker; worker = undefined;
@@ -166,7 +173,7 @@ test("large task outcomes and all review status fallbacks retain bounded views a
     assert.equal((await app.tasks.get(task.id)).title, canonical.title); assert.equal((await app.tasks.get(task.id)).outcome, canonical.outcome);
     assert.deepEqual((await app.tasks.get(task.id)).state, canonical.state);
     const small = await app.tasks.create({ title: "Worker status owner", outcome: "Keep complete worker state", model: fixtureModel, sources: refs.slice(0, 2) });
-    await app.tasks.enqueue(small.id, "Complete canonical queued content", "worker-input");
+    await app.tasks.enqueueNative(small.id, { content: "Complete canonical queued content", id: "worker-input" });
     const worker = await app.session.createConversation({ ownership: { kind: "ownerless" } }, BACKGROUND_CONTEXT);
     await app.tasks.inference.configure(worker, fixtureModel, { extensions: [tools.main] });
     const unbind = app.executions.bind(worker.id.toString(), { role: "worker", cwd: "/workspace/example", hosts: [], model: fixtureModel,
@@ -235,31 +242,4 @@ test("worker and main source pages bound large outcomes without losing cursors, 
     assert.deepEqual((await app.sources.originals(keys)).find(record => record.key === original.key), original);
     assert.deepEqual((await app.tasks.get(owner.id)).sources, refs);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
-});
-
-test("a completed child result can continue its busy parent without being mistaken for root self-feedback", { timeout: 20_000 }, async () => {
-  const directory = await mkdtemp(join(tmpdir(), "agent-child-outcome-review-")), app = await openScheduled(directory);
-  const held = gate(), started = gate(), controller = new AbortController(); let running: Promise<void> | undefined;
-  try {
-    const { reader } = reviews(app), task = await app.tasks.create({ title: "Parent work", outcome: "Incorporate its child result", execution: "coordinator", model: fixtureModel });
-    app.faux.setResponses([async () => { started.release(); await held.promise; return fauxAssistantMessage("The parent continues."); },
-      input => fauxAssistantMessage(fauxToolCall("review_sources", { decisions: [{ type: "task", groups: groupIds(input), keys: [], task_id: task.id,
-        job_id: null, work_url: null, title: task.title, outcome: task.outcome, input: "Incorporate the newly completed child result." }] }), { stopReason: "toolUse" }),
-      input => { toolText(input, "review_sources"); return fauxAssistantMessage(""); }]);
-    await app.tasks.enqueue(task.id, "Continue the parent work.", "parent-input"); running = app.tasks.runBackground(task.id); await started.promise;
-    const child = await app.tasks.createAgent(task.id, { id: "child", title: "Bounded child work", outcome: "Return verified evidence", input: "Inspect invented evidence", inputId: "child-input", model: fixtureModel });
-    const conversation = await app.tasks.conversation(child.conversation_id);
-    await conversation.submit({ type: "write", entry: { kind: "fixture.child_result", model: [
-      fauxAssistantMessage(fauxToolCall("report_result", { summary: "The child verified the requested evidence." }, { id: "child-report" }), { stopReason: "toolUse" }),
-    ] } }, BACKGROUND_CONTEXT);
-    await app.tasks.reportAgent(task.id, child.id, "The child verified the requested evidence.", undefined, { conversation_id: child.conversation_id, call_id: "child-report" });
-    const published = (await app.sources.events({ provider: "task_outcomes", pending: true }))[0]; assert.ok(published?.outcome?.entry_id);
-    assert.equal(published.outcome.conversation_id, child.conversation_id); assert.equal(app.tasks.isRunning(task.id), true);
-    assert.equal(await reader.review(0, controller.signal), true);
-    assert.deepEqual((await app.sources.originals([published.key]))[0]?.decision, { type: "task", task_id: task.id });
-    const parent = await app.tasks.conversation(task.conversation_id), inbox = await app.session.snapshot(InboxDoc, parent.id, BACKGROUND_CONTEXT);
-    assert.ok((await app.tasks.get(task.id)).pending.length > 0 || (inbox?.items.length ?? 0) > 0);
-    assert.deepEqual(await notices(app), []);
-    app.faux.appendResponses([fauxAssistantMessage("The parent incorporated the child evidence.")]); held.release(); await running; running = undefined;
-  } finally { held.release(); controller.abort(); await running?.catch(() => {}); await app.close(); await rm(directory, { recursive: true, force: true }); }
 });

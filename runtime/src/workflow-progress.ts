@@ -174,6 +174,17 @@ export class WorkflowProgress {
     this.reconciles = reconciles;
     this.prepareReceipts = prepare;
   }
+  async ownsRecoveryIn(tx: Tx, task: TaskRecord, input: { id: string; content: string }): Promise<boolean> {
+    const run = (await tx.doc(Runs, task.id, null)).run;
+    if (!run?.active || !run.recovery) return false;
+    const saved = await tx.task(run.recovery.task);
+    if (saved?.kind !== "agent.workflow_progress_recovery" || saved.conversationId.toString() !== task.conversation_id) return false;
+    const value = saved.input;
+    if (!value || typeof value !== "object" || Array.isArray(value) || value.id !== task.id) return false;
+    const recovery = value.recovery;
+    return !!recovery && typeof recovery === "object" && !Array.isArray(recovery) && recovery.kind === "continue" &&
+      recovery.identity === run.recovery.identity && recovery.input_id === input.id && recovery.content === input.content;
+  }
   async ownsLegacy(task: TaskRecord): Promise<boolean> {
     const run = (await this.session.snapshot(Runs, task.id, BACKGROUND_CONTEXT))?.run;
     return run != null && run.active && run.conversation_id === task.conversation_id &&
@@ -385,7 +396,7 @@ export class WorkflowProgress {
           recovery = { kind: "continue", identity, fingerprint: run.fingerprint, input_id: "workflow-reconcile:" + id + ":" + identity,
             content: "This owned workflow reached its recorded progress deadline without verified resolution. " +
               "Inspect its exact retained input, completed tool receipts and current provider evidence. Continue only unfinished authorized work; never repeat uncertain effects. " +
-              "Preserve user decisions and future waiting checks. Use record_task with verified evidence and the actual resolved or waiting state before finishing." };
+              "Preserve user decisions and future waiting checks. Conclude with the verified evidence and actual state in the requested structured outcome." };
         }
       }
       if (recovery !== undefined && run.recovery?.identity !== recovery.identity) {

@@ -12,7 +12,7 @@ import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { Type } from "typebox";
 import { HistoryStore, ImportedItemEntry } from "../src/history.js";
 import { activity, history, toolDetails } from "../src/transcript.js";
-import { validEvent } from "../src/protocol.js";
+import { validHistoryMessage } from "../src/protocol.js";
 import type { HistoryImportBatch } from "../src/generated/HistoryImportBatch.js";
 import type { HistoryItem } from "../src/generated/HistoryItem.js";
 import type { HistoryMessage } from "../src/generated/HistoryMessage.js";
@@ -35,7 +35,7 @@ function batch(items: HistoryItem[]): HistoryImportBatch {
 async function read(app: Awaited<ReturnType<typeof fixture>>, id: string): Promise<HistoryMessage[]> {
   const conversation = await app.store.conversation(id); assert.ok(conversation);
   const frames = await history(conversation, null, app.session);
-  for (const frame of frames) assert.ok(validEvent({ version: 1, id: 1, event: frame }), "Actual projection must satisfy the Rust-owned wire schema");
+  for (const frame of frames) assert.ok(frame.messages.every(message => validHistoryMessage(message)), "Actual projection must satisfy the Rust-owned wire schema");
   return frames.flatMap((frame) => frame.messages);
 }
 

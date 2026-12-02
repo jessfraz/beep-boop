@@ -1,3 +1,4 @@
+import { retainedChild } from "./fixtures/retained-task.js";
 import assert from "node:assert/strict";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -59,7 +60,7 @@ test("correcting settled source links preserves task provenance without indexing
   try {
     const old = await app.tasks.create({ title: "Unrelated work", outcome: "Retain prior evidence", model: fixtureModel });
     const correct = await app.tasks.create({ title: "Relevant work", outcome: "Continue the actual request", model: fixtureModel });
-    const child = await app.tasks.createAgent(old.id, { id: "child", title: "Existing child", outcome: "Retain child evidence",
+    const child = await retainedChild(app, old.id, { id: "child", title: "Existing child", outcome: "Retain child evidence",
       input: "Read the evidence", inputId: "child-input", model: fixtureModel });
     await app.evidence(old.conversation_id, "Oldamethyst original unrelated request.");
     await app.evidence(child.conversation_id, "Childcobalt original child observation.");
@@ -108,7 +109,7 @@ test("a failed affected conversation rolls back decisions, source ownership and 
   try {
     const old = await app.tasks.create({ title: "Original", outcome: "Keep the original routing", model: fixtureModel });
     const target = await app.tasks.create({ title: "New", outcome: "Correct the routing" });
-    const child = await app.tasks.createAgent(old.id, { id: "child", title: "Child", outcome: "Keep prior evidence",
+    const child = await retainedChild(app, old.id, { id: "child", title: "Child", outcome: "Keep prior evidence",
       input: "Read the evidence", inputId: "child-input", model: fixtureModel });
     const [key] = await app.admit([event("v1")]); assert.ok(key);
     await app.sources.decide([key], { type: "task", task_id: old.id });

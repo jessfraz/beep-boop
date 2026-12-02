@@ -35,6 +35,12 @@ type InferenceAdmission = { capacity: InferenceCapacity; workClass(model: Model<
 type RequestAccount = string | { id: string; refreshApiKey(): Promise<string> };
 const zeroUsage = (): Usage => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0,
   cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } });
+export function quotaRecoveryText(requestId: string): string {
+  return `Continue the unanswered scheduled input ${JSON.stringify(requestId)} after quota exhaustion. ` +
+    "Its original input and completed tool results remain in this conversation. Verify prior effects and continue only unfinished work; do not repeat completed actions. " +
+    "Preserve existing authorization and waiting decisions. Before finishing, use record_task with " +
+    `reconciles_input=${JSON.stringify(requestId)}, a verified summary, and the actual current task state.`;
+}
 export function isQuotaExhaustion(message: string | undefined): boolean {
   const error = message ?? "";
   return /\b(?:subscription_sharing_usage_limit_exceeded|subscription_sharing_workplace_individual_usage_limit_exceeded|insufficient_quota)\b/u.test(error)

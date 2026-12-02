@@ -351,6 +351,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
                 | RuntimeCommand::SearchTasks { .. }
                 | RuntimeCommand::ReadTask { .. }
                 | RuntimeCommand::RevokeAllocation { .. }
+                | RuntimeCommand::ReconcileLegacyWorker { .. }
                 | RuntimeCommand::ImportCodex { .. }
                 | RuntimeCommand::ImportStatus
                 | RuntimeCommand::RetryHistoryIndex
@@ -538,24 +539,6 @@ mod tests {
         else { finish(id); }
       });
     "#;
-
-    fn attached_command() -> RuntimeCommand {
-        RuntimeCommand::RunTask {
-            task_id: crate::protocol::TaskId::new(),
-            agent_id: None,
-            allocation_id: "fixture".into(),
-            binding: crate::protocol::WorkerRef {
-                host_id: "11111111-1111-4111-8111-111111111111".into(),
-                session_id: "fixture".into(),
-                window_id: "fixture".into(),
-                block_id: "fixture".into(),
-            },
-            instructions: String::new(),
-            model: crate::models::ModelSelection::default(),
-            cwd: "/".into(),
-            interactive: None,
-        }
-    }
 
     struct Running {
         directory: tempfile::TempDir,
@@ -860,33 +843,21 @@ mod tests {
     #[tokio::test]
     async fn legacy_chat_and_service_controls_never_reach_the_runtime() {
         let service = Running::start().await;
-        for command in [
-            RuntimeCommand::SetConnectedNodes {
-                host_ids: vec!["forged".into()],
-            },
-            RuntimeCommand::AttachMain,
-            RuntimeCommand::MainInterrupt,
-            RuntimeCommand::Watch,
-            RuntimeCommand::ReadFeedback { id: None },
-            RuntimeCommand::ReadConversation {
-                conversation_id: "1".into(),
-                cursor: None,
-            },
-            attached_command(),
-            RuntimeCommand::Chat {
-                origin: None,
-                attachments: None,
-                input: "ignored".into(),
-                input_id: None,
-                instructions: String::new(),
-                model: None,
-                origin_host_id: None,
-                cwd: "/".into(),
-                hosts: vec![],
-            },
+        for wire in [
+            r#"{"type":"set_connected_nodes","host_ids":["forged"]}"#,
+            r#"{"type":"attach_main"}"#,
+            r#"{"type":"main_interrupt"}"#,
+            r#"{"type":"watch"}"#,
+            r#"{"type":"read_feedback","id":null}"#,
+            r#"{"type":"read_conversation","conversation_id":"1","cursor":null}"#,
+            r#"{"type":"run_task","task_id":"22222222-2222-4222-8222-222222222222","agent_id":null,"allocation_id":"fixture","binding":{"host_id":"11111111-1111-4111-8111-111111111111","session_id":"fixture","window_id":"fixture","block_id":"fixture"},"instructions":"","model":{"provider":"openai","model_id":"fixture","reasoning":null,"fast":false},"cwd":"/","interactive":null}"#,
+            r#"{"type":"chat","origin":null,"attachments":null,"input":"ignored","input_id":null,"instructions":"","model":null,"origin_host_id":null,"cwd":"/","hosts":[]}"#,
         ] {
             let mut client = service.client().await;
-            write_frame(&mut client, &command).await.unwrap();
+            client
+                .write_all(format!("{wire}\n").as_bytes())
+                .await
+                .unwrap();
             let mut reader = FrameReader::new(BufReader::new(client));
             assert!(reader.next_frame().await.unwrap().is_none());
         }

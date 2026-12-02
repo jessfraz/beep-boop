@@ -90,130 +90,6 @@
         "other"
       ]
     },
-    "AttachmentRef": {
-      "type": "object",
-      "properties": {
-        "id": {
-          "type": "string"
-        },
-        "media_type": {
-          "type": "string"
-        },
-        "name": {
-          "type": "string"
-        },
-        "sha256": {
-          "type": "string"
-        },
-        "size_bytes": {
-          "type": "integer",
-          "format": "uint32",
-          "minimum": 0
-        }
-      },
-      "required": [
-        "id",
-        "name",
-        "media_type",
-        "size_bytes",
-        "sha256"
-      ]
-    },
-    "AttachmentRequest": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "complete": {
-              "type": "boolean"
-            },
-            "data_base64": {
-              "type": "string"
-            },
-            "id": {
-              "type": "string"
-            },
-            "media_type": {
-              "type": "string"
-            },
-            "name": {
-              "type": "string"
-            },
-            "offset": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
-            },
-            "size_bytes": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
-            },
-            "type": {
-              "type": "string",
-              "const": "upload"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "id",
-            "name",
-            "media_type",
-            "size_bytes",
-            "offset",
-            "data_base64",
-            "complete"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "limit": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
-            },
-            "offset": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
-            },
-            "type": {
-              "type": "string",
-              "const": "download"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "id",
-            "offset",
-            "limit"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "discard"
-            }
-          },
-          "additionalProperties": false,
-          "required": [
-            "type",
-            "id"
-          ]
-        }
-      ]
-    },
     "BackgroundResponse": {
       "oneOf": [
         {
@@ -856,90 +732,6 @@
         "instructions"
       ]
     },
-    "ConversationChange": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "model": {
-              "$ref": "#/$defs/ModelSelection"
-            },
-            "type": {
-              "type": "string",
-              "const": "set_selection"
-            }
-          },
-          "required": [
-            "type",
-            "model"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "model_id": {
-              "type": "string"
-            },
-            "provider": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/ModelProvider"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "set_model"
-            }
-          },
-          "required": [
-            "type",
-            "model_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "reasoning": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/Reasoning"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "set_reasoning"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "mode": {
-              "$ref": "#/$defs/FastMode"
-            },
-            "type": {
-              "type": "string",
-              "const": "set_fast"
-            }
-          },
-          "required": [
-            "type",
-            "mode"
-          ]
-        }
-      ]
-    },
     "CoordinatorBootstrap": {
       "type": "object",
       "properties": {
@@ -1059,104 +851,6 @@
         "pooling",
         "normalization",
         "instruction_version"
-      ]
-    },
-    "FastMode": {
-      "type": "string",
-      "enum": [
-        "toggle",
-        "on",
-        "off"
-      ]
-    },
-    "FeedbackContext": {
-      "type": "object",
-      "properties": {
-        "agent_id": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "attachments": {
-          "type": [
-            "array",
-            "null"
-          ],
-          "items": {
-            "$ref": "#/$defs/AttachmentRef"
-          }
-        },
-        "binding": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/WorkerRef"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "client_errors": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "conversation_id": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
-        "cwd": {
-          "type": "string"
-        },
-        "draft": {
-          "type": "string"
-        },
-        "model": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/ModelSelection"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "origin_host_id": {
-          "type": "string"
-        },
-        "queued_inputs": {
-          "type": "array",
-          "items": {
-            "type": "string"
-          }
-        },
-        "task_id": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/TaskId"
-            },
-            {
-              "type": "null"
-            }
-          ]
-        },
-        "truncated": {
-          "type": [
-            "boolean",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "origin_host_id",
-        "cwd",
-        "draft",
-        "queued_inputs",
-        "client_errors"
       ]
     },
     "GuidanceSnapshot": {
@@ -1540,6 +1234,22 @@
         {
           "type": "object",
           "properties": {
+            "absent": {
+              "type": "boolean"
+            },
+            "type": {
+              "type": "string",
+              "const": "legacy_worker_absent"
+            }
+          },
+          "required": [
+            "type",
+            "absent"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "response": {
               "$ref": "#/$defs/CodexResponse"
             },
@@ -1726,22 +1436,6 @@
         {
           "type": "object",
           "properties": {
-            "presence": {
-              "$ref": "#/$defs/WorkerPresence"
-            },
-            "type": {
-              "type": "string",
-              "const": "worker_presence"
-            }
-          },
-          "required": [
-            "type",
-            "presence"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
             "matches": {
               "type": "array",
               "items": {
@@ -1842,40 +1536,6 @@
         {
           "type": "object",
           "properties": {
-            "binding": {
-              "$ref": "#/$defs/WorkerRef"
-            },
-            "type": {
-              "type": "string",
-              "const": "spawned"
-            }
-          },
-          "required": [
-            "type",
-            "binding"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "session_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "creation_uncertain"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
             "delivery": {
               "description": "Missing on older workers; absence makes no claim about execution.",
               "anyOf": [
@@ -1900,21 +1560,6 @@
             "message"
           ]
         }
-      ]
-    },
-    "InputMode": {
-      "type": "string",
-      "enum": [
-        "steer",
-        "follow_up"
-      ]
-    },
-    "InputOrigin": {
-      "description": "Trusted direct-input transport metadata, never inferred from text or host.\nOmission is unknown, including legacy clients and non-human work.",
-      "type": "string",
-      "enum": [
-        "cli",
-        "ios"
       ]
     },
     "JobId": {
@@ -2036,35 +1681,6 @@
       "required": [
         "account",
         "all_of"
-      ]
-    },
-    "MainInputContext": {
-      "description": "Used only when an idle chief starts a new turn; active work keeps its context.",
-      "type": "object",
-      "properties": {
-        "cwd": {
-          "type": "string"
-        },
-        "hosts": {
-          "type": "array",
-          "items": {
-            "$ref": "#/$defs/WorkerHost"
-          }
-        },
-        "instructions": {
-          "type": "string"
-        },
-        "origin_host_id": {
-          "type": [
-            "string",
-            "null"
-          ]
-        }
-      },
-      "required": [
-        "instructions",
-        "cwd",
-        "hosts"
       ]
     },
     "ModelProvider": {
@@ -2535,6 +2151,22 @@
         {
           "type": "object",
           "properties": {
+            "task_id": {
+              "$ref": "#/$defs/TaskId"
+            },
+            "type": {
+              "type": "string",
+              "const": "reconcile_legacy_worker"
+            }
+          },
+          "required": [
+            "type",
+            "task_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "archived": {
               "type": "boolean"
             },
@@ -2580,38 +2212,6 @@
             "task_id",
             "host_id",
             "thread_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "conversation_id": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "conversation_usage"
-            }
-          },
-          "required": [
-            "type",
-            "conversation_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "request": {
-              "$ref": "#/$defs/AttachmentRequest"
-            },
-            "type": {
-              "type": "string",
-              "const": "attachment"
-            }
-          },
-          "required": [
-            "type",
-            "request"
           ]
         },
         {
@@ -2828,18 +2428,6 @@
           "properties": {
             "type": {
               "type": "string",
-              "const": "watch"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
               "const": "source_states"
             }
           },
@@ -2977,272 +2565,11 @@
           "properties": {
             "type": {
               "type": "string",
-              "const": "attach_main"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "description": "Long-lived, read-only observation of the existing root conversation.",
-          "type": "object",
-          "properties": {
-            "input_ids": {
-              "type": "array",
-              "items": {
-                "type": "string"
-              }
-            },
-            "type": {
-              "type": "string",
-              "const": "observe_main"
-            }
-          },
-          "required": [
-            "type",
-            "input_ids"
-          ]
-        },
-        {
-          "description": "Owner-independent admission using Pi's durable request identity.",
-          "type": "object",
-          "properties": {
-            "attachments": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "items": {
-                "$ref": "#/$defs/AttachmentRef"
-              }
-            },
-            "context": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/MainInputContext"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "input": {
-              "type": "string"
-            },
-            "input_id": {
-              "type": "string"
-            },
-            "mode": {
-              "$ref": "#/$defs/InputMode"
-            },
-            "origin": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/InputOrigin"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "main_input"
-            }
-          },
-          "required": [
-            "type",
-            "input_id",
-            "input",
-            "mode"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "main_interrupt"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "attachments": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "items": {
-                "$ref": "#/$defs/AttachmentRef"
-              }
-            },
-            "description": {
-              "type": "string"
-            },
-            "input_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "main_feedback"
-            }
-          },
-          "required": [
-            "type",
-            "description"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "detach_main"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "agent_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "catalog": {
-              "type": "boolean",
-              "default": false
-            },
-            "change": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/ConversationChange"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "conversation_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "task_id": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/TaskId"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "conversation_settings"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
               "const": "logout"
             }
           },
           "required": [
             "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "attachments": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "items": {
-                "$ref": "#/$defs/AttachmentRef"
-              }
-            },
-            "cwd": {
-              "type": "string"
-            },
-            "hosts": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/WorkerHost"
-              }
-            },
-            "input": {
-              "type": "string"
-            },
-            "input_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "instructions": {
-              "type": "string"
-            },
-            "model": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/ModelSelection"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "origin": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/InputOrigin"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "origin_host_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "chat"
-            }
-          },
-          "required": [
-            "type",
-            "input",
-            "instructions",
-            "cwd",
-            "hosts"
           ]
         },
         {
@@ -3271,144 +2598,6 @@
           },
           "required": [
             "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "cursor": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "limit": {
-              "type": "integer",
-              "format": "uint32",
-              "minimum": 0
-            },
-            "query": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "list_conversations"
-            }
-          },
-          "required": [
-            "type",
-            "query",
-            "limit"
-          ]
-        },
-        {
-          "description": "Observe a saved conversation without claiming its execution.",
-          "type": "object",
-          "properties": {
-            "conversation_id": {
-              "type": "string"
-            },
-            "input_ids": {
-              "type": "array",
-              "default": [],
-              "items": {
-                "type": "string"
-              }
-            },
-            "type": {
-              "type": "string",
-              "const": "attach_conversation"
-            }
-          },
-          "required": [
-            "type",
-            "conversation_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "detach_conversation"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "description": "Admit input independently of any observing terminal's lifetime.",
-          "type": "object",
-          "properties": {
-            "attachments": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "items": {
-                "$ref": "#/$defs/AttachmentRef"
-              }
-            },
-            "context": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/MainInputContext"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "conversation_id": {
-              "type": "string"
-            },
-            "input": {
-              "type": "string"
-            },
-            "input_id": {
-              "type": "string"
-            },
-            "mode": {
-              "$ref": "#/$defs/InputMode"
-            },
-            "origin": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/InputOrigin"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "conversation_input"
-            }
-          },
-          "required": [
-            "type",
-            "conversation_id",
-            "input_id",
-            "input",
-            "mode"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "conversation_id": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "conversation_interrupt"
-            }
-          },
-          "required": [
-            "type",
-            "conversation_id"
           ]
         },
         {
@@ -3453,120 +2642,6 @@
           "required": [
             "type",
             "task_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "agent_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "cursor": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "task_id": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/TaskId"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "read_history"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "agent_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "call_id": {
-              "type": "string"
-            },
-            "entry_id": {
-              "type": "string"
-            },
-            "task_id": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/TaskId"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "read_tool_details"
-            }
-          },
-          "required": [
-            "type",
-            "entry_id",
-            "call_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "context": {
-              "$ref": "#/$defs/FeedbackContext"
-            },
-            "description": {
-              "type": "string"
-            },
-            "input_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "feedback"
-            }
-          },
-          "required": [
-            "type",
-            "description",
-            "context"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "read_feedback"
-            }
-          },
-          "required": [
-            "type"
           ]
         },
         {
@@ -3621,73 +2696,6 @@
         {
           "type": "object",
           "properties": {
-            "input": {
-              "type": "string"
-            },
-            "input_id": {
-              "type": "string"
-            },
-            "mode": {
-              "$ref": "#/$defs/InputMode"
-            },
-            "origin": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/InputOrigin"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "sender_conversation_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "task_id": {
-              "$ref": "#/$defs/TaskId"
-            },
-            "type": {
-              "type": "string",
-              "const": "task_input"
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "input_id",
-            "input",
-            "mode"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "conversation_id": {
-              "type": "string"
-            },
-            "entries": {
-              "type": "array",
-              "items": {
-                "$ref": "#/$defs/TranscriptAnnotation"
-              }
-            },
-            "type": {
-              "type": "string",
-              "const": "annotate_transcript"
-            }
-          },
-          "required": [
-            "type",
-            "conversation_id",
-            "entries"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
             "cursor": {
               "type": [
                 "string",
@@ -3732,50 +2740,6 @@
         {
           "type": "object",
           "properties": {
-            "conversation_id": {
-              "type": "string"
-            },
-            "cursor": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "read_conversation"
-            }
-          },
-          "required": [
-            "type",
-            "conversation_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "conversation_id": {
-              "type": "string"
-            },
-            "host": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "open_conversation"
-            }
-          },
-          "required": [
-            "type",
-            "conversation_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
             "agent_id": {
               "type": [
                 "string",
@@ -3797,150 +2761,6 @@
             "type",
             "task_id",
             "allocation_id"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "agent_id": {
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "allocation_id": {
-              "type": "string"
-            },
-            "binding": {
-              "$ref": "#/$defs/WorkerRef"
-            },
-            "cwd": {
-              "type": "string"
-            },
-            "instructions": {
-              "type": "string"
-            },
-            "interactive": {
-              "type": [
-                "boolean",
-                "null"
-              ]
-            },
-            "model": {
-              "$ref": "#/$defs/ModelSelection"
-            },
-            "task_id": {
-              "$ref": "#/$defs/TaskId"
-            },
-            "type": {
-              "type": "string",
-              "const": "run_task"
-            }
-          },
-          "required": [
-            "type",
-            "task_id",
-            "allocation_id",
-            "binding",
-            "instructions",
-            "model",
-            "cwd"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "attachments": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "items": {
-                "$ref": "#/$defs/AttachmentRef"
-              }
-            },
-            "input": {
-              "type": "string"
-            },
-            "input_id": {
-              "type": "string"
-            },
-            "type": {
-              "type": "string",
-              "const": "worker_input"
-            }
-          },
-          "required": [
-            "type",
-            "input_id",
-            "input"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "attachments": {
-              "type": [
-                "array",
-                "null"
-              ],
-              "items": {
-                "$ref": "#/$defs/AttachmentRef"
-              }
-            },
-            "input": {
-              "type": "string"
-            },
-            "input_id": {
-              "type": "string"
-            },
-            "mode": {
-              "$ref": "#/$defs/InputMode"
-            },
-            "origin": {
-              "anyOf": [
-                {
-                  "$ref": "#/$defs/InputOrigin"
-                },
-                {
-                  "type": "null"
-                }
-              ]
-            },
-            "type": {
-              "type": "string",
-              "const": "submit_input"
-            }
-          },
-          "required": [
-            "type",
-            "input_id",
-            "input",
-            "mode"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "detach_worker"
-            }
-          },
-          "required": [
-            "type"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "type": {
-              "type": "string",
-              "const": "interrupt"
-            }
-          },
-          "required": [
-            "type"
           ]
         },
         {
@@ -4492,29 +3312,6 @@
     "TimezoneId": {
       "type": "string"
     },
-    "TranscriptAnnotation": {
-      "type": "object",
-      "properties": {
-        "classification": {
-          "$ref": "#/$defs/TranscriptClassification"
-        },
-        "entry_id": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "entry_id",
-        "classification"
-      ]
-    },
-    "TranscriptClassification": {
-      "type": "string",
-      "enum": [
-        "visible",
-        "internal_receipt",
-        "maintenance_control"
-      ]
-    },
     "UsageAvailability": {
       "oneOf": [
         {
@@ -4624,7 +3421,7 @@
           "type": "boolean",
           "default": false
         },
-        "resume_agent": {
+        "inspect_legacy_worker": {
           "type": "boolean",
           "default": false
         }
@@ -4717,85 +3514,6 @@
           ]
         }
       }
-    },
-    "WorkerPresence": {
-      "oneOf": [
-        {
-          "type": "object",
-          "properties": {
-            "state": {
-              "type": "string",
-              "const": "pending"
-            }
-          },
-          "required": [
-            "state"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "running": {
-              "type": "boolean"
-            },
-            "state": {
-              "type": "string",
-              "const": "present"
-            }
-          },
-          "required": [
-            "state",
-            "running"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "state": {
-              "type": "string",
-              "const": "missing_session"
-            }
-          },
-          "required": [
-            "state"
-          ]
-        },
-        {
-          "type": "object",
-          "properties": {
-            "state": {
-              "type": "string",
-              "const": "missing_terminal"
-            }
-          },
-          "required": [
-            "state"
-          ]
-        }
-      ]
-    },
-    "WorkerRef": {
-      "type": "object",
-      "properties": {
-        "block_id": {
-          "type": "string"
-        },
-        "host_id": {
-          "type": "string"
-        },
-        "session_id": {
-          "type": "string"
-        },
-        "window_id": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "host_id",
-        "session_id",
-        "window_id",
-        "block_id"
-      ]
     }
   }
 }

@@ -2,6 +2,7 @@ import { readFile } from "node:fs/promises";
 import { StringDecoder } from "node:string_decoder";
 import { isIPv4 } from "node:net";
 import { Ajv2020 } from "ajv/dist/2020.js";
+import type { HistoryMessage } from "./generated/HistoryMessage.js";
 import type { RuntimeRequest } from "./generated/RuntimeRequest.js";
 import type { RuntimeEvent } from "./generated/RuntimeEvent.js";
 import type { RuntimeEventKind } from "./generated/RuntimeEventKind.js";
@@ -41,6 +42,7 @@ async function schema(name: string): Promise<object> {
 }
 
 export const validRequest = ajv.compile<RuntimeRequest>(await schema("request"));
+export const validHistoryMessage = ajv.compile<HistoryMessage>(await schema("history-message"));
 export const validEvent = ajv.compile<RuntimeEvent>(await schema("event"));
 
 /** JSON frames end at LF, never Unicode line/paragraph separators inside strings. */

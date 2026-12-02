@@ -125,7 +125,7 @@ test("search and task reads bound imported coverage while Pi retains every canon
   }
 });
 
-test("main and worker tools find older substantive context beside a newer shallow candidate and read its selected originals", async () => {
+test("coordinator tools find older substantive context beside a newer shallow candidate and read its selected originals", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-search-tools-"));
   const models = createModels();
   const registry = createRegistry();
@@ -133,7 +133,7 @@ test("main and worker tools find older substantive context beside a newer shallo
     { models, registry, identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const history = new HistoryStore(session); const tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(history);
   const executions = new Executions(), tools = createAppTools(tasks, executions);
-  registry.install(tools.main); registry.install(tools.worker);
+  registry.install(tools.main);
   const retrieval = new Retrieval(session, history, tasks, join(directory, "search.sqlite"));
   const query = "connector decisions";
   const inspected: string[] = [];
@@ -160,13 +160,13 @@ test("main and worker tools find older substantive context beside a newer shallo
     const worker = await tasks.create({ title: "Retrieval check", outcome: "Inspect retained evidence", model: DEFAULT_MODEL });
     const root = await session.root(BACKGROUND_CONTEXT);
     await retrieval.sync(call);
-    for (const role of ["main", "worker"]) {
-      const conversation = role === "main" ? root : await tasks.conversation(worker.conversation_id);
+    {
+      const role = "main";
+      const conversation = root;
       const unbind = executions.bind(conversation.id.toString(), { cwd: "/example/project", hosts: [], call,
-        ...(role === "worker" ? { role: "worker" } : {}),
         search: (text, refs, limit, mode) => retrieval.search(text, refs, limit, call, false, mode) });
       try {
-        await conversation.configure({ extensions: [role === "main" ? tools.main : tools.worker] }, BACKGROUND_CONTEXT);
+        await conversation.configure({ extensions: [tools.main] }, BACKGROUND_CONTEXT);
         const found = await invoke(session, conversation, { type: "toolCall", id: "original-search-" + role, name: "search_tasks", arguments: { query } });
         assert.ok(found !== null && typeof found === "object" && "matches" in found && Array.isArray(found.matches));
         assert.ok("gaps" in found); assert.deepEqual(found.gaps, []);
@@ -186,21 +186,21 @@ test("main and worker tools find older substantive context beside a newer shallo
         inspected.push(role);
       } finally { unbind(); }
     }
-    assert.deepEqual(inspected, ["main", "worker"]);
+    assert.deepEqual(inspected, ["main"]);
     assert.equal((await tasks.list()).length, 1);
     assert.equal((await history.get("older-substantive"))?.adopted_task_id, null);
     assert.equal((await history.get("newer-shallow"))?.adopted_task_id, null);
   } finally { await retrieval.close(); await session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
-test("main and worker search retain fresh matching tasks while an import fills the index results", async () => {
+test("coordinator search retains fresh matching tasks while an import fills the index results", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-search-live-tasks-"));
   const models = createModels();
   const registry = createRegistry();
   const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
     { models, registry, identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const history = new HistoryStore(session); const tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(history);
-  const executions = new Executions(), tools = createAppTools(tasks, executions); registry.install(tools.main); registry.install(tools.worker);
+  const executions = new Executions(), tools = createAppTools(tasks, executions); registry.install(tools.main);
   const retrieval = new Retrieval(session, history, tasks, join(directory, "search.sqlite"));
   const importer = new CodexImporter(session, history, join(directory, "assets"));
   const node: AgentNode = { host_id: "fixture-source", name: "Desktop", rex_server: "https://desktop.example.test", coordinator: null,
@@ -227,13 +227,13 @@ test("main and worker search retain fresh matching tasks while an import fills t
     importing = importer.run([node], [node.host_id], [], call, () => {}, async () => { indexed(); await gate; });
     await began; assert.equal(importer.isRunning(), true);
     const root = await session.root(BACKGROUND_CONTEXT);
-    for (const role of ["main", "worker"]) {
-      const conversation = role === "main" ? root : await tasks.conversation(fresh.conversation_id);
+    {
+      const role = "main";
+      const conversation = root;
       const unbind = executions.bind(conversation.id.toString(), { cwd: "/example/project", hosts: [], call,
-        ...(role === "worker" ? { role: "worker" } : {}),
         search: (text, refs, limit, mode) => retrieval.search(text, refs, limit, call, importer.isRunning(), mode) });
       try {
-        await conversation.configure({ extensions: [role === "main" ? tools.main : tools.worker] }, BACKGROUND_CONTEXT);
+        await conversation.configure({ extensions: [tools.main] }, BACKGROUND_CONTEXT);
         const found = await invoke(session, conversation, { type: "toolCall", id: "fresh-search-" + role, name: "search_tasks", arguments: { query } });
         assert.ok(found !== null && typeof found === "object" && "matches" in found && Array.isArray(found.matches));
         assert.equal(found.matches.length, 8);

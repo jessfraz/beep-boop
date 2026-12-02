@@ -26,6 +26,11 @@ fn main() -> Result<()> {
     AllocationDecision::export_all(&config)?;
     HistoryImportBatch::export_all(&config)?;
     HistoryImportReceipt::export_all(&config)?;
+    protocol::HistoryMessage::export_all(&config)?;
+    fs::write(
+        output.join("history-message.schema.json"),
+        serde_json::to_string_pretty(&schema_for!(protocol::HistoryMessage))?,
+    )?;
     agent_cli::browser::BrowserRequest::export_all(&config)?;
     agent_cli::browser::BrowserReply::export_all(&config)?;
     agent_cli::browser::BrowserHelperInput::export_all(&config)?;
