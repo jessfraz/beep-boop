@@ -79,6 +79,12 @@
         cargoBuildFlags = ["--bin" "beep-boop"];
         nativeBuildInputs = [pkgs.makeWrapper];
         nativeCheckInputs = [pkgs.nodejs_26 pkgs.codex pkgs.git pkgs.lsof];
+        # macOS Codex requires the managed-preferences service, unavailable
+        # inside a Nix build. Both tests run in the CI dev shell on both OSes.
+        checkFlags = pkgs.lib.optionals pkgs.stdenv.hostPlatform.isDarwin [
+          "--skip=codex::tests::native_turn_survives_client_reconnect"
+          "--skip=scheduled_jobs_use_separate_native_turns_and_reconcile_a_user_stop"
+        ];
         AGENT_RUNTIME_PATH = "${runtime}/lib/beep-boop-runtime/dist/src/bridge.js";
         AGENT_SQLITE_VEC = "${pkgs.sqlite-vec}/lib/vec0${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
         preCheck = ''

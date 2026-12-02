@@ -9,7 +9,9 @@ override.
 CI prepares the runtime once before installing its pinned browser fixtures, then
 uses `make check-prepared` to run that same verification recipe. This target
 requires an already prepared runtime. Packaged Rust checks and the native Codex
-and embedding checks still run on Linux and macOS.
+and embedding checks run on Linux and macOS. macOS runs the two live Codex
+daemon tests in the dev shell, where Codex can read managed preferences.
+Linux also runs them inside the package build.
 
 Successful qualification saves compiler and dependency caches before package
 publication, so publishing failures preserve useful build work. Restore and

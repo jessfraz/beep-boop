@@ -84,8 +84,14 @@ pub(super) enum SandboxPolicy {
 }
 
 #[derive(Serialize)]
+pub(super) struct ThreadConfig {
+    pub thread_unload_delay_secs: u32,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct StartThread<'a> {
+    pub config: ThreadConfig,
     pub approval_policy: Approval,
     pub sandbox: Sandbox,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -109,6 +115,7 @@ pub(super) struct ThreadName<'a> {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct Resume<'a> {
+    pub config: ThreadConfig,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub developer_instructions: Option<&'a str>,
     pub thread_id: &'a str,

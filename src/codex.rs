@@ -207,6 +207,9 @@ impl Codex {
             .rpc(
                 "thread/start",
                 StartThread {
+                    config: ThreadConfig {
+                        thread_unload_delay_secs: 0,
+                    },
                     approval_policy: Approval::Never,
                     sandbox: Sandbox::DangerFullAccess,
                     developer_instructions,
@@ -379,6 +382,9 @@ impl Codex {
                     .rpc(
                         "thread/resume",
                         Resume {
+                            config: ThreadConfig {
+                                thread_unload_delay_secs: 0,
+                            },
                             developer_instructions,
                             thread_id,
                             exclude_turns: true,
@@ -387,6 +393,15 @@ impl Codex {
                     .await;
                 match resumed {
                     Ok(read) => read.thread,
+                    Err(error)
+                        if rpc_error(
+                            &error,
+                            -32600,
+                            &format!("thread {thread_id} already has an active writer"),
+                        ) =>
+                    {
+                        return Ok(Dispatch::Busy);
+                    }
                     Err(error)
                         if rpc_error(
                             &error,
@@ -563,19 +578,26 @@ impl Codex {
                 Err(error) => return Err(error),
             };
             if let Some(turn) = page.data.into_iter().find(|turn| turn.id == turn_id) {
-                return match turn.status {
-                    Status::InProgress => Ok(TurnState::Running),
-                    Status::Completed => Ok(TurnState::Completed {
+                let state = match turn.status {
+                    Status::InProgress => return Ok(TurnState::Running),
+                    Status::Completed => TurnState::Completed {
                         text: self.final_text(thread_id, turn_id).await?,
-                    }),
-                    Status::Failed => Ok(TurnState::Failed {
+                    },
+                    Status::Failed => TurnState::Failed {
                         message: turn
                             .error
                             .map(|error| error.message)
                             .unwrap_or_else(|| "Codex turn failed".into()),
-                    }),
-                    Status::Interrupted => Ok(TurnState::Interrupted),
+                    },
+                    Status::Interrupted => TurnState::Interrupted,
                 };
+                // Release only this connection's subscription. Codex keeps any
+                // other subscribers and running turns, and frees an idle writer
+                // so another native app server can resume the chat.
+                let _: serde::de::IgnoredAny = self
+                    .rpc("thread/unsubscribe", ThreadId { thread_id })
+                    .await?;
+                return Ok(state);
             }
             if !checking_latest {
                 cursor = continuation(cursor.as_deref(), page.next_cursor)?;

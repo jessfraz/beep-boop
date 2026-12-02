@@ -14,6 +14,8 @@ async fn native_turn_survives_client_reconnect() {
         let endpoint = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = endpoint.local_addr().unwrap();
         std::fs::write(home.join("config.toml"), format!(r#"
+# Older daemons read their idle delay from the server config.
+thread_unload_delay_secs = 1
 model = "fixture"
 model_provider = "fixture"
 [model_providers.fixture]
@@ -63,31 +65,35 @@ stream_max_retries = 0
                 });
             }
         });
-        let launch = || {
-            Command::new("codex").arg("app-server").arg("--listen").arg(format!("unix://{}", socket.display()))
+        let launch = |path: &Path| {
+            Command::new("codex").arg("app-server").arg("--listen").arg(format!("unix://{}", path.display()))
                 .current_dir(root.path()).env_clear().env("PATH", std::env::var_os("PATH").unwrap())
                 .env("HOME", &home).env("CODEX_HOME", &home)
                 .stdout(Stdio::null()).stderr(Stdio::null()).kill_on_drop(true).spawn().unwrap()
         };
-        let mut daemon = launch();
+        let mut daemon = launch(&socket);
+        let other_socket = root.path().join("desktop.sock");
+        let _desktop = launch(&other_socket);
         let runtime = std::env::var_os("AGENT_RUNTIME_PATH").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/dist/src/bridge.js"));
-        let connect = || async {
+        async fn connect(socket: &Path, runtime: &Path) -> Codex {
             for _ in 0..40 {
-                if socket.exists() && let Ok(client) = Codex::connect_socket(&socket, &runtime).await { return client; }
+                if socket.exists() && let Ok(client) = Codex::connect_socket(socket, runtime).await { return client; }
                 sleep(Duration::from_millis(50)).await;
             }
             panic!("isolated Codex daemon never accepted connections");
-        };
-        let mut client = connect().await;
+        }
+        let mut client = connect(&socket, &runtime).await;
         let empty = client.create_thread(root.path()).await.unwrap();
         let id = client.create_thread(root.path()).await.unwrap();
         let send = client.start_turn(&id, "receipt-1", "synthetic input", None, None).await.unwrap();
         let Dispatch::Accepted { turn_id } = send else { panic!("native dispatch failed"); };
-        let mut observer = connect().await;
+        let mut observer = connect(&socket, &runtime).await;
         loop {
             if observer.find_turn(&id, "receipt-1").await.unwrap().is_some() { break; }
             sleep(Duration::from_millis(50)).await;
         }
+        let mut desktop = connect(&other_socket, &runtime).await;
+        assert!(matches!(desktop.start_turn(&id, "external", "another pending task", None, None).await.unwrap(), Dispatch::Busy));
         drop(client);
         assert_eq!(observer.find_turn(&id, "receipt-1").await.unwrap(), Some(turn_id.clone()));
         assert!(matches!(observer.start_turn(&id, "other", "second", None, None).await.unwrap(), Dispatch::Busy));
@@ -105,8 +111,8 @@ stream_max_retries = 0
         assert!(threads.threads.iter().any(|thread| thread.id == id));
         drop(observer);
         daemon.kill().await.unwrap();
-        let _new_daemon = launch();
-        let mut client = connect().await;
+        let _new_daemon = launch(&socket);
+        let mut client = connect(&socket, &runtime).await;
         assert!(matches!(client.start_turn(&empty, "never-sent", "first", None, None).await.unwrap(), Dispatch::MissingThread));
         assert!(matches!(client.start_turn(&id, "receipt-1", "synthetic input", None, None).await.unwrap(), Dispatch::Accepted { turn_id: accepted } if accepted == turn_id));
         let inbox = client.create_inbox(root.path()).await.unwrap();
@@ -118,12 +124,23 @@ stream_max_retries = 0
             if matches!(client.turn_state(&inbox, &notice_turn).await.unwrap(), TurnState::Completed {..}) { break; }
             sleep(Duration::from_millis(30)).await;
         }
+        // The host connection stays live. The independent desktop server can
+        // acquire the writer as soon as inbox delivery finishes.
+        let mut acquired = false;
+        for _ in 0..80 {
+            match desktop.post_notice(&inbox, "notice-fixture", notice).await.unwrap() {
+                Dispatch::Accepted { turn_id } => { assert_eq!(turn_id, notice_turn); acquired = true; break; }
+                Dispatch::Busy => sleep(Duration::from_millis(50)).await,
+                _ => panic!("unexpected cross-server handoff"),
+            }
+        }
+        assert!(acquired, "background client retained an idle native writer");
+        assert!(matches!(desktop.turn_state(&inbox, &notice_turn).await.unwrap(), TurnState::Completed {..}));
         let _: String = payloads.recv().await.unwrap(); // Original synthetic task.
         let notice_request = payloads.recv().await.unwrap();
         assert!(notice_request.contains(INBOX_INSTRUCTIONS));
         drop(client);
-        let mut second_client = connect().await;
-        assert!(matches!(second_client.post_notice(&inbox, "notice-fixture", notice).await.unwrap(), Dispatch::Accepted{turn_id} if turn_id == notice_turn));
+        let mut second_client = connect(&socket, &runtime).await;
         #[derive(Serialize)]
         #[serde(rename_all="camelCase")]
         struct Read<'a> { thread_id: &'a str, include_turns: bool }

@@ -137,6 +137,7 @@ export class CodexWork {
   private async drain(id: string, signal: AbortSignal, through?: string): Promise<void> {
     const session = this.tasks.session;
     let replacedEmptyThread = false;
+    let busyDelayMs = 2_000;
     for (;;) {
       signal.throwIfAborted();
       const task = await this.tasks.get(id), input = task.pending[0];
@@ -193,7 +194,8 @@ export class CodexWork {
         }
         if (started.type === "busy") {
           await session.commit(async tx => { (await tx.doc(Turns, key, null)).turn = null; }, BACKGROUND_CONTEXT);
-          await delay(2000, undefined, { signal }); continue;
+          await delay(busyDelayMs, undefined, { signal });
+          busyDelayMs = Math.min(30_000, busyDelayMs * 2); continue;
         }
         if (started.type === "accepted") turnId = started.turn_id;
         else if (started.type !== "uncertain") throw new TaskError("The host did not confirm native turn admission");
@@ -222,7 +224,7 @@ export class CodexWork {
           receipt.turn = { status: state.type, turn_id, summary: parsed.summary };
         }, BACKGROUND_CONTEXT);
         if (state.type !== "completed") throw new TaskError(parsed.summary);
-        replacedEmptyThread = false; break;
+        replacedEmptyThread = false; busyDelayMs = 2_000; break;
       }
     }
   }

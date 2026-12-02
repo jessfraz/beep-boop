@@ -37,7 +37,10 @@ beep-boop serve
 `beep-boop nodes` shows which registered machines are online. Use a returned
 host ID with `beep-boop codex-threads --host HOST_ID`. The catalog comes from
 that host's own Codex daemon. A live worker connection and a running,
-authenticated Codex profile are both needed to execute work.
+authenticated Codex profile are both needed to execute work. Codex 0.172
+honors the per-chat idle release requested by Beep Boop. With Codex 0.163,
+set `thread_unload_delay_secs` in the host’s Codex configuration to control
+how quickly another app server can take over an idle chat.
 
 Use Codex Remote to reach the execution host from a phone. Enable remote
 connections for that host in Codex and use the same account on the phone.

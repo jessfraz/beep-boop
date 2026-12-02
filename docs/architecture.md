@@ -37,6 +37,9 @@ flowchart TB
 4. Beep Boop records the input identity before asking Codex to run a turn.
    A busy thread keeps its pending input. If the connection drops after
    submission, the coordinator looks for the original input on that same host.
+   Codex also protects a chat open in another app server with a writer lock.
+   Beep Boop waits for that writer and releases its own subscription when the
+   turn finishes, so a desktop or phone client can continue the chat.
 5. A terminal turn supplies the result. Beep Boop retains the task outcome,
    evidence, outstanding owner, and next check. Later source changes and due
    checks use those records to continue the work. A successful RPC acknowledges
