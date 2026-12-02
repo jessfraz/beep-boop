@@ -47,6 +47,19 @@ connections for that host in Codex and use the same account on the phone.
 Beep Boop's Tailscale worker connection and Codex Remote are independently
 configured. Pin and unpin chats in Codex.
 
+On macOS, the desktop app and Beep Boop can share the managed Codex daemon.
+With Codex 0.172, set the desktop app’s launch environment before opening it:
+
+```sh
+launchctl setenv CODEX_APP_SERVER_WS_URL \
+  "ws+unix://localhost${HOME}/.codex/app-server-control/app-server-control.sock:/rpc"
+```
+
+Use the socket in the owning profile if it has a different Codex home. The
+desktop picks up the setting on its next launch. A desktop process that
+already owns the host’s remote connection can keep serving the phone until
+then.
+
 ## Trust
 
 Both ends verify native Tailscale peer identity. The listener never binds to a
