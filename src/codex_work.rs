@@ -179,6 +179,7 @@ impl CodexHost {
                 .await
                 .map(|state| match state {
                     TurnState::Running => CodexResponse::Running,
+                    TurnState::WriterBusy => CodexResponse::Busy,
                     TurnState::Completed { text } => CodexResponse::Completed { text },
                     TurnState::Failed { message } => CodexResponse::Failed { message },
                     TurnState::Interrupted => CodexResponse::Interrupted,

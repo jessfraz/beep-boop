@@ -55,6 +55,40 @@ test("scheduled native work reconciles a lost start response after reopening and
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("a foreign writer defers a known turn across restart without sending its input again", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-writer-"));
+  let app = await openScheduled(directory), starts = 0, observations = 0;
+  const transport: CodexTransport = {
+    available: () => true,
+    target: async () => ({ host_id: "machine", cwd: "/", thread_id: null }),
+    context: async () => "",
+    async call(_host, request) {
+      if (request.type === "create_thread") return { type: "codex", response: { type: "thread", thread_id: "chat" } };
+      if (request.type === "start_turn") {
+        starts++; return { type: "codex", response: { type: "accepted", turn_id: "turn" } };
+      }
+      assert.equal(request.type, "turn_state");
+      if (request.type !== "turn_state") throw new Error("Unexpected request");
+      assert.equal(request.turn_id, "turn");
+      if (++observations === 1) return { type: "codex", response: { type: "busy" } };
+      if (observations === 2) throw new Error("Host disconnected");
+      return { type: "codex", response: { type: "completed", text: "Result from the original turn." } };
+    },
+  };
+  try {
+    const task = await app.tasks.create({ title: "Read status", outcome: "Check status", execution: "coordinator" });
+    await app.tasks.enqueue(task.id, "Check status", "input");
+    app.tasks.useCodex(transport);
+    await assert.rejects(app.tasks.runBackground(task.id), /Host disconnected/);
+    await app.close(); app = await openScheduled(directory); app.tasks.useCodex(transport);
+    const saved = await app.session.commit(tx => app.tasks.codex!.turnIn(tx, task.id, "input"), BACKGROUND_CONTEXT);
+    assert.deepEqual(saved, { status: "running", turn_id: "turn", waiting_for_owner: true });
+    await app.tasks.runBackground(task.id);
+    assert.equal(starts, 1);
+    assert.equal((await app.tasks.get(task.id)).pending.length, 0);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("source work stays on its bound native host and an absent uncertain marker never resubmits", async () => {
   const directory = await mkdtemp(join(tmpdir(), "codex-source-")), app = await openScheduled(directory);
   let starts = 0, visible = false;

@@ -39,7 +39,10 @@ flowchart TB
    submission, the coordinator looks for the original input on that same host.
    Codex also protects a chat open in another app server with a writer lock.
    Beep Boop waits for that writer and releases its own subscription when the
-   turn finishes, so a desktop or phone client can continue the chat.
+   turn finishes, so a desktop or phone client can continue the chat. If
+   another server holds the chat and Codex has no dated terminal record,
+   Beep Boop retains the accepted turn ID and waits for its owner. A later
+   turn in that same chat can establish that the earlier turn has ended.
 5. A terminal turn supplies the result. Beep Boop retains the task outcome,
    evidence, outstanding owner, and next check. Later source changes and due
    checks use those records to continue the work. A successful RPC acknowledges

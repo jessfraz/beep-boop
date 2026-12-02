@@ -16,7 +16,7 @@ const Targets = defineDocFamily<{ target: Target | null }, null>({ kind: "agent.
   initial: () => ({ target: null }), checkpointWhen: () => true });
 const Owners = defineDocFamily<{ task_id: string | null }, null>({ kind: "agent.codex.owner", scope: "session", family: true, version: 1,
   initial: () => ({ task_id: null }), checkpointWhen: () => true });
-type Turn = { status: "reserved" } | { status: "running"; turn_id: string } |
+type Turn = { status: "reserved" } | { status: "running"; turn_id: string; waiting_for_owner?: true } |
   { status: "completed" | "failed" | "interrupted"; turn_id: string | null; summary: string };
 const Turns = defineDocFamily<{ turn: Turn | null }, null>({ kind: "agent.codex.turn", scope: "session", family: true, version: 1,
   initial: () => ({ turn: null }), checkpointWhen: () => true });
@@ -211,9 +211,21 @@ export class CodexWork {
         const binding = (await tx.doc(Targets, id, null)).target;
         if (binding) delete binding.unused;
       }, BACKGROUND_CONTEXT);
+      let waitingForOwner = previous?.status === "running" && previous.waiting_for_owner === true;
       for (;;) {
         const state = await this.call(target.host_id, { type: "turn_state", thread_id: target.thread_id, turn_id }, signal);
-        if (state.type === "running") { await delay(2000, undefined, { signal }); continue; }
+        if (state.type === "running" || state.type === "busy") {
+          const busy = state.type === "busy";
+          if (busy !== waitingForOwner) {
+            await session.commit(async tx => {
+              (await tx.doc(Turns, key, null)).turn = { status: "running", turn_id, ...(busy ? { waiting_for_owner: true } : {}) };
+            }, BACKGROUND_CONTEXT);
+            waitingForOwner = busy;
+          }
+          await delay(busy ? busyDelayMs : 2000, undefined, { signal });
+          busyDelayMs = busy ? Math.min(busyDelayMs * 2, 30_000) : 2000;
+          continue;
+        }
         if (state.type !== "completed" && state.type !== "failed" && state.type !== "interrupted") throw new TaskError("The host did not return a terminal Codex turn");
         const parsed = result(state.type === "completed" ? state.text : state.type === "failed" ? state.message : "The native turn was interrupted");
         await session.commit(async tx => {

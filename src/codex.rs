@@ -49,6 +49,7 @@ pub enum Dispatch {
 
 pub enum TurnState {
     Running,
+    WriterBusy,
     Completed { text: String },
     Failed { message: String },
     Interrupted,
@@ -393,13 +394,7 @@ impl Codex {
                     .await;
                 match resumed {
                     Ok(read) => read.thread,
-                    Err(error)
-                        if rpc_error(
-                            &error,
-                            -32600,
-                            &format!("thread {thread_id} already has an active writer"),
-                        ) =>
-                    {
+                    Err(error) if active_writer(&error, thread_id) => {
                         return Ok(Dispatch::Busy);
                     }
                     Err(error)
@@ -552,6 +547,41 @@ impl Codex {
         Ok(())
     }
 
+    // Codex can report an unfinished stored turn as interrupted when this
+    // server cannot see its live actor. A resume probes the native writer
+    // lock without submitting work or loading the conversation's transcript.
+    async fn live_writer(&mut self, thread_id: &str) -> Result<Option<TurnState>> {
+        let read: ThreadReply = self.rpc("thread/read", ThreadId { thread_id }).await?;
+        ensure!(read.thread.id == thread_id, "Codex returned another thread");
+        if !matches!(read.thread.status, ThreadStatus::NotLoaded) {
+            return Ok(
+                matches!(read.thread.status, ThreadStatus::Active).then_some(TurnState::Running)
+            );
+        }
+        let resumed: Result<ThreadReply> = self
+            .rpc(
+                "thread/resume",
+                Resume {
+                    config: ThreadConfig {
+                        thread_unload_delay_secs: 0,
+                    },
+                    developer_instructions: None,
+                    thread_id,
+                    exclude_turns: true,
+                },
+            )
+            .await;
+        match resumed {
+            Ok(reply) => {
+                ensure!(reply.thread.id == thread_id, "Codex resumed another thread");
+                Ok(matches!(reply.thread.status, ThreadStatus::Active)
+                    .then_some(TurnState::Running))
+            }
+            Err(error) if active_writer(&error, thread_id) => Ok(Some(TurnState::WriterBusy)),
+            Err(error) => Err(error),
+        }
+    }
+
     pub async fn turn_state(&mut self, thread_id: &str, turn_id: &str) -> Result<TurnState> {
         let mut cursor = None;
         let mut retries = [50, 100, 250, 500, 1000].into_iter();
@@ -577,8 +607,33 @@ impl Codex {
                 },
                 Err(error) => return Err(error),
             };
-            if let Some(turn) = page.data.into_iter().find(|turn| turn.id == turn_id) {
+            if let Some((index, turn)) = page
+                .data
+                .into_iter()
+                .enumerate()
+                .find(|(_, turn)| turn.id == turn_id)
+            {
+                let has_successor = cursor.is_some() || index != 0;
+                if !has_successor
+                    && matches!(turn.status, Status::Interrupted)
+                    && turn.completed_at.is_none()
+                {
+                    if let Some(live) = self.live_writer(thread_id).await? {
+                        return Ok(live);
+                    }
+                    // The first persisted turn record can also precede the
+                    // local actor's active status. Keep its subscription while
+                    // the two native views converge.
+                    if let Some(wait_ms) = retries.next() {
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        continue;
+                    }
+                }
                 let state = match turn.status {
+                    // A saved in-progress row can survive its writer crashing.
+                    // One native chat admits a successor only after the prior
+                    // turn has ended.
+                    Status::InProgress if has_successor => TurnState::Interrupted,
                     Status::InProgress => return Ok(TurnState::Running),
                     Status::Completed => TurnState::Completed {
                         text: self.final_text(thread_id, turn_id).await?,
@@ -594,9 +649,13 @@ impl Codex {
                 // Release only this connection's subscription. Codex keeps any
                 // other subscribers and running turns, and frees an idle writer
                 // so another native app server can resume the chat.
-                let _: serde::de::IgnoredAny = self
-                    .rpc("thread/unsubscribe", ThreadId { thread_id })
-                    .await?;
+                // Another client may already have started a successor. A read
+                // of an older terminal turn never releases that newer session.
+                if !has_successor {
+                    let _: serde::de::IgnoredAny = self
+                        .rpc("thread/unsubscribe", ThreadId { thread_id })
+                        .await?;
+                }
                 return Ok(state);
             }
             if !checking_latest {
@@ -659,6 +718,14 @@ fn unmaterialized(error: &anyhow::Error, thread_id: &str) -> bool {
         &format!(
             "thread {thread_id} is not materialized yet; thread/turns/list is unavailable before first user message"
         ),
+    )
+}
+
+fn active_writer(error: &anyhow::Error, thread_id: &str) -> bool {
+    rpc_error(
+        error,
+        -32600,
+        &format!("thread {thread_id} already has an active writer"),
     )
 }
 

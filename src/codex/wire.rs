@@ -180,8 +180,10 @@ pub(super) struct TurnReply {
     pub turn: Turn,
 }
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Turn {
     pub id: String,
+    pub completed_at: Option<i64>,
     pub status: Status,
     pub error: Option<TurnError>,
 }
