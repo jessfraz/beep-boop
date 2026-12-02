@@ -77,7 +77,7 @@ test("a foreign writer defers a known turn across restart without sending its in
   };
   try {
     const task = await app.tasks.create({ title: "Read status", outcome: "Check status", execution: "coordinator" });
-    await app.tasks.enqueue(task.id, "Check status", "input");
+    await app.tasks.enqueueNative(task.id, { id: "input", content: "Check status" });
     app.tasks.useCodex(transport);
     await assert.rejects(app.tasks.runBackground(task.id), /Host disconnected/);
     await app.close(); app = await openScheduled(directory); app.tasks.useCodex(transport);
