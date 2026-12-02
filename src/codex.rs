@@ -374,7 +374,7 @@ impl Codex {
             !thread_id.is_empty() && !input_id.is_empty() && !prompt.trim().is_empty(),
             "A Codex thread, input ID, and prompt are required"
         );
-        let read: Result<ThreadReply> = self.rpc("thread/read", ThreadId { thread_id }).await;
+        let read = self.read_thread(thread_id).await;
         let current = match read {
             Ok(read) => Some(read.thread),
             Err(error) if rpc_error(&error, -32600, &format!("thread not loaded: {thread_id}")) => {
@@ -433,7 +433,7 @@ impl Codex {
         }
         // Paging history can take time. A human may have started a turn in
         // another client since the first observation.
-        let latest: ThreadReply = self.rpc("thread/read", ThreadId { thread_id }).await?;
+        let latest = self.read_thread(thread_id).await?;
         ensure!(
             latest.thread.id == thread_id,
             "Codex returned another thread"
@@ -574,11 +574,33 @@ impl Codex {
         Ok(())
     }
 
+    async fn read_thread(&mut self, thread_id: &str) -> Result<ThreadReply> {
+        // Native publication creates the rollout before its metadata is
+        // readable. A read can return an internal error during this window.
+        let mut delays = [50, 100, 250, 500, 1000].into_iter();
+        loop {
+            let result = self.rpc("thread/read", ThreadId { thread_id }).await;
+            match result {
+                Err(error)
+                    if error
+                        .downcast_ref::<RpcError>()
+                        .is_some_and(|rpc| rpc.code == -32603) =>
+                {
+                    let Some(wait_ms) = delays.next() else {
+                        return Err(error);
+                    };
+                    tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                }
+                result => return result,
+            }
+        }
+    }
+
     // Codex can report an unfinished stored turn as interrupted when this
     // server cannot see its live actor. A resume probes the native writer
     // lock without submitting work or loading the conversation's transcript.
     async fn live_writer(&mut self, thread_id: &str) -> Result<Option<TurnState>> {
-        let read: ThreadReply = self.rpc("thread/read", ThreadId { thread_id }).await?;
+        let read = self.read_thread(thread_id).await?;
         ensure!(read.thread.id == thread_id, "Codex returned another thread");
         if !matches!(read.thread.status, ThreadStatus::NotLoaded) {
             return Ok(

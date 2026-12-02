@@ -95,6 +95,26 @@ stream_max_retries = 0
             if observer.find_turn(&id, "receipt-1").await.unwrap().is_some() { break; }
             sleep(Duration::from_millis(50)).await;
         }
+        // Reproduce the window between creating a rollout and publishing its
+        // metadata. Keep the writer's original file intact during the read.
+        #[derive(serde::Deserialize)]
+        struct RolloutLocation { thread: RolloutFile }
+        #[derive(serde::Deserialize)]
+        struct RolloutFile { path: PathBuf }
+        let location: RolloutLocation = observer.rpc("thread/read", ThreadId { thread_id: &id }).await.unwrap();
+        let path = location.thread.path.canonicalize().unwrap();
+        assert!(path.starts_with(home.canonicalize().unwrap()));
+        let saved = root.path().join("publishing-rollout.jsonl");
+        std::fs::rename(&path, &saved).unwrap();
+        std::fs::File::create(&path).unwrap();
+        let (attempt, ()) = tokio::join!(
+            observer.start_turn(&id, "metadata-gap", "distinct input", None, None),
+            async {
+                sleep(Duration::from_millis(120)).await;
+                std::fs::rename(saved, path).unwrap();
+            },
+        );
+        assert!(matches!(attempt.unwrap(), Dispatch::Busy));
         let mut desktop = connect(&other_socket, &runtime).await;
         assert!(matches!(desktop.start_turn(&id, "external", "another pending task", None, None).await.unwrap(), Dispatch::Busy));
         assert!(matches!(desktop.turn_state(&id, &turn_id).await.unwrap(), TurnState::WriterBusy),
@@ -116,6 +136,7 @@ stream_max_retries = 0
         let threads = observer.list_threads(false, None).await.unwrap();
         assert!(threads.threads.iter().any(|thread| thread.id == id));
         assert_eq!(observer.find_turn(&id, "never-dispatched").await.unwrap(), None);
+        assert_eq!(observer.find_turn(&id, "metadata-gap").await.unwrap(), None);
         drop(observer);
         daemon.kill().await.unwrap();
         let mut new_daemon = launch(&socket);
