@@ -2,8 +2,8 @@
 
 Codex owns the original sessions on each registered machine. Beep Boop keeps
 a searchable copy of native evidence and the per-host checkpoints required to
-catch up. The catalog, executable chat, and search result have different IDs.
-Use the original Codex thread ID and the registered host ID for a task binding.
+catch up. Search results carry the original Codex thread ID. Beep Boop pairs
+that ID with the registered host ID when it binds a chat to a task.
 
 ```text
 native hosts        importer                  coordinator
@@ -28,9 +28,19 @@ beep-boop history search "ERR_SURFACE_413" --mode keyword
 
 The background history job checks registered hosts hourly. A manual import
 can run between checks. Both include archived chats. Each import reads new
-chats across the selected hosts before refreshing previously retained chats. Offline hosts and
-unavailable attachments appear as coverage gaps. Retained Codex evidence
-remains searchable while its source host is offline.
+chats across the selected hosts before refreshing previously retained chats.
+Offline hosts and unavailable attachments appear as coverage gaps. Retained
+Codex evidence remains searchable while its source host is offline.
+
+On each host, the reader pages through the native catalog. Codex can omit
+persisted chats with an empty sidebar preview. Beep Boop looks up their IDs
+in the local Codex catalog for the active account and workspace, then asks
+Codex for each chat. This includes background chats with recorded turns.
+
+Early Codex versions wrote a different rollout format. When the native
+catalog has no entry, Beep Boop can read the original JSONL on its owning
+machine and index its messages under the original thread ID. These chats
+stay searchable even when the installed Codex version cannot resume them.
 
 A complete inventory from the retained import ledger controls search index
 membership. Reconciliation removes obsolete search owners and their text,

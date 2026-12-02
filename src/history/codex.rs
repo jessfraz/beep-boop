@@ -1,6 +1,8 @@
 //! Read-only Codex app-server integration. Native IDs identify threads/items;
 //! native APIs own payload decoding; projection metadata supplies catch-up IDs.
 
+mod inventory;
+mod legacy;
 mod projection;
 
 use std::{
@@ -58,6 +60,7 @@ pub struct CodexHistory {
     program: PathBuf,
     connection: Mutex<Option<Connection>>,
     assets: Mutex<HashMap<(String, String), Asset>>,
+    legacy: Mutex<legacy::Catalog>,
     cache: PathBuf,
     codex_home: Option<PathBuf>,
 }
@@ -74,6 +77,7 @@ impl CodexHistory {
             program: "codex".into(),
             connection: Mutex::new(None),
             assets: Mutex::new(HashMap::new()),
+            legacy: Mutex::new(legacy::Catalog::default()),
             cache: dirs::cache_dir()
                 .map(|path| path.join("agent/history/codex"))
                 .unwrap_or_default(),
@@ -108,6 +112,20 @@ impl CodexHistory {
                 .is_none_or(|position| position.archived == archived && !position.cursor.is_empty()),
             "Codex inventory cursor belongs to another collection or is empty"
         );
+        if let Some(position) = &position
+            && matches!(position.phase, ListPhase::Legacy)
+        {
+            return self.legacy_list(archived, &position.cursor).await;
+        }
+        if let Some(position) = &position
+            && matches!(position.phase, ListPhase::Unlisted)
+        {
+            ensure!(!archived, "Archived Codex inventory has no unlisted phase");
+            return self.unlisted_page(&position.cursor).await;
+        }
+        if position.is_none() {
+            self.legacy.lock().await.reset(archived);
+        }
         let repairing = position
             .as_ref()
             .is_none_or(|position| matches!(position.phase, ListPhase::Repair));
@@ -120,6 +138,8 @@ impl CodexHistory {
             sort_direction: "asc",
             source_kinds: SOURCES,
             model_providers: &[],
+            current_account_only: true,
+            included_thread_ids: None,
         };
         if repairing {
             // Native repair re-scans the filesystem on every page and caps its
@@ -140,20 +160,160 @@ impl CodexHistory {
             params.limit = 50;
         }
         let page: NativeList = self.rpc("thread/list", &params).await?;
-        let next_cursor = ListCursor::next(archived, ListPhase::State, page.next_cursor, &params)?;
-        let threads = page
-            .data
+        let mut next_cursor =
+            ListCursor::next(archived, ListPhase::State, page.next_cursor, &params)?;
+        let threads = self
+            .listed_for_account(page.data)
+            .await?
             .into_iter()
             .map(|thread| thread.metadata(archived))
             .collect::<Result<Vec<_>>>()?;
+        if !archived && next_cursor.is_none() {
+            next_cursor = inventory::cursor(self.unlisted_ids("", 1).await?.first())?;
+        }
+        self.finish_inventory_page(archived, threads, next_cursor)
+            .await
+    }
+
+    async fn finish_inventory_page(
+        &self,
+        archived: bool,
+        threads: Vec<HistoryThread>,
+        mut next_cursor: Option<String>,
+    ) -> Result<HistoryResponse> {
+        let mut legacy = self.legacy.lock().await;
+        let catalog = legacy.get(self.projection_home()?, archived)?;
+        for thread in &threads {
+            catalog.remove(&thread.id);
+        }
+        if next_cursor.is_none() && !catalog.is_empty() {
+            next_cursor = Some(serde_json::to_string(&ListCursor {
+                archived,
+                phase: ListPhase::Legacy,
+                cursor: "start".to_owned(),
+            })?);
+        }
         bounded(HistoryResponse::List {
             threads,
             next_cursor,
         })
     }
 
+    async fn legacy_list(&self, archived: bool, after: &str) -> Result<HistoryResponse> {
+        let home = self.projection_home()?;
+        let (mut threads, next_cursor) = {
+            let mut lock = self.legacy.lock().await;
+            let catalog = lock.get(home.clone(), archived)?;
+            let mut page = catalog
+                .iter()
+                .filter(|(id, _)| after == "start" || id.as_str() > after);
+            let threads: Vec<_> = page
+                .by_ref()
+                .take(50)
+                .map(|(_, file)| file.thread.clone())
+                .collect();
+            let next = if page.next().is_some() {
+                let cursor = threads
+                    .last()
+                    .context("Empty legacy inventory page")?
+                    .id
+                    .clone();
+                Some(serde_json::to_string(&ListCursor {
+                    archived,
+                    phase: ListPhase::Legacy,
+                    cursor,
+                })?)
+            } else {
+                None
+            };
+            (threads, next)
+        };
+        // A resumed sweep can cross a host restart. A newly indexed UUID, including
+        // one moved to the other archive partition, belongs to the native API.
+        if !threads.is_empty() {
+            let ids: Vec<_> = threads.iter().map(|t| t.id.clone()).collect();
+            let indexed =
+                if let Some(ids) = legacy::state_members(&self.state_home().await?, &ids).await? {
+                    ids
+                } else {
+                    let mut indexed = std::collections::HashSet::new();
+                    let mut params = ListParams {
+                        archived: false,
+                        cursor: None,
+                        use_state_db_only: true,
+                        limit: 100,
+                        sort_key: "created_at",
+                        sort_direction: "asc",
+                        source_kinds: SOURCES,
+                        model_providers: &[],
+                        current_account_only: false,
+                        included_thread_ids: Some(ids),
+                    };
+                    for native_archived in [archived, !archived] {
+                        params.archived = native_archived;
+                        let native: NativeList = self.rpc("thread/list", &params).await?;
+                        indexed.extend(native.data.into_iter().map(|row| row.id));
+                    }
+                    indexed
+                };
+            let mut lock = self.legacy.lock().await;
+            let catalog = lock.get(home, archived)?;
+            for id in indexed {
+                catalog.remove(&id);
+            }
+            threads.retain(|t| catalog.contains_key(&t.id));
+            for thread in &threads {
+                lock.approve(thread.id.clone());
+            }
+        }
+        bounded(HistoryResponse::List {
+            threads,
+            next_cursor,
+        })
+    }
+
+    async fn legacy_file(&self, thread_id: &str) -> Result<Option<legacy::Rollout>> {
+        if uuid::Uuid::parse_str(thread_id).is_err() {
+            return Ok(None);
+        }
+        let home = self.projection_home()?;
+        let candidate = {
+            let mut lock = self.legacy.lock().await;
+            if let Some(file) = lock.listed(thread_id) {
+                return Ok(Some(file));
+            }
+            let mut candidate = None;
+            for archived in [false, true] {
+                if let Some(file) = lock.get(home.clone(), archived)?.get(thread_id) {
+                    candidate = Some(file.clone());
+                    break;
+                }
+            }
+            candidate
+        };
+        if candidate.is_some() {
+            self.legacy.lock().await.approve(thread_id.to_owned());
+        }
+        Ok(candidate)
+    }
+
     async fn read(&self, thread_id: String, cursor: Option<String>) -> Result<HistoryResponse> {
         ensure!(!thread_id.is_empty(), "A Codex thread ID is required");
+        if let Some(position) = cursor
+            .as_deref()
+            .and_then(|s| s.strip_prefix(legacy::PREFIX))
+        {
+            let file = self
+                .legacy_file(&thread_id)
+                .await?
+                .context("Legacy Codex session is unavailable")?;
+            return file.read(self, Some(serde_json::from_str(position)?)).await;
+        }
+        if cursor.is_none()
+            && let Some(file) = self.legacy.lock().await.listed(&thread_id)
+        {
+            return file.read(self, None).await;
+        }
         let mut position = match cursor {
             Some(cursor) => serde_json::from_str::<ReadCursor>(&cursor)
                 .context("Invalid Codex history cursor")?,
@@ -170,6 +330,9 @@ impl CodexHistory {
                 {
                     Ok(value) => value,
                     Err(error) => {
+                        if let Some(file) = self.legacy_file(&thread_id).await? {
+                            return file.read(self, None).await;
+                        }
                         return Ok(gap_response(
                             thread_id,
                             String::new(),
@@ -1116,6 +1279,10 @@ struct NativeParent {
 struct NativeThread {
     id: String,
     #[serde(default)]
+    ephemeral: bool,
+    #[serde(default)]
+    attached_to_thread_id: Option<String>,
+    #[serde(default)]
     name: Option<String>,
     #[serde(default)]
     preview: String,
@@ -1564,12 +1731,17 @@ struct ListParams {
     sort_direction: &'static str,
     source_kinds: &'static [&'static str],
     model_providers: &'static [&'static str],
+    current_account_only: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    included_thread_ids: Option<Vec<String>>,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum ListPhase {
     Repair,
     State,
+    Unlisted,
+    Legacy,
 }
 #[derive(Deserialize, Serialize)]
 struct ListCursor {
@@ -1878,6 +2050,7 @@ mod tests {
         let mut source = CodexHistory::new();
         source.program = program;
         source.cache = directory.join("private-cache");
+        source.codex_home = Some(directory.to_owned());
         source
     }
 
@@ -1892,6 +2065,113 @@ mod tests {
         let mut source = history(directory, program);
         source.codex_home = Some(directory.to_owned());
         source
+    }
+
+    #[tokio::test]
+    async fn unlisted_inventory_resumes_with_native_metadata_and_excludes_other_accounts() {
+        let directory = tempfile::tempdir().unwrap();
+        // A regular active listing hides empty previews even for materialized
+        // automation/child threads. Build the catalog separately from the RPC
+        // fixture so that neither source alone can satisfy the test.
+        let status = std::process::Command::new("node")
+            .args(["--no-warnings", "--input-type=module", "--eval", r#"
+import {DatabaseSync} from 'node:sqlite';
+import {mkdirSync,writeFileSync} from 'node:fs';
+import {join} from 'node:path';
+const home = process.argv[1], sqliteHome = join(home,'configured-state'); mkdirSync(sqliteHome);
+const db = new DatabaseSync(join(sqliteHome,'state_5.sqlite'));
+db.exec('CREATE TABLE threads(id TEXT PRIMARY KEY, archived INTEGER, preview TEXT, attached_thread_parent_id TEXT, creator_user_id TEXT, creator_account_id TEXT, title TEXT, cwd TEXT, created_at INT, updated_at INT)');
+const add = db.prepare('INSERT INTO threads VALUES(?,?,?,?,?,?,?,?,?,?)'), threads = [];
+for(let i=1;i<=36;i++){
+  const id = '00000000-0000-0000-0000-'+String(i).padStart(12,'0');
+  const owner = i%2 === 0 ? 'fixture-user' : null, workspace = i%2 === 0 ? 'fixture-workspace' : null;
+  const preview = i===29 || i===35 ? 'Visible' : '', archived = i===34, attached = i===32 ? 'private-parent' : null;
+  if(i!==33) add.run(id,Number(archived),preview,attached,i===30 || i===35?'other-user':owner,i===31?'other-workspace':workspace,'Native '+i,'/fixture',1,2);
+  if(i===3) continue; // Still registered in state, native metadata unavailable.
+  threads.push({id,name:'Native '+i,createdAt:1,updatedAt:2,cwd:'/fixture',historyMode:'paginated',preview,archived,
+    unlisted:!archived && !preview,attachedToThreadId:attached,ephemeral:i===36});
+}
+db.close();
+writeFileSync(join(home,'native.json'),JSON.stringify({threads,sqliteHome,
+  sessions:[{isActive:true,userId:'fixture-user',selectedWorkspaceAccountId:'fixture-workspace'}]}));
+writeFileSync(join(home,'old-native.json'),JSON.stringify({threads,sqliteHome,oldAccountsApi:true}));
+"#]).arg(directory.path()).status().unwrap();
+        assert!(status.success());
+        let fixture_path =
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-native.cjs");
+        let open = || {
+            let mut source = history(directory.path(), fixture_path.clone());
+            source.codex_home = Some(directory.path().to_owned());
+            source
+        };
+        for old_api in [false, true] {
+            if old_api {
+                std::fs::rename(
+                    directory.path().join("old-native.json"),
+                    directory.path().join("native.json"),
+                )
+                .unwrap();
+            }
+            let mut source = open();
+            let mut cursor = None;
+            let mut titles = std::collections::BTreeSet::new();
+            let mut resumed = false;
+            loop {
+                let HistoryResponse::List {
+                    threads,
+                    next_cursor,
+                } = source
+                    .request(HistoryRequest::List {
+                        archived: false,
+                        cursor,
+                    })
+                    .await
+                    .unwrap()
+                else {
+                    panic!("Expected active inventory");
+                };
+                for thread in threads {
+                    if thread.title == "Native 3" {
+                        assert!(!thread.version_reliable);
+                        let HistoryResponse::Read { complete, gaps, .. } = source
+                            .request(HistoryRequest::Read {
+                                thread_id: thread.id,
+                                cursor: None,
+                            })
+                            .await
+                            .unwrap()
+                        else {
+                            panic!("Expected missing source coverage")
+                        };
+                        assert!(!complete);
+                        assert!(
+                            gaps.iter()
+                                .any(|gap| matches!(gap.code, HistoryGapCode::Missing))
+                        );
+                    }
+                    assert!(
+                        titles.insert(thread.title),
+                        "Every native chat must be listed once"
+                    );
+                }
+                if next_cursor.is_none() {
+                    break;
+                }
+                if titles.len() > 1 && !resumed {
+                    source = open();
+                    resumed = true;
+                }
+                cursor = next_cursor;
+            }
+            assert_eq!(
+                titles,
+                (1..=29)
+                    .filter(|i| !old_api || i % 2 != 0)
+                    .map(|i| format!("Native {i}"))
+                    .collect()
+            );
+            assert_eq!(resumed, !old_api);
+        }
     }
 
     fn provider_fixture(items: Vec<Value>) -> Value {

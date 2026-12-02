@@ -31,6 +31,11 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
   switch (request.method) {
     case 'initialize':
       return send(request.id, { codexHome: dir });
+    case 'config/read':
+      return send(request.id, { config: { sqlite_home: data.sqliteHome || dir } });
+    case 'accountSession/list':
+      if (data.oldAccountsApi) return fail(request.id, -32600, 'Invalid request: unknown variant `accountSession/list`');
+      return send(request.id, { sessions: data.sessions || [] });
     case 'thread/list': {
       if (params.sourceKinds.length !== 10 ||
           !params.sourceKinds.includes('subAgentThreadSpawn') ||
@@ -38,13 +43,17 @@ readline.createInterface({ input: process.stdin }).on('line', line => {
           !Array.isArray(params.modelProviders) || params.modelProviders.length !== 0) {
         return fail(request.id, -32602, 'incomplete enumeration');
       }
+      const threads = data.threads.filter(thread =>
+        !thread.unlisted &&
+        (thread.archived === undefined || thread.archived === params.archived) &&
+        (params.includedThreadIds === undefined || params.includedThreadIds.includes(thread.id)));
       const start = data.paginateThreads ? Number(params.cursor || 0) : 0;
       const end = data.paginateThreads
-        ? Math.min(start + params.limit, data.threads.length)
-        : data.threads.length;
+        ? Math.min(start + params.limit, threads.length)
+        : threads.length;
       const done = () => send(request.id, {
-        data: data.threads.slice(start, end),
-        nextCursor: end < data.threads.length ? String(end) : null,
+        data: threads.slice(start, end),
+        nextCursor: end < threads.length ? String(end) : null,
       });
       if (fs.existsSync(path.join(dir, 'block'))) setTimeout(done, 2000);
       else done();
