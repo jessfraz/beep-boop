@@ -193,10 +193,11 @@ search and checking original text, provenance and deletion.
 
 ## Durable task and source state
 
-Task-history traversal yields to transport and timers before each bounded page.
-Exhaustive searches and history reads retain their full results while unrelated
-requests can proceed. The bridge regression checks response ordering against
-real retained Pi history, without replacing storage or the runtime.
+The coordinator reads task records in pages so other requests can finish
+during a scan. The bridge test stores 10,000 entries per task, finds the
+oldest entry with `tasks search`, and checks that a concurrent status request
+finishes before the scan. Native Codex chat search uses the index described
+above.
 
 Tasks and source events use keyed Pi documents. Small control records retain
 source cursors and triage ownership; indexed references locate task owners and
