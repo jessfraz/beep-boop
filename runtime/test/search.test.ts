@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -232,6 +232,97 @@ test("the old text generation is refreshed even when native conversation waterma
     assert.deepEqual(index.checkpoint("old-preview"), { watermark: "same-tail", dirty: false });
     const result = await index.search("Concise", embed);
     assert.equal(result.candidates[0]?.matches[0]?.text, "Concise current title");
+  } finally { await index.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("reconciliation publishes new and interrupted Codex chats before refreshing published chats", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-search-priority-"));
+  const index = new SearchIndex(join(directory, "search.sqlite"));
+  let started = () => {}, release = () => {};
+  const refreshing = new Promise<void>(resolve => { started = resolve; });
+  const resume = new Promise<void>(resolve => { release = resolve; });
+  let indexing: Promise<void> | undefined;
+  try {
+    await index.upsert("slow", "published", records([record("prior", "Priorwatermark")]), embed);
+    await index.upsert("published-empty", "empty", records([]), embed);
+    await index.markDirty("published-empty");
+    await index.upsert("unchanged", "stable", records([]), embed);
+    async function* interrupted(): AsyncGenerator<SearchRecord> { throw new Error("import interrupted"); }
+    await assert.rejects(index.upsert("interrupted", "first", interrupted(), embed), /import interrupted/);
+    const owners = ["slow", "published-empty", "unchanged", "new", "interrupted", "new-empty"];
+    const work = owners.map(conversation_id => ({ conversation_id,
+      watermark: conversation_id === "unchanged" ? "stable" : conversation_id.endsWith("empty") ? "empty" : "current" }));
+    const visited: string[] = [];
+    async function* originals(id: string): AsyncGenerator<SearchRecord> {
+      visited.push(id);
+      if (id === "slow") { started(); await resume; }
+      if (!id.endsWith("empty")) yield record("original", "Currentwatermark " + id);
+    }
+    indexing = index.reconcile(inventory(work), originals, embed);
+    await Promise.race([refreshing, indexing.then(() => assert.fail("Expected the published chat to refresh"))]);
+    const matches = await index.search("Currentwatermark", undefined, [], 8, "keyword");
+    assert.deepEqual(matches.candidates.map(candidate => candidate.conversation_id).sort(), ["interrupted", "new"]);
+    assert.equal((await index.search("Priorwatermark", undefined, [], 8, "keyword")).candidates[0]?.conversation_id, "slow");
+    assert.deepEqual(index.checkpoint("new-empty"), { watermark: "empty", dirty: false });
+    assert.deepEqual(index.checkpoint("published-empty"), { watermark: "empty", dirty: true });
+    release(); await indexing;
+    assert.deepEqual(visited, ["new", "interrupted", "new-empty", "slow", "published-empty"]);
+    assert.deepEqual(index.checkpoint("published-empty"), { watermark: "empty", dirty: false });
+    assert.deepEqual(index.checkpoint("slow"), { watermark: "current", dirty: false });
+    assert.equal((await index.search("Priorwatermark", undefined, [], 8, "keyword")).candidates.length, 0);
+  } finally {
+    release(); await indexing?.catch(() => {}); await index.close();
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("the same reconciliation refreshes owners marked dirty during first publication and refresh", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-search-invalidation-"));
+  const index = new SearchIndex(join(directory, "search.sqlite"));
+  try {
+    const published = ["during-publication", "during-refresh", "stable"];
+    for (const id of published) await index.upsert(id, "same", records([record("old", "Oldmarker")]), embed);
+    async function* originals(id: string): AsyncGenerator<SearchRecord> {
+      if (id === "new") await index.markDirty("during-publication");
+      if (id === "during-publication") await index.markDirty("during-refresh");
+      yield record(id, "Currentmarker");
+    }
+    await index.reconcile(inventory(["new", ...published].map(conversation_id => ({ conversation_id, watermark: "same" }))), originals, embed);
+    const matches = await index.search("Currentmarker", undefined, [], 8, "keyword");
+    assert.deepEqual(matches.candidates.map(candidate => candidate.conversation_id).sort(), ["during-publication", "during-refresh", "new"]);
+    assert.deepEqual((await index.search("Oldmarker", undefined, [], 8, "keyword")).candidates.map(row => row.conversation_id), ["stable"]);
+  } finally { await index.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("missing first-publication evidence stays retryable while other Codex chats become searchable", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-search-cold-"));
+  const index = new SearchIndex(join(directory, "search.sqlite")), path = join(directory, "cold-evidence");
+  try {
+    await index.upsert("published", "prior", records([record("old", "Oldmarker")]), embed);
+    const owners = ["published", "missing", "new"].map(conversation_id => ({ conversation_id, watermark: "current" }));
+    async function* originals(id: string): AsyncGenerator<SearchRecord> {
+      yield record(id, id === "missing" ? await readFile(path, "utf8") : "Currentmarker");
+    }
+    await assert.rejects(index.reconcile(inventory(owners), originals, embed), { code: "ENOENT" });
+    assert.deepEqual(index.checkpoint("missing"), { watermark: "", dirty: true });
+    assert.deepEqual((await index.search("Currentmarker", undefined, [], 8, "keyword")).candidates.map(row => row.conversation_id).sort(), ["new", "published"]);
+    await writeFile(path, "Recoveredmarker");
+    await index.reconcile(inventory(owners), originals, embed);
+    assert.equal((await index.search("Recoveredmarker", undefined, [], 8, "keyword")).candidates[0]?.conversation_id, "missing");
+  } finally { await index.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("cancellation and missing embedding resources immediately stop first publication", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-search-stop-"));
+  const index = new SearchIndex(join(directory, "search.sqlite"));
+  try {
+    const owners = ["first", "later"].map(conversation_id => ({ conversation_id, watermark: "current" }));
+    const aborted = new DOMException("stopped", "AbortError");
+    async function* interrupted(): AsyncGenerator<SearchRecord> { throw aborted; }
+    await assert.rejects(index.reconcile(inventory(owners), interrupted, embed), error => error === aborted);
+    const unavailable: Embed = async () => { await readFile(join(directory, "missing-model")); throw new Error("unexpected model"); };
+    await assert.rejects(index.reconcile(inventory(owners), id => records([record(id, id)]), unavailable), { code: "ENOENT" });
+    assert.equal(index.checkpoint("later"), undefined);
   } finally { await index.close(); await rm(directory, { recursive: true, force: true }); }
 });
 

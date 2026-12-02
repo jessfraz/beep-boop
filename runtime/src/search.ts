@@ -21,6 +21,18 @@ export type Embed = (texts: string[], purpose: EmbeddingPurpose) => Promise<Embe
 type Row = Record<string, SQLOutputValue>;
 type Chunk = Omit<SearchRecord, "source_refs"> & { part: number; hash: string; source_set: string };
 type RankedChunk = { id: number; value: number };
+class MissingSearchSource extends Error {
+  constructor(readonly original: Error) { super(original.message, { cause: original }); }
+}
+
+async function* firstPublicationRecords(id: string, records: (id: string) => AsyncIterable<SearchRecord>): AsyncIterable<SearchRecord> {
+  try { yield* records(id); }
+  catch (error) {
+    if (error instanceof Error && "code" in error && error.code === "ENOENT") throw new MissingSearchSource(error);
+    throw error;
+  }
+}
+
 const CHUNKER = "message-utf8-2048-overlap-256-v4";
 const SOURCE_PROJECTION = "codex-source-revisions-v5";
 const BATCH = 16;
@@ -343,12 +355,46 @@ export class SearchIndex {
     const unchecked = this.needsScopeCheck();
     const retained = new Map<string, string>();
     for await (const item of inventory) retained.set(item.conversation_id, item.watermark);
-    const stale = this.db.prepare("SELECT id FROM conversations").all().map(row => string(row, "id")).filter(id => !retained.has(id));
-    for (let offset = 0; offset < stale.length; offset += 64) await this.removeOwners(stale.slice(offset, offset + 64));
-    for (const [id, watermark] of retained) {
-      const checkpoint = this.checkpoint(id);
-      if (unchecked || checkpoint?.watermark !== watermark || checkpoint.dirty) await this.upsert(id, watermark, records(id), embed);
+    const stale: string[] = [], published = new Set<string>(), clean = new Map<string, string>();
+    for (const row of this.db.prepare("SELECT id,watermark,dirty FROM conversations").iterate()) {
+      const id = string(row, "id"), watermark = string(row, "watermark");
+      if (!retained.has(id)) stale.push(id);
+      else {
+        if (watermark !== "") published.add(id);
+        if (number(row, "dirty") === 0) clean.set(id, watermark);
+      }
     }
+    for (let offset = 0; offset < stale.length; offset += 64) await this.removeOwners(stale.slice(offset, offset + 64));
+    // Interrupted staging leaves the first watermark empty. A completed
+    // metadata-only chat has a published watermark even when it has no chunks.
+    const fresh: string[] = [], refresh: string[] = [];
+    for (const id of retained.keys()) (published.has(id) ? refresh : fresh).push(id);
+    const ordered = fresh.concat(refresh);
+    const checkpoints = this.db.prepare("SELECT c.id,c.watermark FROM json_each(?) ids JOIN conversations c ON c.id=ids.value WHERE c.dirty=0");
+    let verifiedThrough = stale.length === 0 ? ordered.length : 0, readAhead = 64;
+    const missingSources: Error[] = [];
+    for (let offset = 0; offset < ordered.length;) {
+      // An awaited write can invalidate any later checkpoint. Read clean runs
+      // together and check one owner first when consecutive owners need work.
+      if (!unchecked && offset === verifiedThrough) {
+        const batch = ordered.slice(offset, offset + readAhead); clean.clear();
+        for (const row of checkpoints.all(JSON.stringify(batch))) clean.set(string(row, "id"), string(row, "watermark"));
+        verifiedThrough = offset + batch.length; readAhead = 64;
+      }
+      const id = ordered[offset++]!, watermark = retained.get(id)!;
+      if (!unchecked && clean.get(id) === watermark) continue;
+      try {
+        await this.upsert(id, watermark, published.has(id) ? records(id) : firstPublicationRecords(id, records), embed);
+      } catch (error) {
+        if (!(error instanceof MissingSearchSource)) throw error;
+        // Keep its dirty reservation for a later retry. Other owners can still
+        // publish without this cold original or exposing its incomplete staging.
+        missingSources.push(error.original);
+      }
+      verifiedThrough = offset; readAhead = 1;
+    }
+    if (missingSources.length === 1) throw missingSources[0];
+    if (missingSources.length > 1) throw new AggregateError(missingSources, `Missing source evidence for ${missingSources.length} Codex chats: ${missingSources[0]!.message}`);
     if (unchecked) await this.mutate(() => this.publish({ type: "scope", after: null }));
   }
   async rebuild(inventory: AsyncIterable<SearchWatermark>, records: (id: string) => AsyncIterable<SearchRecord>, embed: Embed): Promise<void> {

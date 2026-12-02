@@ -43,10 +43,13 @@ machine and index its messages under the original thread ID. These chats
 stay searchable even when the installed Codex version cannot resume them.
 
 A complete inventory from the retained import ledger controls search index
-membership. Reconciliation removes obsolete search owners and their text,
-vector, and candidate rows. Mixed conversations contribute only entries
-originating in Codex. The coordinator's source evidence, authorization,
-task receipts, and future checks have their own storage and lifecycle.
+membership. Within each inventory, chats awaiting their first publication
+are indexed before chats with a searchable version. The previous version
+stays searchable until the refresh commits. Reconciliation removes obsolete
+search owners and their text, vector, and candidate rows. Mixed conversations
+contribute only entries originating in Codex. The coordinator's source
+evidence, authorization, task receipts, and future checks have their own
+storage and lifecycle.
 
 The importer reuses completed item versions, resumes paginated reads, and
 verifies retained checkpoints. A missing attachment is reported separately
