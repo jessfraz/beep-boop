@@ -61,7 +61,7 @@ scheduler uses the task state and due checks independently of those pins.
 ## Delivery
 
 Work and its result appear in the owning Codex chat. A finding that needs
-attention without a task goes into **Beep Boop Inbox** on the coordinator’s
+attention without more work goes into **Beep Boop Inbox** on the coordinator’s
 Codex host. Its normal turn quotes the notice and asks Codex to acknowledge it.
 Beep Boop keeps the original notice, a cursor, and the native delivery receipt.
 The first startup starts at the current journal position. A restart or offline

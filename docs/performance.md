@@ -247,3 +247,16 @@ verify bounded materialization and persistence, not machine-specific timings.
 Migration cost depends on record count as well as retained bytes. Qualify a
 consistent snapshot before activation and allow a maintenance window for the
 first open. Later starts read only the completion markers.
+
+## Codex index reconciliation
+
+The importer enumerates retained native owners from the ledger’s indexed
+document family. On a synthetic SQLite database with 46,000 conversation
+owners and 3,000 native import records, that inventory took about 1 ms. The
+previous full conversation scan with per-owner lookups took about 32 ms.
+
+A separate sqlite-vec cleanup fixture started with 3,000 indexed owners and
+retained 40. Deleting in batches of 64 took 39 ms, compared with 1,036 ms
+one owner at a time. Both runs kept the same 40 owners and vectors. These
+timings measure local migration work. Live search latency also includes host
+transport, concurrent ingestion and, for semantic queries, model inference.
