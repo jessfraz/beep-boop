@@ -88,6 +88,8 @@ stream_max_retries = 0
         let id = client.create_thread(root.path()).await.unwrap();
         let send = client.start_turn(&id, "receipt-1", "synthetic input", None, None).await.unwrap();
         let Dispatch::Accepted { turn_id } = send else { panic!("native dispatch failed"); };
+        assert!(matches!(client.start_turn(&id, "never-dispatched", "another input", None, None).await.unwrap(), Dispatch::Busy),
+            "a new input must remain retryable while the first receipt is publishing");
         let mut observer = connect(&socket, &runtime).await;
         loop {
             if observer.find_turn(&id, "receipt-1").await.unwrap().is_some() { break; }
@@ -113,6 +115,7 @@ stream_max_retries = 0
         }
         let threads = observer.list_threads(false, None).await.unwrap();
         assert!(threads.threads.iter().any(|thread| thread.id == id));
+        assert_eq!(observer.find_turn(&id, "never-dispatched").await.unwrap(), None);
         drop(observer);
         daemon.kill().await.unwrap();
         let mut new_daemon = launch(&socket);

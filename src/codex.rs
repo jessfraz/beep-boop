@@ -47,6 +47,12 @@ pub enum Dispatch {
     Uncertain,
 }
 
+enum InputReceipt {
+    Found(String),
+    Missing,
+    Publishing,
+}
+
 pub enum TurnState {
     Running,
     WriterBusy,
@@ -420,8 +426,10 @@ impl Codex {
         }
         // The coordinator calls find_turn on uncertain delivery. Also check at
         // the native boundary so a repeated confirmed request is idempotent.
-        if let Some(turn_id) = self.find_turn(thread_id, input_id).await? {
-            return Ok(Dispatch::Accepted { turn_id });
+        match self.input_receipt(thread_id, input_id).await? {
+            InputReceipt::Found(turn_id) => return Ok(Dispatch::Accepted { turn_id }),
+            InputReceipt::Publishing => return Ok(Dispatch::Busy),
+            InputReceipt::Missing => {}
         }
         // Paging history can take time. A human may have started a turn in
         // another client since the first observation.
@@ -493,6 +501,23 @@ impl Codex {
     }
 
     pub async fn find_turn(&mut self, thread_id: &str, input_id: &str) -> Result<Option<String>> {
+        match self.input_receipt(thread_id, input_id).await? {
+            InputReceipt::Found(turn_id) => return Ok(Some(turn_id)),
+            InputReceipt::Missing => return Ok(None),
+            InputReceipt::Publishing => {}
+        }
+        // A negative read during first-turn publication cannot settle an
+        // uncertain write. Wait for positive evidence of its client ID.
+        for wait_ms in [50, 100, 250, 500, 1000] {
+            tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+            if let InputReceipt::Found(turn_id) = self.input_receipt(thread_id, input_id).await? {
+                return Ok(Some(turn_id));
+            }
+        }
+        bail!("Codex was publishing thread {thread_id}; the input receipt remains unconfirmed")
+    }
+
+    async fn input_receipt(&mut self, thread_id: &str, input_id: &str) -> Result<InputReceipt> {
         ensure!(!input_id.is_empty(), "A Codex input ID is required");
         let mut cursor = None;
         loop {
@@ -502,9 +527,8 @@ impl Codex {
                     if cursor.is_none()
                         && rpc_error(&error, -32601, "thread/items/list is not supported yet") =>
                 {
-                    // An in-memory thread without a rollout returns the same
-                    // items/list error as an incompatible server. The turns API
-                    // distinguishes the former before we permit the first input.
+                    // Older daemons temporarily report both history methods
+                    // as unsupported while publishing an accepted first turn.
                     let turns: Result<Page<Turn>> = self
                         .rpc(
                             "thread/turns/list",
@@ -517,12 +541,15 @@ impl Codex {
                             },
                         )
                         .await;
-                    match turns {
-                        Err(error) if unmaterialized(&error, thread_id) => {
-                            return Ok(None);
+                    if let Err(error) = turns {
+                        if unmaterialized(&error, thread_id) {
+                            return Ok(InputReceipt::Missing);
                         }
-                        _ => return Err(error),
+                        if !turns_unavailable(&error) {
+                            return Err(error);
+                        }
                     }
+                    return Ok(InputReceipt::Publishing);
                 }
                 Err(error) => return Err(error),
             };
@@ -530,12 +557,12 @@ impl Codex {
                 if matches!(row.item, Item::UserMessage { client_id: Some(ref id) } if id == input_id)
                 {
                     ensure!(!row.turn_id.is_empty(), "Codex returned an empty turn ID");
-                    return Ok(Some(row.turn_id));
+                    return Ok(InputReceipt::Found(row.turn_id));
                 }
             }
             cursor = continuation(cursor.as_deref(), page.next_cursor)?;
             if cursor.is_none() {
-                return Ok(None);
+                return Ok(InputReceipt::Missing);
             }
         }
     }
@@ -601,10 +628,15 @@ impl Codex {
                 .await;
             let page = match response {
                 Ok(page) => page,
-                Err(error) if cursor.is_none() && unmaterialized(&error, thread_id) => Page {
-                    data: Vec::new(),
-                    next_cursor: None,
-                },
+                Err(error)
+                    if cursor.is_none()
+                        && (unmaterialized(&error, thread_id) || turns_unavailable(&error)) =>
+                {
+                    Page {
+                        data: Vec::new(),
+                        next_cursor: None,
+                    }
+                }
                 Err(error) => return Err(error),
             };
             if let Some((index, turn)) = page
@@ -727,6 +759,10 @@ fn active_writer(error: &anyhow::Error, thread_id: &str) -> bool {
         -32600,
         &format!("thread {thread_id} already has an active writer"),
     )
+}
+
+fn turns_unavailable(error: &anyhow::Error) -> bool {
+    rpc_error(error, -32601, "list_turns is not supported yet")
 }
 
 fn rpc_error(error: &anyhow::Error, code: i64, message: &str) -> bool {
