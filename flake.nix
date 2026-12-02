@@ -78,7 +78,7 @@
         cargoLock.lockFile = ./Cargo.lock;
         cargoBuildFlags = ["--bin" "beep-boop"];
         nativeBuildInputs = [pkgs.makeWrapper];
-        nativeCheckInputs = [pkgs.nodejs_26 pkgs.git pkgs.lsof];
+        nativeCheckInputs = [pkgs.nodejs_26 pkgs.codex pkgs.git pkgs.lsof];
         AGENT_RUNTIME_PATH = "${runtime}/lib/beep-boop-runtime/dist/src/bridge.js";
         AGENT_SQLITE_VEC = "${pkgs.sqlite-vec}/lib/vec0${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
         preCheck = ''
@@ -112,7 +112,7 @@
     devShells = eachSystem (system: let
       pkgs = import nixpkgs {inherit system;};
       tools = {
-        packages = with pkgs; [cargo rustc rustfmt clippy nodejs_26 pkg-config git lsof actionlint unzip];
+        packages = with pkgs; [cargo rustc rustfmt clippy codex nodejs_26 pkg-config git lsof actionlint unzip];
         AGENT_SQLITE_VEC = "${pkgs.sqlite-vec}/lib/vec0${pkgs.stdenv.hostPlatform.extensions.sharedLibrary}";
       };
     in {
@@ -121,10 +121,7 @@
           AGENT_LLAMA_SERVER = "${self.packages.${system}.embeddingRuntime}/bin/llama-server";
           AGENT_EMBEDDING_MODEL = self.packages.${system}.embeddingModel;
         });
-      ci = pkgs.mkShell (tools
-        // {
-          packages = tools.packages ++ [pkgs.codex];
-        });
+      ci = pkgs.mkShell tools;
     });
   };
 }

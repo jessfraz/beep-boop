@@ -11,6 +11,8 @@ export type SearchMutation =
   | { type: "stage"; conversation_id: string; run: string; chunks: StagedChunk[]; sources: SourceSet[] }
   | { type: "publish"; conversation_id: string; run: string; watermark: string; revision: number; gaps: string[]; vectors: boolean }
   | { type: "delete"; ids: string[]; vectors: boolean }
+  | { type: "trim"; conversation_id: string; entries: string[]; vectors: boolean }
+  | { type: "scope"; after: string | null }
   | { type: "reset" };
 
 /** A complete generation is visible only after its single transaction commits. */
@@ -41,14 +43,23 @@ export function mutatePublished(database: DatabaseSync, mutation: SearchMutation
         if (written.changes !== 1) throw new Error("Search source repeated an entry part");
       }
     } else if (mutation.type === "reset") {
-      database.exec("DELETE FROM conversations; DROP TABLE IF EXISTS chunk_vectors; DROP TABLE IF EXISTS chunk_candidates; DELETE FROM metadata WHERE key IN ('space','binary_candidates_v1')");
+      database.exec("DELETE FROM conversations; DROP TABLE IF EXISTS chunk_vectors; DROP TABLE IF EXISTS chunk_candidates; DELETE FROM metadata WHERE key IN ('space','binary_candidates_v1','codex_scope_pending','codex_scope_after')");
       collectSourceSets(database);
-    } else if (mutation.type === "delete") {
-      const placeholders = mutation.ids.map(() => "?").join(",");
-      const chunks = "SELECT id FROM chunks WHERE conversation_id IN (" + placeholders + ")";
-      if (hasCandidates(database)) deleteCandidates(database, database.prepare(chunks).iterate(...mutation.ids));
-      if (mutation.vectors) database.prepare("DELETE FROM chunk_vectors WHERE rowid IN (" + chunks + ")").run(...mutation.ids);
-      database.prepare("DELETE FROM conversations WHERE id IN (" + placeholders + ")").run(...mutation.ids);
+    } else if (mutation.type === "scope") {
+      if (mutation.after === null) database.exec("DELETE FROM metadata WHERE key IN ('codex_scope_pending','codex_scope_after')");
+      else database.prepare("INSERT OR REPLACE INTO metadata VALUES('codex_scope_after',?)").run(mutation.after);
+    } else if (mutation.type === "delete" || mutation.type === "trim") {
+      const values = mutation.type === "delete" ? mutation.ids : mutation.entries;
+      const placeholders = values.map(() => "?").join(",");
+      const where = mutation.type === "delete" ? "conversation_id IN (" + placeholders + ")" : "conversation_id=? AND entry_id IN (" + placeholders + ")";
+      const parameters = mutation.type === "delete" ? values : [mutation.conversation_id, ...values];
+      const chunks = "SELECT id FROM chunks WHERE " + where;
+      if (hasCandidates(database)) deleteCandidates(database, database.prepare(chunks).iterate(...parameters));
+      if (mutation.vectors) database.prepare("DELETE FROM chunk_vectors WHERE rowid IN (" + chunks + ")").run(...parameters);
+      if (mutation.type === "trim") {
+        database.prepare("DELETE FROM chunks WHERE " + where).run(...parameters);
+        database.prepare("DELETE FROM staging WHERE " + where).run(...parameters);
+      } else database.prepare("DELETE FROM conversations WHERE id IN (" + placeholders + ")").run(...values);
       collectSourceSets(database);
     } else {
       const { conversation_id } = mutation;

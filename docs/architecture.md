@@ -16,8 +16,9 @@ flowchart TB
     host -->|Local app server| codex[Native Codex chat]
     codex -->|Turn ID and terminal result| ledger
     ledger --> review
-    coordinator --> notices[Actionable notices]
+    coordinator -->|Curated FYI| inbox[Native Codex inbox chat]
     codex <--> user[Codex desktop, CLI, or phone]
+    inbox --> user
 ```
 
 ## From source event to result
@@ -59,10 +60,18 @@ scheduler uses the task state and due checks independently of those pins.
 
 ## Delivery
 
-Completed work appears in its native Codex chat. The coordinator also keeps
-curated, notify-only findings in a durable inbox that can be read with
-`beep-boop notices`. An inbox record is independent of a model turn. Source
-admission or a new unread message alone does not generate a user-facing alert.
+Work and its result appear in the owning Codex chat. A finding that needs
+attention without a task goes into **Beep Boop Inbox** on the coordinator’s
+Codex host. Its normal turn quotes the notice and asks Codex to acknowledge it.
+Beep Boop keeps the original notice, a cursor, and the native delivery receipt.
+The first startup starts at the current journal position. A restart or offline
+host retains subsequent notices for delivery. `beep-boop notices` reads the
+journal directly.
+
+Beep Boop starts and continues Codex turns with full filesystem access and
+approval prompts disabled. This applies to work and inbox turns, including
+turns in existing chats. Codex can retain turn settings for subsequent turns
+in that chat. The source workflow defines which actions have been authorized.
 
 ## Administration
 

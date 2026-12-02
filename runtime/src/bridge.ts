@@ -13,6 +13,7 @@ import { ConversationModels, ModelError, modelFailureMessage } from "./models.js
 import { ChatGptAuth } from "./auth.js";
 import { validRequest, validEvent, errorEvent, invalidHostReply, protocolLines } from "./protocol.js";
 import { TaskError, TaskStore, type HostCall } from "./tasks.js";
+import { CodexInbox } from "./codex-inbox.js";
 import { HistoryStore, importedSummary } from "./history.js";
 import { CodexImporter } from "./importer.js";
 import { ConversationCatalog } from "./catalog.js";
@@ -162,12 +163,14 @@ async function openApplication(): Promise<Application> {
   try { return await startup.run("application_recovery", async () => {
   retirePushDispatcher(registry);
   const tasks = new TaskStore(harness, inference);
+  const inbox = new CodexInbox(tasks);
+  await inbox.prepare();
   const progress = new WorkflowProgress(harness, registry, tasks);
   await startup.run("task_migration", () => tasks.prepare());
   const attachments = new AttachmentStore(state); tasks.useAttachments(attachments);
   const environment = new CoordinatorEnvironment(harness); environment.useLiveGuidance(); tasks.useEnvironment(environment);
   const assets = join(state, "history", "assets");
-  const histories = new HistoryStore(harness, assets); tasks.useHistory(histories);
+  const histories = new HistoryStore(harness, assets, storage); tasks.useHistory(histories);
   const catalog = new ConversationCatalog(harness, histories, tasks);
   const importer = new CodexImporter(harness, histories, assets);
   const retrieval = new Retrieval(harness, histories, tasks, join(state, "search.sqlite"));
@@ -271,6 +274,7 @@ async function openApplication(): Promise<Application> {
       if (!backgroundSources) return;
       await reviews.start();
     },
+    deliverNotices: signal => inbox.deliver(signal),
     async collectResources(signal) {
       signal.throwIfAborted();
       const available = await environment.environment();
@@ -678,10 +682,11 @@ async function handle(request: RuntimeRequest): Promise<void> {
         for (const candidate of result.candidates) {
           const record = await application.histories.byConversation(candidate.conversation_id);
           if (record === undefined) continue;
+          const host = await application.histories.nativeHost(record.thread.id);
           matches.push({ conversation_id: record.conversation_id, title: record.thread.title,
             excerpt: candidate.matches.map(match => match.text).join("\n").slice(0, 24000), score: candidate.score,
             entry_ids: [...new Set(candidate.matches.map(match => match.entry_id))],
-            task_id: record.adopted_task_id, imported: importedSummary(record) });
+            task_id: record.adopted_task_id, imported: { ...importedSummary(record), ...(host === undefined ? {} : { host_id: host }) } });
         }
         emit(id, { type: "saved_matches", matches, gaps: result.gaps }); break;
       }

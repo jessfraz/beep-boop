@@ -4,6 +4,8 @@ import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { DatabaseSync } from "node:sqlite";
+import { Retrieval } from "../src/retrieval.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
@@ -41,7 +43,7 @@ async function open(directory: string) {
   const models = createModels(); const faux = fauxProvider({ provider: "openai", models: [{ id: "fixture" }], tokensPerSecond: 1_000_000 }); models.setProvider(faux.provider);
   const registry = createRegistry();
   const session = await Harness.open(storage, { models, registry, identity: { attribution: null } }, BACKGROUND_CONTEXT);
-  const imported = new HistoryStore(session, join(directory, "assets")); const tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(imported);
+  const imported = new HistoryStore(session, join(directory, "assets"), storage); const tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(imported);
   const executions = new Executions(); const tools = createAppTools(tasks, executions);
   registry.install(tools.main); registry.install(tools.worker); registry.install(tools.host);
   return { session, storage, imported, tasks, faux, executions, tools, registry };
@@ -519,4 +521,49 @@ test("reconciliation drops existing Pi search rows and retains only original Cod
     assert.deepEqual(kept.candidates.map(item => item.conversation_id), [mixed.id.toString()]);
     assert.equal((await app.tasks.get(task.id)).id, task.id);
   } finally { await index.close(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("cold Codex-only search scrubs old mixed rows without an embedding host and preserves offline native vectors", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-search-cutover-")), app = await open(directory);
+  const path = join(directory, "search.sqlite");
+  const index = new SearchIndex(path);
+  let retrieval: Retrieval | undefined;
+  try {
+    const batchOne = batch([item("item1", "zirconiumcached")], { complete: false, next_cursor: "offline-host-cursor" });
+    const source = await app.imported.import(batchOne);
+    const chat = await app.tasks.conversation(source.conversation.conversation_id);
+    const adopted = await app.tasks.adopt(chat.id.toString(), { id: randomUUID(), outcome: "Continue the task", evidence: "Original user request", model: fixtureModel });
+    const pi = await chat.commit(tx => tx.appendEntry(chat.id, { kind: "fixture.model", model: [{ role: "user", content: "legacyamethyst", timestamp: 2 }] }), BACKGROUND_CONTEXT);
+    const ordinary = await app.tasks.create({ title: "Old task", outcome: "Ignore its conversation" });
+    const embed: Embed = async texts => ({ space: { id: "local", model_revision: "one", model_digest: "synthetic", dimensions: 3,
+      pooling: "last", normalization: "l2", instruction_version: 1 }, vectors: texts.map(() => [1, 0, 0]) });
+    async function* mixedRows() {
+      for await (const record of app.tasks.records(chat.id.toString())) if (record.entry_id !== pi.id.toString()) yield record;
+      yield { entry_id: pi.id.toString(), ordinal: pi.id, text: "legacyamethyst", source_refs: [] };
+    }
+    async function* ordinaryRows() { yield { entry_id: "prior", ordinal: 1, text: "legacyordinary", source_refs: [] }; }
+    await index.upsert(chat.id.toString(), pi.id.toString(), mixedRows(), embed);
+    await index.upsert(ordinary.conversation_id, "prior", ordinaryRows(), embed);
+    await index.close();
+    const database = new DatabaseSync(path);
+    const ids = () => database.prepare("SELECT id FROM chunks WHERE text LIKE '%zirconiumcached%' ORDER BY id").all();
+    const previous = ids(); assert.ok(previous.length);
+    database.prepare("UPDATE metadata SET value=? WHERE key='source_projection'").run("observed-source-revisions-v2");
+    const first = new Retrieval(app.session, app.imported, app.tasks, path); retrieval = first;
+    const offline = async () => { throw new Error("embedding host is offline"); };
+    const cold = await first.search("legacyamethyst", [], 10, offline, false, "keyword");
+    assert.deepEqual(cold.candidates, []);
+    for (let i = 0; i < 200; i++) {
+      const result = await first.search("zirconiumcached", [], 10, offline, false, "keyword");
+      if (result.candidates.length) break;
+      await new Promise(resolve => setTimeout(resolve, 5));
+    }
+    const kept = await first.search("zirconiumcached", [], 10, offline, false, "keyword");
+    assert.deepEqual(kept.candidates.map(candidate => candidate.conversation_id), [adopted.conversation_id]);
+    assert.deepEqual((await first.search("legacyamethyst OR legacyordinary", [], 10, offline, false, "keyword")).candidates, []);
+    assert.deepEqual(database.prepare("SELECT id FROM conversations WHERE id=?").all(ordinary.conversation_id), []);
+    assert.deepEqual(ids(), previous); database.close();
+    const documents = await app.storage.findDocument({ kind: "agent.history.conversations", scope: { kind: "session" }, key: ordinary.conversation_id }, "current", BACKGROUND_CONTEXT);
+    assert.equal(documents, undefined);
+  } finally { await retrieval?.close(); await index.close(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });

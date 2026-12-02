@@ -20,6 +20,8 @@ Tailscale interface and a private Unix socket. With the coordinator running,
 `beep-boop status` reports its source-review inference account. Use
 `beep-boop login` for the ChatGPT plan sign-in if that is the configured
 review provider. Native worker turns use the owning host's Codex credentials.
+Beep Boop requests full access and disables interactive approval prompts on
+both work and inbox turns.
 
 ## Execution machines
 

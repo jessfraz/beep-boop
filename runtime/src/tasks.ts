@@ -376,7 +376,11 @@ export class TaskStore {
   async recordCodexIn(tx: Tx, id: string, inputId: string, entryId: EntryId, summary: string, state: TaskState, failed: boolean): Promise<void> {
     await this.updateIn(tx, id, async task => {
       if (task.pending[0]?.id !== inputId) throw new TaskError("Codex completion does not own the current input");
-      task.pending.shift(); task.summary = summary;
+      const input = task.pending.shift();
+      // A native inbox receipt completes delivery. Feeding its acknowledgement
+      // back into source triage could publish the very same notice again.
+      if (input?.notice_entry !== undefined) return;
+      task.summary = summary;
       task.state = task.pending.length || state.state === "resolved" && !this.canResolve(task) ? { state: "open" } : state;
       await this.monitor?.trackIn(tx, task, true);
       await this.outcomes?.recordIn(tx, this.outcome(task, task.conversation_id, entryId.toString(), null,

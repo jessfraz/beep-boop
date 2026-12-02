@@ -4,7 +4,7 @@ import { isAbsolute, relative, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDocFamily, defineEntry, type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type Tx } from "@earendil-works/pi-durable";
+import { defineDocFamily, defineEntry, type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type Storage, type Tx } from "@earendil-works/pi-durable";
 import type { HistoryGap } from "./generated/HistoryGap.js";
 import type { HistoryAssetRef } from "./generated/HistoryAssetRef.js";
 import type { HistoryImportBatch } from "./generated/HistoryImportBatch.js";
@@ -89,6 +89,7 @@ function body(data: JsonValue): string {
   }
   return text.join("\n");
 }
+function conversationIdentity(value: unknown): value is ConversationId { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
 function entryIdentity(value: unknown): value is EntryId { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
 export function importedText(entry: EntryRecord): string | undefined {
   if (ImportedItemEntry.is(entry)) return entry.data.item.text;
@@ -99,7 +100,7 @@ export function importedText(entry: EntryRecord): string | undefined {
 /** Native data entries are the item/version ledger; no submissions or executions. */
 export class HistoryStore {
   private cached: { thread_id: string; cache: Cache } | undefined;
-  constructor(readonly session: Harness, private readonly assetRoot?: string) {}
+  constructor(readonly session: Harness, private readonly assetRoot?: string, private readonly storage?: Pick<Storage, "scanDocuments">) {}
   async get(threadId: string): Promise<ImportedConversation | undefined> {
     const state = await this.session.snapshot(Threads, identity(threadId), BACKGROUND_CONTEXT);
     return state?.record === null || state?.record === undefined ? undefined : detached(state.record);
@@ -457,24 +458,72 @@ export class HistoryStore {
     const state = await this.session.snapshot(Threads, identity(link.thread_id), BACKGROUND_CONTEXT);
     return state?.evidence ?? "";
   }
+  private async inventoryOwner(thread: Readonly<ThreadState>) {
+    if (thread.native_id === null || !thread.record) throw new HistoryError("The retained Codex owner is incomplete");
+    const adopted = thread.record.adopted_task_id !== null;
+    // Adopted imports also journal Beep Boop source-link corrections. Keep
+    // those discoverable after a restart even if the native chat never changes.
+    const tail = adopted ? (await this.session.commit(tx =>
+      tx.scanEntries({ conversationId: thread.native_id!, order: "descending" }, 1), BACKGROUND_CONTEXT)).items[0]?.id : thread.watermark;
+    return { conversation_id: thread.native_id.toString(), watermark: tail?.toString() ?? "empty" };
+  }
   async *inventory(): AsyncIterable<{ conversation_id: string; watermark: string }> {
     let cursor: Cursor | undefined;
     do {
-      const page = await this.session.commit(async tx => {
-        const conversations = await tx.scanConversations({}, 100, cursor);
-        const items: { conversation_id: string; watermark: string }[] = [];
-        for (const record of conversations.items) {
-          const id = record.id.toString();
-          const source = await tx.doc(Reverse, id, null);
-          if (source.thread_id === null) continue;
-          const retained = await tx.doc(Threads, identity(source.thread_id), null);
-          if (retained.native_id !== record.id || retained.record?.source !== "codex") throw new HistoryError("Codex inventory link is incomplete");
-          items.push({ conversation_id: id, watermark: retained.watermark?.toString() ?? "empty" });
+      if (this.storage) {
+        // The import's thread documents are indexed by scope and kind.
+        // Never acquire a missing reverse document for an ordinary Pi chat.
+        const page = await this.storage.scanDocuments({ scope: { kind: "session" }, kind: Threads.definition.kind, at: "current" }, 128, cursor, BACKGROUND_CONTEXT);
+        for (const document of page.items) {
+          if (document.key === undefined) throw new HistoryError("Codex import ledger has no family key");
+          const thread = await this.session.snapshot(Threads, document.key, BACKGROUND_CONTEXT);
+          if (thread?.native_id == null && thread?.record == null) continue;
+          if (!thread?.native_id || thread.record?.source !== "codex" || thread.record.conversation_id !== thread.native_id.toString()) {
+            throw new HistoryError("Codex import ledger has inconsistent ownership");
+          }
+          yield await this.inventoryOwner(thread);
         }
-        return { items, next: conversations.next };
-      }, BACKGROUND_CONTEXT);
-      yield* page.items;
-      cursor = page.next;
+        cursor = page.next;
+      } else {
+        const page = await this.session.commit(tx => tx.scanConversations({}, 128, cursor), BACKGROUND_CONTEXT);
+        for (const record of page.items) {
+          const source = await this.session.snapshot(Reverse, record.id.toString(), BACKGROUND_CONTEXT);
+          if (!source?.thread_id) continue;
+          const thread = await this.session.snapshot(Threads, identity(source.thread_id), BACKGROUND_CONTEXT);
+          if (thread?.native_id !== record.id || thread.record?.source !== "codex") throw new HistoryError("Codex inventory link is incomplete");
+          yield await this.inventoryOwner(thread);
+        }
+        cursor = page.next;
+      }
     } while (cursor !== undefined);
+  }
+
+  /** Read provenance for legacy indexed rows without rebuilding their text or vectors. */
+  async importedEntries(id: string, entries: string[]): Promise<string[]> {
+    const pending = new Set<EntryId>();
+    for (const value of entries) {
+      const key: unknown = Number(value);
+      if (entryIdentity(key) && String(key) === value) pending.add(key);
+    }
+    if (!pending.size) return [];
+    const owner: unknown = Number(id);
+    if (!conversationIdentity(owner) || String(owner) !== id) throw new HistoryError("Invalid retained Codex conversation ID");
+    return this.session.commit(async tx => {
+      const valid: string[] = [];
+      const accept = (entry: EntryRecord) => {
+        if (pending.delete(entry.id) && entry.conversationId === owner && (ImportedItemEntry.is(entry) || ImportedThreadEntry.is(entry))) {
+          valid.push(entry.id.toString());
+        }
+      };
+      const ids = [...pending].sort((a, b) => a - b), first = ids[0]!, last = ids[ids.length - 1]!;
+      // Adjacent published chunks usually belong to adjacent ledger entries.
+      // One indexed range read avoids a storage round trip per chat message.
+      const page = await tx.scanEntries({ conversationId: owner, minEntryId: first, maxEntryId: last }, ids.length);
+      for (const entry of page.items) accept(entry);
+      if (page.next !== undefined) for (const key of pending) {
+        const entry = await tx.entry(key); if (entry !== undefined) accept(entry);
+      }
+      return valid;
+    }, BACKGROUND_CONTEXT);
   }
 }

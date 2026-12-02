@@ -66,8 +66,30 @@ struct Capabilities {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Approval {
+    Never,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub(super) enum Sandbox {
+    DangerFullAccess,
+}
+
+#[derive(Serialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(super) enum SandboxPolicy {
+    DangerFullAccess,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct StartThread<'a> {
+    pub approval_policy: Approval,
+    pub sandbox: Sandbox,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub developer_instructions: Option<&'a str>,
     pub cwd: &'a Path,
     pub ephemeral: bool,
     pub history_mode: &'static str,
@@ -80,7 +102,15 @@ pub(super) struct ThreadId<'a> {
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub(super) struct ThreadName<'a> {
+    pub thread_id: &'a str,
+    pub name: &'a str,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub(super) struct Resume<'a> {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub developer_instructions: Option<&'a str>,
     pub thread_id: &'a str,
     pub exclude_turns: bool,
 }
@@ -123,6 +153,8 @@ pub(super) enum ThreadStatus {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(super) struct StartTurn<'a> {
+    pub approval_policy: Approval,
+    pub sandbox_policy: SandboxPolicy,
     pub thread_id: &'a str,
     pub client_user_message_id: &'a str,
     pub input: [Input<'a>; 1],

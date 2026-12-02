@@ -1107,6 +1107,7 @@
       "enum": [
         "sources",
         "source_triage",
+        "notices",
         "resources",
         "history"
       ]
@@ -1208,6 +1209,46 @@
             "type",
             "thread_id",
             "turn_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "cwd": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "create_inbox"
+            }
+          },
+          "required": [
+            "type",
+            "cwd"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "input_id": {
+              "type": "string"
+            },
+            "text": {
+              "type": "string"
+            },
+            "thread_id": {
+              "type": "string"
+            },
+            "type": {
+              "type": "string",
+              "const": "post_notice"
+            }
+          },
+          "required": [
+            "type",
+            "thread_id",
+            "input_id",
+            "text"
           ]
         },
         {
@@ -6585,6 +6626,13 @@
             {
               "type": "null"
             }
+          ]
+        },
+        "notice_entry": {
+          "description": "Root journal entry admitted for delivery to the native inbox.",
+          "type": [
+            "string",
+            "null"
           ]
         },
         "origin": {

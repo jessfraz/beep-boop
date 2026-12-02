@@ -189,6 +189,7 @@ fn background_status(status: &BackgroundStatus) -> String {
                 BuiltinTrigger::Sources => "Source refresh".into(),
                 BuiltinTrigger::SourceTriage => "Source review".into(),
                 BuiltinTrigger::Resources => "Worktree cleanup".into(),
+                BuiltinTrigger::Notices => "Codex inbox".into(),
                 BuiltinTrigger::History => "History index".into(),
             },
             BackgroundTriggerKey::Job {

@@ -65,7 +65,7 @@ Slack work expires at 24 hours, or at 15 minutes when the account has over 5,000
 pending records. Within a thread, ordinary records at least 60 seconds old may
 coalesce into the newest pending record. DMs, mentions, unknown/private evidence,
 claimed or task-linked work, and recognized work URLs are excluded. GitHub's
-policy is unchanged. See [the architecture](architecture.md#sources-and-follow-through)
+policy is unchanged. See [the architecture](architecture.md#from-source-event-to-result)
 for attention enrichment and legacy protection rules.
 
 New review claims contain one provider/account. Read `sources --diagnostics`

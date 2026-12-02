@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { CodexInbox } from "../src/codex-inbox.js";
+import { UserNoticeEntry } from "../src/transcript.js";
 import type { CodexTransport } from "../src/codex-work.js";
 import { admittedPullRequest, uniqueNativeOwner } from "../src/source-work.js";
 import type { SourceEvent } from "../src/generated/SourceEvent.js";
@@ -204,5 +207,42 @@ test("only a unique unclaimed pull request chat with complete machine coverage r
       assert.deepEqual(queries.sort(), variant === "offline" ? ["machine-b"] : ["machine-a", "machine-b"]);
       assert.deepEqual(calls, variant === "unique" ? ["work-thread@machine-b"] : ["create@coordinator", fallback + "@coordinator"]);
     }
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("the native inbox delivers new journal notices once across offline recovery without creating a source outcome", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-inbox-"));
+  let app = await openScheduled(directory), inbox = new CodexInbox(app.tasks), online = false, creates = 0;
+  const posted: string[] = [];
+  const ids = new Set<string>();
+  const transport: CodexTransport = {
+    available: () => online, target: async () => ({ host_id: "primary", cwd: "/workspace", thread_id: null }),
+    context: async () => assert.fail("FYI delivery must not load task context"),
+    async call(host, request) {
+      assert.equal(host, "primary");
+      switch (request.type) {
+        case "create_inbox": creates++; return { type: "codex", response: { type: "thread", thread_id: "inbox" } };
+        case "post_notice":
+          assert.equal(request.thread_id, "inbox"); assert.ok(!ids.has(request.input_id)); ids.add(request.input_id);
+          posted.push(request.text); return { type: "codex", response: { type: "accepted", turn_id: request.input_id } };
+        case "turn_state": return { type: "codex", response: { type: "completed", text: "Acknowledged" } };
+        default: assert.fail("unexpected inbox operation");
+      }
+    },
+  };
+  const publish = (text: string) => app.session.commit(tx => tx.appendEntry(UserNoticeEntry, ROOT_CONVERSATION_ID,
+    { data: { task_id: null, source_conversation_id: "review", source_entry_id: text, text } }), BACKGROUND_CONTEXT);
+  const signal = new AbortController().signal;
+  try {
+    app.tasks.useCodex(transport);
+    await app.session.root(BACKGROUND_CONTEXT);
+    await publish("Historical notice"); await inbox.prepare(); await publish("First new notice");
+    await assert.rejects(inbox.deliver(signal), /unavailable/);
+    await app.close(); app = await openScheduled(directory); app.tasks.useCodex(transport); inbox = new CodexInbox(app.tasks);
+    await inbox.prepare(); online = true;
+    await publish("Second new notice"); await inbox.deliver(signal); await inbox.deliver(signal);
+    assert.deepEqual(posted, ["First new notice", "Second new notice"]); assert.equal(creates, 1);
+    const outcomes = await app.sources.events({ provider: "task_outcomes", thread_id: scheduledTaskId("beep-boop:codex-inbox") });
+    assert.deepEqual(outcomes, []);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });

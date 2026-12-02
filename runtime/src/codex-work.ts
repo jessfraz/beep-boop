@@ -111,7 +111,7 @@ export class CodexWork {
     // A lost create response can leave an empty chat. No prompt may be sent
     // until the returned thread ID is committed, so recovery can create anew
     // on this same host without repeating a turn or any external work.
-    const response = await this.call(target.host_id, { type: "create_thread", cwd: target.cwd }, signal);
+    const response = await this.call(target.host_id, { type: task.pending[0]?.notice_entry === undefined ? "create_thread" : "create_inbox", cwd: target.cwd }, signal);
     if (response.type !== "thread") throw new TaskError("The host did not confirm native thread creation");
     const bound = { ...target, thread_id: response.thread_id, unused: true };
     await session.commit(tx => this.bindIn(tx, task.id, bound), BACKGROUND_CONTEXT);
@@ -154,21 +154,27 @@ export class CodexWork {
       }
       let turnId: string | null = previous?.status === "running" ? previous.turn_id : null;
       if (previous == null) {
-        const keys = source.keys;
-        const context = await this.transport.context(task, input, keys, signal);
-        const model = input.scheduled?.job.model ?? task.workflow?.job.model ?? task.model;
-        if (model && !["openai", "openai-codex"].includes(model.provider)) throw new TaskError("This workflow's configured model requires another agent");
-        // A workflow evidence packet already supplies its exact originals in
-        // context. Its old preview points at coordinator-only tools.
-        const work = task.workflow && keys.length && input.id.startsWith("source-review:")
-          ? "Handle only the supplied source versions under the captured workflow. Check current provider state before acting." : input.content;
-        const prompt = [context, outcomeInstructions, "Task: " + task.title, ...(input.scheduled ? [] : [task.outcome]),
-          ...(task.summary ? ["Last recorded task result: " + task.summary] : []), work].filter(Boolean).join("\n\n");
+        let request: Request;
+        if (input.notice_entry !== undefined) {
+          request = { type: "post_notice", thread_id: target.thread_id, input_id: marker(key), text: input.content };
+        } else {
+          const keys = source.keys;
+          const context = await this.transport.context(task, input, keys, signal);
+          const model = input.scheduled?.job.model ?? task.workflow?.job.model ?? task.model;
+          if (model && !["openai", "openai-codex"].includes(model.provider)) throw new TaskError("This workflow's configured model requires another agent");
+          // A workflow evidence packet already supplies its exact originals in
+          // context. Its old preview points at coordinator-only tools.
+          const work = task.workflow && keys.length && input.id.startsWith("source-review:")
+            ? "Handle only the supplied source versions under the captured workflow. Check current provider state before acting." : input.content;
+          const prompt = [context, outcomeInstructions, "Task: " + task.title, ...(input.scheduled ? [] : [task.outcome]),
+            ...(task.summary ? ["Last recorded task result: " + task.summary] : []), work].filter(Boolean).join("\n\n");
+          request = { type: "start_turn", thread_id: target.thread_id, input_id: marker(key), prompt,
+            model: model?.model_id ?? null, effort: model?.reasoning ?? null };
+        }
         signal.throwIfAborted();
         await session.commit(async tx => { (await tx.doc(Turns, key, null)).turn = { status: "reserved" }; }, BACKGROUND_CONTEXT);
         let started: Response;
-        try { started = await this.call(target.host_id, { type: "start_turn", thread_id: target.thread_id, input_id: marker(key), prompt,
-          model: model?.model_id ?? null, effort: model?.reasoning ?? null }, signal); }
+        try { started = await this.call(target.host_id, request, signal); }
         catch (error) {
           if (error instanceof BeforeDispatch) await session.commit(async tx => { (await tx.doc(Turns, key, null)).turn = null; }, BACKGROUND_CONTEXT);
           throw error;

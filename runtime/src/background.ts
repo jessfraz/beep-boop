@@ -48,6 +48,7 @@ export type BackgroundCallbacks = {
   refreshSources(signal: AbortSignal): Promise<void>;
   triageSources(signal: AbortSignal): Promise<void>;
   collectResources(signal: AbortSignal): Promise<void>;
+  deliverNotices?(signal: AbortSignal): Promise<void>;
   indexHistory(signal: AbortSignal): Promise<void>;
   jobActor?(job: ScheduledJob): Promise<string | undefined>;
   runJob(occurrence: ScheduledOccurrence, signal: AbortSignal, actorId: string): Promise<void>;
@@ -180,6 +181,7 @@ export class BackgroundScheduler {
               case "sources": await callbacks.refreshSources(runtime.signal); break;
               case "source_triage": await callbacks.triageSources(runtime.signal); break;
               case "resources": await callbacks.collectResources(runtime.signal); break;
+              case "notices": await callbacks.deliverNotices?.(runtime.signal); break;
               case "history": await callbacks.indexHistory(runtime.signal); break;
               case "job":
               case "manual_job": {
@@ -395,6 +397,7 @@ export class BackgroundScheduler {
     const old = await this.session.commit(async (tx) => {
       const state = await tx.doc(State), retired: NativeTaskId<null>[] = [];
       const names: Extract<BackgroundTriggerKey, { type: "builtin" }>["name"][] = ["sources", "source_triage", "resources", "history"];
+      if (this.callbacks.deliverNotices) names.push("notices");
       for (const name of names) {
         const seconds = name === "history" ? 3600 : name === "resources" ? 300 : settings.poll_interval_seconds;
         // Both source callbacks own --no-sources semantics. The judgment timer

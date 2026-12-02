@@ -27,6 +27,14 @@ pub enum CodexRequest {
         thread_id: String,
         turn_id: String,
     },
+    CreateInbox {
+        cwd: String,
+    },
+    PostNotice {
+        thread_id: String,
+        input_id: String,
+        text: String,
+    },
     CreateThread {
         cwd: String,
     },
@@ -62,6 +70,17 @@ pub enum CodexResponse {
     Completed { text: String },
     Failed { message: String },
     Interrupted,
+}
+
+impl From<Dispatch> for CodexResponse {
+    fn from(started: Dispatch) -> Self {
+        match started {
+            Dispatch::Accepted { turn_id } => Self::Accepted { turn_id },
+            Dispatch::Busy => Self::Busy,
+            Dispatch::MissingThread => Self::MissingThread,
+            Dispatch::Uncertain => Self::Uncertain,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -116,6 +135,18 @@ impl CodexHost {
                 .interrupt_turn(&thread_id, &turn_id)
                 .await
                 .map(|()| CodexResponse::Interrupted),
+            CodexRequest::CreateInbox { cwd } => client
+                .create_inbox(Path::new(&cwd))
+                .await
+                .map(|thread_id| CodexResponse::Thread { thread_id }),
+            CodexRequest::PostNotice {
+                thread_id,
+                input_id,
+                text,
+            } => client
+                .post_notice(&thread_id, &input_id, &text)
+                .await
+                .map(CodexResponse::from),
             CodexRequest::CreateThread { cwd } => client
                 .create_thread(Path::new(&cwd))
                 .await
@@ -135,12 +166,7 @@ impl CodexHost {
                     effort.as_deref(),
                 )
                 .await
-                .map(|started| match started {
-                    Dispatch::Accepted { turn_id } => CodexResponse::Accepted { turn_id },
-                    Dispatch::MissingThread => CodexResponse::MissingThread,
-                    Dispatch::Busy => CodexResponse::Busy,
-                    Dispatch::Uncertain => CodexResponse::Uncertain,
-                }),
+                .map(CodexResponse::from),
             CodexRequest::FindTurn {
                 thread_id,
                 input_id,

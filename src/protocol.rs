@@ -1027,6 +1027,10 @@ pub enum TaskAgentState {
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 pub struct TaskInput {
+    /// Root journal entry admitted for delivery to the native inbox.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notice_entry: Option<String>,
     /// Direct transport metadata retained in the durable task outbox.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]

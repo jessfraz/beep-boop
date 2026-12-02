@@ -25,7 +25,9 @@ mail, Slack, GitHub, Messages       scheduled jobs and due checks
 One coordinator owns polling, schedules, task state, and the search index.
 Each execution machine runs a Beep Boop service with access to its own
 Codex profile. A task keeps its native host and thread across follow-ups.
-Codex handles the conversation, tools, approvals, history, and sidebar.
+Codex handles the conversation, tools, history, and sidebar. Work runs in
+full-access chats. Curated findings that need attention without further work
+appear in the dedicated Beep Boop Inbox chat.
 
 ```sh
 beep-boop nodes

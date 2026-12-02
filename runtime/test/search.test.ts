@@ -361,3 +361,25 @@ test("bounded Unicode chunks retain entry provenance and representative queries 
     } finally { db.close(); }
   } finally { await index.close(); await rm(directory, { recursive: true, force: true }); }
 });
+
+test("a failed Codex cutover preserves an incomplete inventory and resumes past completed owner batches after restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-search-scope-")), path = join(directory, "search.sqlite");
+  let index = new SearchIndex(path);
+  try {
+    for (let i = 0; i < 64; i++) await index.markDirty("legacy-" + String(i).padStart(2, "0"));
+    await index.upsert("z-native", "one", records([record("one", "retained example")]), embed); await index.close();
+    const previous = new DatabaseSync(path);
+    previous.prepare("UPDATE metadata SET value=? WHERE key='source_projection'").run("observed-source-revisions-v2"); previous.close();
+    index = new SearchIndex(path);
+    async function* incomplete() { yield { conversation_id: "z-native", watermark: "one" }; throw new Error("inventory incomplete"); }
+    await assert.rejects(index.restrictToCodex(incomplete(), async () => []), /inventory incomplete/);
+    assert.ok(index.checkpoint("legacy-00"));
+    const complete = () => inventory([{ conversation_id: "z-native", watermark: "one" }]);
+    await assert.rejects(index.restrictToCodex(complete(), async () => { throw new Error("offline ledger read"); }), /offline ledger read/);
+    assert.equal(index.checkpoint("legacy-00"), undefined);
+    assert.deepEqual((await index.search("retained", undefined, [], 5, "keyword")).candidates, []);
+    await index.close(); index = new SearchIndex(path);
+    await index.restrictToCodex(complete(), async (owner, entries) => { assert.equal(owner, "z-native"); return entries; });
+    assert.equal((await index.search("retained", undefined, [], 5, "keyword")).candidates[0]?.conversation_id, "z-native");
+  } finally { await index.close(); await rm(directory, { recursive: true, force: true }); }
+});
