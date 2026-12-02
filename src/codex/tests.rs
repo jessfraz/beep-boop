@@ -204,9 +204,38 @@ stream_max_retries = 0
             .start_turn(&orphan, "orphan", "pending before crash", None, None).await.unwrap()
         else { panic!("orphan dispatch failed"); };
         assert!(payloads.recv().await.unwrap().contains("pending before crash"));
+        // These two acknowledged turns lose their writer before the source
+        // owner ever polls. Recovery must work in either callback order.
+        let mut lost = Vec::new();
+        for marker in ["poll-after-crash", "start-after-crash"] {
+            let chat = second_client.create_thread(root.path()).await.unwrap();
+            let Dispatch::Accepted { turn_id } = second_client
+                .start_turn(&chat, marker, marker, None, None).await.unwrap()
+            else { panic!("crash fixture did not admit its turn"); };
+            assert!(payloads.recv().await.unwrap().contains(marker));
+            lost.push((chat, marker, turn_id));
+        }
         new_daemon.kill().await.unwrap();
         let _restarted = launch(&socket);
         let mut recovered = connect(&socket, &runtime).await;
+        second_client.replace_transport(connect(&socket, &runtime).await);
+        for (chat, marker, old_turn) in lost {
+            assert_eq!(second_client.find_turn(&chat, marker).await.unwrap(), Some(old_turn.clone()));
+            if marker == "poll-after-crash" {
+                assert!(matches!(second_client.turn_state(&chat, &old_turn).await.unwrap(), TurnState::Interrupted),
+                    "a retained positive receipt cannot keep the dead daemon's turn running");
+            }
+            let next = loop {
+                match second_client.start_turn(&chat, "new-work", "new after lost writer", None, None).await.unwrap() {
+                    Dispatch::Accepted { turn_id } => break turn_id,
+                    Dispatch::Busy => sleep(Duration::from_millis(10)).await,
+                    _ => panic!("the restarted writer failed to admit the next turn"),
+                }
+            };
+            assert_ne!(old_turn, next);
+            assert!(payloads.recv().await.unwrap().contains("new after lost writer"));
+            second_client.interrupt_turn(&chat, &next).await.unwrap();
+        }
         let adopted: ThreadReply = desktop.rpc("thread/resume", Resume {
             thread_id: &orphan, exclude_turns: true, developer_instructions: None,
             config: ThreadConfig { thread_unload_delay_secs: 0 },
@@ -265,10 +294,21 @@ stream_max_retries = 0
             thread_id: &orphan, exclude_turns: true, developer_instructions: None,
             config: ThreadConfig { thread_unload_delay_secs: 0 },
         }).await.unwrap();
+        let _: ThreadReply = contender.rpc("thread/resume", Resume {
+            thread_id: &orphan, exclude_turns: true, developer_instructions: None,
+            config: ThreadConfig { thread_unload_delay_secs: 0 },
+        }).await.unwrap();
         let mut lock = hold_history_writer(&home).await;
-        let Dispatch::Accepted { turn_id: publishing } = desktop
+        let Dispatch::Accepted { turn_id: publishing } = contender
             .start_turn(&orphan, "publishing", "hold this response", None, None).await.unwrap()
         else { panic!("expected an accepted turn while its history was publishing"); };
+        assert!(matches!(desktop.read_thread(&orphan).await.unwrap().thread.status, ThreadStatus::Idle),
+            "the confirmed receipt must reach the coordinator before native history publishes");
+        // Both source callbacks use the same host, including across fresh transports.
+        let next_connection = connect(&other_socket, &runtime).await;
+        contender.replace_transport(next_connection);
+        assert!(matches!(contender.start_turn(&orphan, "publishing", "hold this response", None, None).await.unwrap(),
+            Dispatch::Accepted { turn_id } if turn_id == publishing));
         match contender.start_turn(&orphan, "distinct", "must stay pending", None, None).await.unwrap() {
             Dispatch::Busy => {}
             Dispatch::Accepted { turn_id } if turn_id == publishing => panic!("distinct input steered into the accepted turn"),
@@ -319,11 +359,8 @@ stream_max_retries = 0
         while !matches!(desktop.read_thread(&orphan).await.unwrap().thread.status, ThreadStatus::Idle) {
             sleep(Duration::from_millis(10)).await;
         }
-        contender.unpublished.insert(orphan.clone(), AcceptedInput {
-            input_id: "orphan".to_owned(), turn_id: interrupted.clone(),
-        });
         contender.replace_transport(connect(&other_socket, &runtime).await);
-        assert_eq!(contender.find_turn(&orphan, "orphan").await.unwrap(), Some(interrupted));
+        assert_eq!(contender.find_turn(&orphan, "publishing").await.unwrap(), Some(publishing));
         assert!(matches!(contender.start_turn(&orphan, "after-history", "last", None, None).await.unwrap(),
             Dispatch::Accepted { .. }), "a completed successor settles even a receipt on an older page");
         server.abort();

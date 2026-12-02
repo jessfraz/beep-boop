@@ -14,7 +14,7 @@ use serde::{Serialize, de::DeserializeOwned};
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    time::{Instant, timeout},
+    time::timeout,
 };
 
 use crate::{
@@ -39,10 +39,12 @@ pub struct Codex {
     output: BufReader<ChildStdout>,
     id: u64,
     reusable: bool,
+    daemon_pid: u32,
     unpublished: HashMap<String, AcceptedInput>,
 }
 
 struct AcceptedInput {
+    daemon_pid: u32,
     input_id: String,
     turn_id: String,
 }
@@ -114,6 +116,7 @@ impl Codex {
             output,
             id: 0,
             reusable: true,
+            daemon_pid: 0,
             unpublished: HashMap::new(),
         };
         let _: serde::de::IgnoredAny = client.rpc("initialize", Initialize::new()).await?;
@@ -121,6 +124,8 @@ impl Codex {
             .input
             .write_all(b"{\"method\":\"initialized\"}\n")
             .await?;
+        let status: ServerDiagnostics = client.rpc("server/diagnostics", Empty {}).await?;
+        client.daemon_pid = status.process.id.get();
         Ok(client)
     }
 
@@ -388,6 +393,13 @@ impl Codex {
             !thread_id.is_empty() && !input_id.is_empty() && !prompt.trim().is_empty(),
             "A Codex thread, input ID, and prompt are required"
         );
+        if let Some(accepted) = self.unpublished.get(thread_id)
+            && accepted.input_id == input_id
+        {
+            return Ok(Dispatch::Accepted {
+                turn_id: accepted.turn_id.clone(),
+            });
+        }
         let read = self.read_thread(thread_id).await;
         let current = match read {
             Ok(read) => Some(read.thread),
@@ -445,7 +457,19 @@ impl Codex {
         }
         if let Some(accepted) = self.unpublished.get(thread_id) {
             let turn_id = accepted.turn_id.clone();
-            if !self.stored_terminal(thread_id, &turn_id, false).await? {
+            // This daemon owns the idle chat. An interrupted turn from another
+            // daemon cannot still be waiting for that writer to publish it.
+            let previous_writer = accepted.daemon_pid != self.daemon_pid;
+            if !self
+                .stored_turn(thread_id, &turn_id, false)
+                .await?
+                .is_some_and(|(turn, has_successor)| {
+                    has_successor
+                        || matches!(turn.status, Status::Completed | Status::Failed)
+                        || matches!(turn.status, Status::Interrupted)
+                            && (turn.completed_at.is_some() || previous_writer)
+                })
+            {
                 return Ok(Dispatch::Busy);
             }
             self.unpublished.remove(thread_id);
@@ -489,29 +513,22 @@ impl Codex {
                 self.unpublished.insert(
                     thread_id.to_owned(),
                     AcceptedInput {
+                        daemon_pid: self.daemon_pid,
                         input_id: input_id.to_owned(),
                         turn_id: turn_id.clone(),
                     },
                 );
-                // Native turn/start can acknowledge admission before any
-                // client sees active status. Preserve that receipt and its
-                // guard even if this connection loses the publication race.
-                let deadline = Instant::now() + DEADLINE;
-                loop {
-                    match self.published(thread_id, &turn_id).await {
-                        Ok(true) => {
-                            self.unpublished.remove(thread_id);
-                            break;
-                        }
-                        Ok(false) if Instant::now() < deadline => {
-                            tokio::time::sleep(Duration::from_millis(50)).await;
-                        }
-                        _ => break,
-                    }
-                }
+                // Native admission precedes its status and history projections.
+                // Return the confirmed ID now. The next dispatch on this host
+                // must reconcile this receipt before writing a different input.
                 Ok(Dispatch::Accepted { turn_id })
             }
             Ok(_) => Ok(Dispatch::Uncertain),
+            // The idle actor can unload between the final read and native
+            // turn/start's initial actor lookup. No input reached that actor.
+            Err(error) if rpc_error(&error, -32600, &format!("thread not found: {thread_id}")) => {
+                Ok(Dispatch::Busy)
+            }
             // Once any part of the frame may have left the client, an absent
             // receipt is inconclusive. An internal server error can also occur
             // after the server has submitted the input to its execution queue.
@@ -525,32 +542,6 @@ impl Codex {
             }
             Err(error) => Err(error),
         }
-    }
-
-    async fn published(&mut self, thread_id: &str, turn_id: &str) -> Result<bool> {
-        let read = self.read_thread(thread_id).await?;
-        ensure!(read.thread.id == thread_id, "Codex returned another thread");
-        if matches!(read.thread.status, ThreadStatus::Active) {
-            return Ok(true);
-        }
-        // A fast turn can finish before either client polls its active status.
-        self.stored_terminal(thread_id, turn_id, true).await
-    }
-
-    async fn stored_terminal(
-        &mut self,
-        thread_id: &str,
-        turn_id: &str,
-        newest_only: bool,
-    ) -> Result<bool> {
-        Ok(self
-            .stored_turn(thread_id, turn_id, newest_only)
-            .await?
-            .is_some_and(|(turn, has_successor)| {
-                has_successor
-                    || matches!(turn.status, Status::Completed | Status::Failed)
-                    || matches!(turn.status, Status::Interrupted) && turn.completed_at.is_some()
-            }))
     }
 
     async fn items(
@@ -683,10 +674,11 @@ impl Codex {
     async fn live_writer(&mut self, thread_id: &str) -> Result<Option<TurnState>> {
         let read = self.read_thread(thread_id).await?;
         ensure!(read.thread.id == thread_id, "Codex returned another thread");
-        if !matches!(read.thread.status, ThreadStatus::NotLoaded) {
-            return Ok(
-                matches!(read.thread.status, ThreadStatus::Active).then_some(TurnState::Running)
-            );
+        match read.thread.status {
+            ThreadStatus::Active => return Ok(Some(TurnState::Running)),
+            ThreadStatus::Idle => return Ok(None),
+            ThreadStatus::SystemError => bail!("Codex thread is unavailable"),
+            ThreadStatus::NotLoaded => {}
         }
         let resumed: Result<ThreadReply> = self
             .rpc(
@@ -704,8 +696,12 @@ impl Codex {
         match resumed {
             Ok(reply) => {
                 ensure!(reply.thread.id == thread_id, "Codex resumed another thread");
-                Ok(matches!(reply.thread.status, ThreadStatus::Active)
-                    .then_some(TurnState::Running))
+                match reply.thread.status {
+                    ThreadStatus::Active => Ok(Some(TurnState::Running)),
+                    ThreadStatus::Idle => Ok(None),
+                    ThreadStatus::NotLoaded => Ok(Some(TurnState::WriterBusy)),
+                    ThreadStatus::SystemError => bail!("Codex thread is unavailable"),
+                }
             }
             Err(error) if active_writer(&error, thread_id) || closing(&error, thread_id) => {
                 Ok(Some(TurnState::WriterBusy))
@@ -780,19 +776,16 @@ impl Codex {
                     if let Some(live) = self.live_writer(thread_id).await? {
                         return Ok(live);
                     }
-                    if self
-                        .unpublished
-                        .get(thread_id)
-                        .is_some_and(|accepted| accepted.turn_id == turn_id)
+                    if let Some(accepted) = self.unpublished.get(thread_id)
+                        && accepted.turn_id == turn_id
                     {
-                        // A positive receipt whose activation is still unseen
-                        // cannot be settled by unsubscribing an apparently idle writer.
-                        return Ok(TurnState::WriterBusy);
-                    }
-                    // The first persisted turn record can also precede the
-                    // local actor's active status. Keep its subscription while
-                    // the two native views converge.
-                    if let Some(wait_ms) = retries.next() {
+                        // A reconnect may reach the same writer during publication.
+                        // A different local daemon which now owns the idle thread
+                        // cannot be running the old daemon's interrupted turn.
+                        if accepted.daemon_pid == self.daemon_pid {
+                            return Ok(TurnState::Running);
+                        }
+                    } else if let Some(wait_ms) = retries.next() {
                         tokio::time::sleep(Duration::from_millis(wait_ms)).await;
                         continue;
                     }
