@@ -155,7 +155,7 @@ test("an oversized task read leaves the real Rust coordinator and its other requ
     };
     assertTooLarge(await request({ type: "read_task", task_id: ids.unicode }));
     assertTooLarge(await request({ type: "list_tasks" }));
-    assertTooLarge(await request({ type: "attach_conversation", conversation_id: viewConversation, input_ids: [] }));
+    assertTooLarge(await request({ type: "read_task", task_id: ids.view }));
     assert.deepEqual((await request({ type: "status" })).map(event => event.type), ["auth_status", "done"]);
     const small = (await request({ type: "read_task", task_id: ids.small }))[0]; assert.ok(small?.type === "task");
     assert.equal(small.task.outcome, "Still readable"); assert.equal(server.child.exitCode, null); assert.equal(server.child.signalCode, null);
