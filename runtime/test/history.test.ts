@@ -17,6 +17,7 @@ import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
 import { createRegistry, defineDocFamily, defineExtension, defineTool, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
+import { CoordinatorEnvironment } from "../src/environment.js";
 import { HistoryStore, ImportedItemEntry, ImportedThreadEntry, importedText } from "../src/history.js";
 import { HistoryObservation } from "../src/history-revisions.js";
 import { ConversationModels } from "../src/models.js";
@@ -52,6 +53,45 @@ async function open(directory: string) {
   registry.install(tools.main); registry.install(tools.host);
   return { session, storage, imported, tasks, faux, executions, tools, registry };
 }
+
+test("legacy native host resolution uses a unique matching checkpoint without changing newer history", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-history-legacy-host-")); let app = await open(directory);
+  const sourceHost = randomUUID(), replicaHost = randomUUID();
+  const legacy = defineDocFamily<{ host_id?: string }, null>({ kind: "agent.history.threads", scope: "session", family: true,
+    version: 1, initial: () => ({}), checkpointWhen: () => true });
+  async function forgetHost(id: string): Promise<void> {
+    const key = createHash("sha256").update(JSON.stringify(["codex", id])).digest("hex");
+    await app.session.commit(async tx => { delete (await tx.doc(legacy, key, null)).host_id; }, BACKGROUND_CONTEXT);
+  }
+  try {
+    const environment = new CoordinatorEnvironment(app.session);
+    for (const id of [sourceHost, replicaHost]) await environment.register({ host_id: id, name: id, rex_server: null,
+      agent_program: "/example/agent", home_directory: "/example", coordinator: null,
+      launch: { state_dir: null, runtime: null, config: null, instructions: null, model: null } });
+    const source = batch([item("item1", "Retained source")], { host_id: sourceHost, complete: false,
+      gaps: [{ code: "unavailable", item_id: "attachment", message: "Missing source attachment" }] });
+    const saved = await app.imported.import(source, null);
+    assert.equal((await app.imported.checkpoint(source.thread.id, sourceHost))?.snapshot, undefined);
+    await forgetHost(source.thread.id);
+    const stale = { ...source, items: [], thread: { ...source.thread, title: "Older native copy", updated_at: 1, version: "older" } };
+    await app.imported.import(stale);
+    await app.session.close(BACKGROUND_CONTEXT); app = await open(directory);
+    assert.equal(await app.imported.nativeHost(source.thread.id), sourceHost, "route the old canonical version using its retained source receipt");
+    assert.deepEqual(await app.imported.get(source.thread.id), saved.conversation);
+    await app.imported.import({ ...stale, host_id: replicaHost });
+    assert.equal(await app.imported.nativeHost(source.thread.id), undefined, "copies on two hosts do not establish a unique origin");
+
+    for (const change of [{ version: "other-version" }, { updated_at: 3 }, { version_reliable: false }]) {
+      const thread = { ...source.thread, id: randomUUID() };
+      await app.imported.import({ ...source, thread }, null);
+      await app.imported.import({ ...source, host_id: "historical-host", thread: { ...thread, ...change } }, null);
+      await forgetHost(thread.id);
+      assert.equal(await app.imported.nativeHost(thread.id), undefined, "attribution requires a reliable, exact version and timestamp");
+    }
+    await app.imported.import({ ...source, host_id: replicaHost, thread: { ...source.thread, updated_at: 3, version: "newer" } });
+    assert.equal(await app.imported.nativeHost(source.thread.id), replicaHost, "an explicit current source takes precedence");
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
 
 test("lineage reconciliation changes only a current reliable record and leaves unchanged observations read-only", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-history-lineage-")); const app = await open(directory);
