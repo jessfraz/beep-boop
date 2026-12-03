@@ -304,6 +304,7 @@ impl Trace {
                 trace.agent_id = agent_id.as_deref().and_then(token);
             }
             RuntimeCommand::ReadTask { task_id }
+            | RuntimeCommand::StopTask { task_id }
             | RuntimeCommand::ReconcileLegacyWorker { task_id }
             | RuntimeCommand::BindCodexThread { task_id, .. } => {
                 trace.task_id = Some(task_id.to_string());

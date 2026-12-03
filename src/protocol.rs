@@ -105,6 +105,10 @@ pub enum SourceReviewDecision {
         task_id: Option<TaskId>,
         job_id: Option<crate::jobs::JobId>,
         work_url: Option<String>,
+        /// A concrete reason this work needs a user-facing Codex conversation.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        surface_reason: Option<String>,
         title: String,
         outcome: String,
         input: String,
@@ -495,6 +499,9 @@ pub enum RuntimeCommand {
         host_id: String,
     },
     ReadTask {
+        task_id: TaskId,
+    },
+    StopTask {
         task_id: TaskId,
     },
     ImportCodex {

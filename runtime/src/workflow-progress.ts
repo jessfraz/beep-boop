@@ -195,6 +195,15 @@ export class WorkflowProgress {
     run.index_key = run.active ? timeKey(at, run.task_id) : null;
     if (run.index_key !== null) await this.deadlines.setIn(tx, "due", run.index_key, { id: run.task_id });
   }
+  async stopIn(tx: Tx, task: TaskRecord, withdrawn: ReadonlySet<string>): Promise<void> {
+    const run = (await tx.doc(Runs, task.id, null)).run;
+    if (!run?.active || !run.input_id || !withdrawn.has(run.input_id)) return;
+    const aggregate = await tx.doc(Jobs, run.job_id, null);
+    if (run.status === "overdue") aggregate.overdue--;
+    if (run.status === "unavailable") aggregate.unavailable--;
+    aggregate.pending--; run.active = false; run.recovery = null; run.alert = null;
+    clearIncident(aggregate); await this.scheduleIn(tx, run, this.now());
+  }
   /** This hook shares the task's admission/update commit, including its exact
    * original request ID before the native outbox is consumed. */
   async trackIn(tx: Tx, task: TaskRecord, verified = false): Promise<void> {
@@ -223,7 +232,7 @@ export class WorkflowProgress {
       if (run.alert !== null) { run.episode++; run.alert = null; }
       aggregate.last_progress_at = Math.max(aggregate.last_progress_at ?? 0, observedAt);
     }
-    if (!run.active && (work !== undefined && task.state.state !== "resolved" || task.pending.length > 0)) {
+    if (!run.active && (work !== undefined && task.state.state === "open" || task.pending.length > 0)) {
       run.active = true; aggregate.pending++; run.status = "normal"; run.blocker = null;
       run.admitted_at = observedAt; run.last_progress_at = observedAt; run.deadline_at = observedAt + timeout(run);
       run.input_id = task.pending.find(input => !recoveryInput(input.id))?.id ?? null;

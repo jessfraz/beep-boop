@@ -294,8 +294,11 @@ export class SourceJournal {
   /** Prepare legacy receipts before entering the caller's transaction. Only
    * compact identities and native settlement are read on its atomic boundary. */
   async reconcilesIn(tx: Tx, taskId: string, conversationId: ConversationId, requestId: string): Promise<boolean> {
+    return (await this.reconciledAnswerIn(tx, taskId, conversationId, requestId)) !== undefined;
+  }
+  async reconciledAnswerIn(tx: Tx, taskId: string, conversationId: ConversationId, requestId: string) {
     const original = await tx.submissionByRequest(conversationId, requestId);
-    if (original?.type !== "input" || original.status !== "unanswered") return false;
+    if (original?.type !== "input" || original.status !== "unanswered") return undefined;
     const identity = JSON.stringify([taskId, conversationId.toString()]);
     let position: string | undefined;
     for (;;) {
@@ -303,18 +306,19 @@ export class SourceJournal {
         { limit: 32, ...(position === undefined ? {} : { after: position }) });
       for (const { value: receipt } of page) {
         if (receipt.original.request_id !== requestId || receipt.original.submission_id !== original.id.toString() || receipt.recovery_inputs.length === 0) continue;
-        let done = true;
+        let answer;
         for (const input of receipt.recovery_inputs) {
           const recovery = await tx.submissionByRequest(conversationId, input.request_id);
-          if (recovery?.type !== "input" || recovery.status !== "done" || recovery.id.toString() !== input.submission_id) { done = false; break; }
+          if (recovery?.type !== "input" || recovery.status !== "done" || recovery.id.toString() !== input.submission_id) { answer = undefined; break; }
+          answer = { first: recovery.entry, last: recovery.answer };
         }
-        if (done) return true;
+        if (answer) return answer;
       }
       if (page.length < 32) break;
       position = page.at(-1)?.key;
     }
     if (!(await tx.doc(Reconciliations, identity, null)).complete) throw new TaskError("Prepare retained recovery receipts before checking their settlement");
-    return false;
+    return undefined;
   }
   async deliveredIn(tx: Tx, outcome: TaskOutcome): Promise<void> {
     for await (const page of this.relatedPagesIn(tx, "outcome:" + JSON.stringify([outcome.task_id, outcome.conversation_id]), true, true)) {
@@ -828,7 +832,7 @@ export class SourceJournal {
     const origin = await this.tasks.origin(conversation, callId);
     const lineage = await this.tasks.noticeOrigin(conversation, origin.id);
     const publication = await publishMainNotice(this.session, conversation, origin, taskId, records.map((record) => record.event.source),
-      { key: callId, text, events: records.map((record) => record.event), ...(lineage === undefined ? {} : { origin: lineage }) });
+      { key: callId, text, inboxOnly: this.tasks.codex !== undefined, events: records.map((record) => record.event), ...(lineage === undefined ? {} : { origin: lineage }) });
     if (publication === "published") emit?.(taskId, text);
     return publication;
   }

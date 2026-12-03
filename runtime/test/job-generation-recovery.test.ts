@@ -10,7 +10,7 @@ import type { ScheduledJob } from "../src/generated/ScheduledJob.js";
 import type { BackgroundTriggerKey } from "../src/generated/BackgroundTriggerKey.js";
 import type { BackgroundWork } from "../src/generated/BackgroundWork.js";
 import { openJobActor, runScheduled, scheduledTaskId } from "../src/scheduled.js";
-import { nativeJobs, openScheduled } from "./fixtures/scheduled-runtime.js";
+import { piJobs, openScheduled } from "./fixtures/scheduled-runtime.js";
 import { FakeClock, pump } from "./fixtures/background-runtime.js";
 import { fixtureModel } from "./model.js";
 
@@ -86,7 +86,7 @@ test("explicit retry wakes one retained sleeping occurrence without cloning its 
     assert.deepEqual(await scheduler.runJob(request), receipt);
     assert.equal((await app.tasks.get(receipt.task_id)).conversation_id, conversationId);
     available = true;
-    const native = nativeJobs(app);
+    const native = piJobs(app);
     native.answer = async () => { entered.release(); await held.promise; return "The retained occurrence verified its original work once."; };
     clock.advance(60_000); await entered.promise;
     await scheduler.retryJob(job.id);

@@ -1,8 +1,7 @@
-//! Scheduled work uses the real coordinator, Rust broker and an isolated Codex daemon.
+//! Real scheduled Pi workers execute locally. Only their model responses are synthetic.
 use agent_cli::{
     background::{self, BackgroundSettings},
     broker::Broker,
-    codex::{Codex, TurnState},
     jobs::{JobSchedule, ScheduledJob},
     models::ModelSelection,
     protocol::{
@@ -11,18 +10,9 @@ use agent_cli::{
     },
     runtime::{Runtime, RuntimeCall},
 };
-use std::{
-    fs,
-    path::{Path, PathBuf},
-    process::Stdio,
-    sync::Arc,
-    time::Duration,
-};
-use tokio::{
-    io::{AsyncBufReadExt, BufReader},
-    process::Command,
-    time::{sleep, timeout},
-};
+use serde::Serialize;
+use std::{fs, path::Path, sync::Arc, time::Duration};
+use tokio::time::{sleep, timeout};
 
 struct BackgroundOwner(tokio::task::JoinHandle<anyhow::Result<()>>);
 impl Drop for BackgroundOwner {
@@ -93,21 +83,86 @@ fn job(id: &str, prompt: &str, directory: &Path) -> ScheduledJob {
     }
 }
 
+#[derive(Serialize)]
+struct CommandArguments {
+    program: &'static str,
+    args: Vec<String>,
+    cwd: String,
+    timeout_seconds: u16,
+}
+
+#[derive(Serialize)]
+#[serde(untagged)]
+enum ModelStep {
+    Tool {
+        tool: &'static str,
+        args: CommandArguments,
+    },
+    Text {
+        text: String,
+    },
+}
+
+fn steps(root: &Path, job: &str) -> [ModelStep; 2] {
+    let hold = r#"
+        const fs = require('node:fs');
+        const name = process.argv[1];
+        fs.appendFileSync(name + '.started', process.pid + '\n');
+        const timer = setInterval(() => {
+            if (fs.existsSync(name + '.release')) {
+                clearInterval(timer);
+                console.log('local diagnostic ' + name);
+            }
+        }, 20);
+    "#;
+    [
+        ModelStep::Tool {
+            tool: "exec",
+            args: CommandArguments {
+                program: "node",
+                args: vec!["-e".into(), hold.into(), job.into()],
+                cwd: root.to_string_lossy().into_owned(),
+                timeout_seconds: 40,
+            },
+        },
+        ModelStep::Text {
+            text: format!("Completed {job} fixture."),
+        },
+    ]
+}
+
+async fn started(root: &Path, job: &str) -> i32 {
+    timeout(Duration::from_secs(12), async {
+        loop {
+            if let Ok(record) = fs::read_to_string(root.join(format!("{job}.started")))
+                && record.ends_with('\n')
+            {
+                return record
+                    .trim()
+                    .parse()
+                    .expect("exactly one real tool invocation");
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("a scheduled Pi tool did not start")
+}
+
 #[tokio::test]
-async fn scheduled_jobs_use_separate_native_turns_and_reconcile_a_user_stop() {
-    // The broker discovers the daemon using CODEX_HOME. Run its entire process
-    // inside an isolated profile so no test can connect to a developer's daemon.
+async fn scheduled_pi_jobs_keep_local_logs_and_stop_independently() {
     let Ok(fixture) = std::env::var("BEEP_BOOP_SCHEDULED_TEST_ROOT") else {
-        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let dir = tempfile::tempdir().unwrap();
         let result = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
                 "--exact",
-                "scheduled_jobs_use_separate_native_turns_and_reconcile_a_user_stop",
+                "scheduled_pi_jobs_keep_local_logs_and_stop_independently",
                 "--nocapture",
             ])
             .env("BEEP_BOOP_SCHEDULED_TEST_ROOT", dir.path())
+            .env("HOME", dir.path())
             .env("CODEX_HOME", dir.path().join("codex"))
-            .env("OPENAI_API_KEY", "")
+            .env_remove("OPENAI_API_KEY")
             .env_remove("AGENT_COORDINATOR")
             .status()
             .unwrap();
@@ -116,74 +171,24 @@ async fn scheduled_jobs_use_separate_native_turns_and_reconcile_a_user_stop() {
     };
     timeout(Duration::from_secs(65), exercise(Path::new(&fixture)))
         .await
-        .expect("native jobs did not settle");
+        .expect("background Pi jobs did not settle");
 }
 
 async fn exercise(root: &Path) {
     let repo = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let script = std::env::var_os("AGENT_RUNTIME_PATH")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| repo.join("runtime/dist/src/bridge.js"));
-    let mut model = Command::new("node")
-        .arg(repo.join("tests/fixtures/codex-scheduled-model.cjs"))
-        .arg(root)
-        .stdout(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let port: u16 = BufReader::new(model.stdout.take().unwrap())
-        .lines()
-        .next_line()
-        .await
-        .unwrap()
-        .unwrap()
-        .parse()
-        .unwrap();
-    let home = root.join("codex");
-    let sockets = home.join("app-server-control");
-    fs::create_dir_all(&sockets).unwrap();
-    fs::write(
-        home.join("config.toml"),
-        format!(
-            r#"model = "fixture"
-model_provider = "fixture"
-[model_providers.fixture]
-name = "fixture"
-base_url = "http://127.0.0.1:{port}/v1"
-wire_api = "responses"
-stream_max_retries = 0
-request_max_retries = 0
-"#
-        ),
-    )
-    .unwrap();
-    let mut daemon = Command::new("codex")
-        .args(["app-server", "--listen"])
-        .arg(format!(
-            "unix://{}",
-            sockets.join("app-server-control.sock").display()
-        ))
-        .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap())
-        .env("HOME", &home)
-        .env("CODEX_HOME", &home)
-        .current_dir(root)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .unwrap();
-    let mut observer = loop {
-        if let Some(code) = daemon.try_wait().unwrap() {
-            panic!("isolated Codex daemon exited: {code}");
-        }
-        if sockets.join("app-server-control.sock").exists()
-            && let Ok(client) = Codex::connect().await
-        {
-            break client;
-        }
-        sleep(Duration::from_millis(30)).await;
-    };
+    let fixture = repo.join("runtime/dist/test/fixtures/coordinator-runtime.js");
+    assert!(fixture.is_file(), "build the runtime tests first");
+    let queue = std::collections::BTreeMap::from([
+        ("scheduled-alpha-fixture", steps(root, "alpha")),
+        ("scheduled-beta-fixture", steps(root, "beta")),
+    ]);
+    let queue_path = root.join("model-steps.json");
+    fs::write(&queue_path, serde_json::to_vec(&queue).unwrap()).unwrap();
+    let script = root.join("fixture.mjs");
+    fs::write(&script, format!(
+        "process.env.OPENAI_API_KEY='synthetic-fixture';\nprocess.env.AGENT_TEST_MODEL_QUEUE={};\nawait import({});\n",
+        serde_json::to_string(&queue_path).unwrap(), serde_json::to_string(&fixture).unwrap()
+    )).unwrap();
     let instructions = root.join("AGENTS.md");
     fs::write(&instructions, "Use only the synthetic source.").unwrap();
     let host_id = "11111111-1111-4111-8111-111111111111";
@@ -285,68 +290,33 @@ request_max_retries = 0
         );
     }
 
-    for job in ["alpha", "beta"] {
-        while !root.join(format!("{job}.requests")).exists() {
-            sleep(Duration::from_millis(30)).await;
-        }
-    }
-    #[derive(serde::Deserialize)]
-    struct NativeTurn {
-        thread_id: String,
-        turn_id: String,
-    }
-    let mut native = Vec::new();
-    for id in ["alpha", "beta"] {
-        let data = fs::read_to_string(root.join(format!("{id}.requests"))).unwrap();
-        let turn: NativeTurn =
-            serde_json::from_str(&data).expect("exactly one native model request");
-        native.push((turn.thread_id, turn.turn_id));
-    }
-    assert_ne!(native[0].0, native[1].0);
-    observer
-        .interrupt_turn(&native[0].0, &native[0].1)
-        .await
-        .unwrap();
-    assert!(matches!(
-        observer
-            .turn_state(&native[1].0, &native[1].1)
+    let alpha = started(root, "alpha").await;
+    let beta = started(root, "beta").await;
+    assert_ne!(alpha, beta);
+    // The stop must return after the running tool has been interrupted.
+    collect(
+        runtime
+            .request(RuntimeCommand::StopTask {
+                task_id: ids[0].clone(),
+            })
             .await
             .unwrap(),
-        TurnState::Running
-    ));
+    )
+    .await;
+    assert_eq!(unsafe { libc::kill(alpha, 0) }, -1);
+    assert_eq!(unsafe { libc::kill(beta, 0) }, 0);
     fs::write(root.join("beta.release"), "").unwrap();
     loop {
         let (alpha, _) = task(&runtime, &ids[0]).await;
         let (beta, _) = task(&runtime, &ids[1]).await;
-        if alpha.pending.is_empty() && beta.pending.is_empty() {
-            assert!(
-                alpha.summary.to_lowercase().contains("interrupt"),
-                "{}",
-                alpha.summary
-            );
-            assert!(
-                beta.summary.contains("Completed beta fixture."),
-                "{}",
-                beta.summary
-            );
+        if alpha.pending.is_empty()
+            && beta.pending.is_empty()
+            && beta.summary.contains("Completed beta fixture.")
+        {
             break;
         }
-        sleep(Duration::from_millis(70)).await;
+        sleep(Duration::from_millis(50)).await;
     }
-    assert!(matches!(
-        observer
-            .turn_state(&native[0].0, &native[0].1)
-            .await
-            .unwrap(),
-        TurnState::Interrupted
-    ));
-    assert!(matches!(
-        observer
-            .turn_state(&native[1].0, &native[1].1)
-            .await
-            .unwrap(),
-        TurnState::Completed { .. }
-    ));
     background.0.abort();
     while Arc::strong_count(&runtime) > 1 {
         sleep(Duration::from_millis(10)).await;
@@ -357,6 +327,23 @@ request_max_retries = 0
         .close()
         .await
         .unwrap();
-    daemon.kill().await.unwrap();
-    model.kill().await.unwrap();
+
+    let restarted = Runtime::start(&script, root).unwrap();
+    let (alpha, _) = task(&restarted, &ids[0]).await;
+    let (beta, log) = task(&restarted, &ids[1]).await;
+    assert_ne!(alpha.conversation_id, beta.conversation_id);
+    assert!(
+        beta.summary.contains("Completed beta fixture."),
+        "{}",
+        beta.summary
+    );
+    assert!(
+        log.contains("local diagnostic beta") && log.contains("Completed beta fixture."),
+        "the local log must include the tool output and the final answer after restart"
+    );
+    assert!(
+        !root.join("codex/sessions").exists(),
+        "scheduled work created a native Codex transcript"
+    );
+    restarted.close().await.unwrap();
 }

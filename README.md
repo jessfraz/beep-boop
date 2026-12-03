@@ -1,33 +1,31 @@
 # Beep Boop
 
-Beep Boop watches sources and runs scheduled work in Codex. It connects new
-evidence to an existing task, keeps track of unfinished work, and surfaces a
-finding when it changes what someone needs to know or do.
+Beep Boop watches sources, runs scheduled work in Pi, and brings verified
+findings to Codex when they need attention.
 
-```text
+~~~text
 mail, Slack, GitHub, Messages       scheduled jobs and due checks
-                 |                           |
-                 +-------------+-------------+
-                               v
-                    Beep Boop coordinator
-                    source ledger and routing <---- search.sqlite
-                               |                  Codex history
-                        task + owning host          across hosts
-                               |
-                +--------------+---------------+
-                v              v               v
-             desktop         laptop          server
-             native Codex chats on their owning machines
-                               |
-                       Codex desktop, CLI, phone
-```
+              |                                  |
+              +---------------+------------------+
+                              v
+                  Beep Boop coordinator <---- Codex history across hosts
+                              |
+                       background Pi
+                 tools, receipts, local logs
+                              |
+                    verified user-facing work
+                     /                     \
+            brief update                 interactive task
+            Codex Inbox              Codex chat on its host
+                     \                     /
+                      Codex desktop, CLI, phone
+~~~
 
-One coordinator owns polling, schedules, task state, and the search index.
-Each execution machine runs a Beep Boop service with access to its own
-Codex profile. A task keeps its native host and thread across follow-ups.
-Codex handles the conversation, tools, history, and sidebar. Work runs in
-full-access chats. Curated findings that need attention without further work
-appear in the dedicated Beep Boop Inbox chat.
+The coordinator owns polling, schedules and task state. Background workers use
+the configured Pi model and the coordinator's connected host tools. Inspect
+a private run with `beep-boop tasks read TASK_ID` or stop its admitted work
+with `beep-boop tasks stop TASK_ID`. The history index covers native Codex
+conversations. Pi execution logs stay in the coordinator's local state.
 
 ```sh
 beep-boop nodes

@@ -2647,6 +2647,22 @@
         {
           "type": "object",
           "properties": {
+            "task_id": {
+              "$ref": "#/$defs/TaskId"
+            },
+            "type": {
+              "type": "string",
+              "const": "stop_task"
+            }
+          },
+          "required": [
+            "type",
+            "task_id"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
             "embedding_host": {
               "type": [
                 "string",

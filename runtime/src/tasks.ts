@@ -46,6 +46,7 @@ import { OrderedIndex } from "./ordered-index.js";
 import type { InferenceClass } from "./generated/InferenceClass.js";
 import type { TaskExecution } from "./generated/TaskExecution.js";
 import type { TaskWorkflow } from "./generated/TaskWorkflow.js";
+import { PiWork, type PiEnvironment } from "./pi-work.js";
 import { CodexWork, type CodexTransport } from "./codex-work.js";
 import { WorkflowCapacity } from "./workflow-capacity.js";
 import type { WorkflowProgress } from "./workflow-progress.js";
@@ -72,14 +73,14 @@ function validEntryId(value: unknown): value is EntryId { return typeof value ==
 function admissionHash(input: TaskInput): string {
   return createHash("sha256").update(JSON.stringify([input.content, input.mode ?? "follow_up", input.sender ?? null])).digest("hex");
 }
-const NativeAdmissions = defineDocFamily<{ hash: string | null }, null>({ kind: "agent.codex.admitted_input",
+const NativeAdmissions = defineDocFamily<{ hash: string | null; private?: true }, null>({ kind: "agent.codex.admitted_input",
   scope: "session", family: true, version: 1, initial: () => ({ hash: null }), checkpointWhen: () => true });
 const RetiredPiInputs = defineDocFamily<{ submission: SubmissionId | null }, null>({ kind: "agent.codex.retired_pi_input",
   scope: "session", family: true, version: 1, initial: () => ({ submission: null }), checkpointWhen: () => true });
 function reviewHash(content: string, sender: TaskMessageSender, workClass: InferenceClass): string {
   return createHash("sha256").update(JSON.stringify([content, "follow_up", sender, workClass])).digest("hex");
 }
-const ReviewInputs = defineDocFamily<{ receipt: { hash: string; sender: string; work_class: InferenceClass; keys?: string[]; work_url?: string } | null }, null>({
+const ReviewInputs = defineDocFamily<{ receipt: { hash: string; sender: string; work_class: InferenceClass; keys?: string[]; work_url?: string; surface_reason?: string } | null }, null>({
   kind: "agent.task.review-input", scope: "session", family: true, version: 1, initial: () => ({ receipt: null }), checkpointWhen: () => true });
 function orderedTime(value: number): string {
   return value < 0 ? "0" + String(Number.MAX_SAFE_INTEGER + value).padStart(16, "0") : "1" + String(value).padStart(16, "0");
@@ -91,6 +92,7 @@ function conversationIdentity(value: unknown): value is ConversationId {
 }
 
 export class TaskError extends Error {}
+export class StoppedTask extends TaskError {}
 export type NoticePublication = "published" | "already_published" | "queued";
 type NoticeProjection = { requestId: string; text: string[]; at: number };
 const PendingNoticeProjection = defineDocFamily<{ pending: NoticeProjection | null }, null>({
@@ -315,6 +317,8 @@ export class TaskStore {
   useEnvironment(environment: CoordinatorEnvironment): void { this.environment = environment; }
   useHistory(history: HistoryStore): void { this.histories = history; }
   useAttachments(attachments: AttachmentStore): void { this.attachments = attachments; }
+  pi: PiWork | undefined;
+  usePi(environment: PiEnvironment): void { this.pi = new PiWork(this, environment); }
   codex: CodexWork | undefined;
   private inspectLegacyWorker?: (command: HostCommand, signal: AbortSignal) => Promise<HostResult>;
   useCodex(transport: CodexTransport, inspectLegacyWorker?: (command: HostCommand, signal: AbortSignal) => Promise<HostResult>): void {
@@ -374,6 +378,22 @@ export class TaskStore {
         failed ? summary : undefined), false, inputId);
     });
   }
+  async stopProgressIn(tx: Tx, task: TaskRecord, withdrawn: ReadonlySet<string>): Promise<void> {
+    if (!task.pending.length) task.state = { state: "waiting", actor: "Stopped by the user", next_check: null };
+    await this.monitor?.stopIn(tx, task, withdrawn);
+  }
+  async finishPiIn(tx: Tx, id: string, inputId: string, answer?: EntryRecord, failure?: string, stopped = false): Promise<void> {
+    await this.updateIn(tx, id, async task => {
+      if (task.pending[0]?.id !== inputId) throw new TaskError("Pi completion does not own the current input");
+      task.pending.shift();
+      const summary = failure ?? (answer && text(answer).trim());
+      if (summary) task.summary = summary.slice(-4000);
+      if (task.pending.length) task.state = { state: "open" };
+      if (stopped) await this.stopProgressIn(tx, task, new Set([inputId]));
+      else await this.monitor?.trackIn(tx, task, true);
+      await this.outcomes?.recordIn(tx, this.outcome(task, task.conversation_id, answer?.id.toString() ?? null, null, failure), stopped, inputId);
+    });
+  }
   isBackgroundTask(task: TaskRecord): boolean {
     return task.execution === "coordinator" || task.sources.some((source) => source.provider === "scheduled_jobs" && source.account === "local");
   }
@@ -396,22 +416,53 @@ export class TaskStore {
     }
   }
   private async runBackgroundActor(id: string, signal?: AbortSignal): Promise<void> {
-    if (!this.codex) throw new TaskError("Native Codex execution is unavailable; its input is retained");
-    await this.codex.run(id, signal);
+    for (;;) {
+      signal?.throwIfAborted();
+      const task = await this.get(id), input = task.pending[0];
+      if (!input) return;
+      const executor = await this.executor(task, input);
+      if (executor === "pi") {
+        if (!this.pi) throw new TaskError("Background Pi execution is unavailable; its input is retained");
+        if (!await this.session.commit(tx => this.pi?.receiptIn(tx, id, input.id), BACKGROUND_CONTEXT)) {
+          const inspect = this.inspectLegacyWorker;
+          await this.releaseLegacyWorker(task, inspect && (command => inspect(command, signal ?? new AbortController().signal)), true, true);
+        }
+        await this.pi.run(task, input, signal);
+      } else {
+        if (!this.codex) throw new TaskError("Native Codex execution is unavailable; its input is retained");
+        await this.codex.run(id, signal, input.id);
+      }
+    }
+  }
+  /** An existing turn always keeps its original owner. A newly admitted
+   * source check stays private even if an earlier input created a native chat. */
+  private async executor(task: TaskRecord, input: TaskInput): Promise<"pi" | "codex"> {
+    return this.session.commit(async tx => {
+      if (await this.codex?.turnIn(tx, task.id, input.id) != null) return "codex";
+      if (input.notice_entry !== undefined) return "codex";
+      const review = (await tx.doc(ReviewInputs, JSON.stringify([task.id, input.id]), null)).receipt;
+      if (review?.surface_reason) return "codex";
+      if (review || input.scheduled || task.workflow || task.sources.some(s => s.provider === "scheduled_jobs" && s.account === "local")) return "pi";
+      if ((await tx.doc(NativeAdmissions, JSON.stringify([task.id, input.id]), null)).private) return "pi";
+      return "codex";
+    }, BACKGROUND_CONTEXT);
   }
   /** Start admitted work without waiting for its native turn to finish. */
   async wakeBackground(id: string, signal?: AbortSignal): Promise<TaskRecord> {
     signal?.throwIfAborted();
-    if (!this.codex) throw new TaskError("Native Codex execution is unavailable; its input is retained");
+    if (!this.codex && !this.pi) throw new TaskError("Background execution is unavailable; its input is retained");
     void this.runBackground(id).catch(() => {});
     return this.get(id);
   }
   /** Rebind only admitted work. Open or waiting task metadata alone is not a new turn. */
   async resumeBackground(): Promise<void> {
-    if (!this.codex) return;
-    for (const task of await this.list()) if (task.pending.length && task.worker.state === "unassigned" &&
-      (this.isBackgroundTask(task) || task.pending.some(input => input.id.startsWith("source-review:")))) {
-      void this.runBackground(task.id).catch(() => {});
+    if (!this.codex && !this.pi) return;
+    for (const task of await this.list()) {
+      const first = task.pending[0];
+      if (!first || task.worker.state !== "unassigned") continue;
+      const known = this.isBackgroundTask(task) || task.pending.some(input => input.id.startsWith("source-review:"));
+      const admission = known ? null : await this.session.snapshot(NativeAdmissions, JSON.stringify([task.id, first.id]), BACKGROUND_CONTEXT);
+      if (known || admission?.private && admission.hash === admissionHash(first)) void this.runBackground(task.id).catch(() => {});
     }
   }
   /** Resume one recorded workflow without scanning unrelated retained actors. */
@@ -421,8 +472,15 @@ export class TaskStore {
     await this.runBackground(id);
   }
   async interruptBackground(conversationId: string): Promise<boolean> {
-    const task = (await this.list()).find(task => task.conversation_id === conversationId);
-    if (!task || !this.codex) return false;
+    const owner = await this.findOwner(conversationId);
+    const task = owner?.agent ? undefined : owner?.task;
+    const input = task?.pending[0];
+    if (!task || !input) return false;
+    if (await this.executor(task, input) === "pi") {
+      if (!this.pi) throw new TaskError("Pi execution is unavailable");
+      return this.pi.interrupt(task, input);
+    }
+    if (!this.codex) return false;
     const admission = this.workflowAdmissions.get(task.id);
     admission?.controller.abort();
     const stopped = this.codex.interrupt(task.id);
@@ -433,7 +491,7 @@ export class TaskStore {
   async detachBackground(): Promise<void> {
     const admissions = [...this.workflowAdmissions.values()];
     for (const admission of admissions) admission.controller.abort();
-    await Promise.all([this.codex?.detach(), ...admissions.map(admission => admission.finished.catch(() => {}))]);
+    await Promise.all([this.pi?.detach(), this.codex?.detach(), ...admissions.map(admission => admission.finished.catch(() => {}))]);
   }
   async attachmentRefs(ids: readonly string[] = []): Promise<AttachmentRef[]> {
     if (ids.length === 0) return [];
@@ -565,7 +623,7 @@ export class TaskStore {
     return this.get(id);
   }
   guardResources(resources: { attach(taskId: string): Promise<void> }): void { this.resources = resources; }
-  isRunning(id: string): boolean { return this.codex?.running(id) === true || this.workflowAdmissions.has(id); }
+  isRunning(id: string): boolean { return this.pi?.running(id) === true || this.codex?.running(id) === true || this.workflowAdmissions.has(id); }
   private actor(task: TaskRecord, agentId?: string): TaskRecord | TaskAgentRecord {
     if (agentId === undefined) return task;
     const agent = task.agents.find((item) => item.id === agentId);
@@ -986,23 +1044,30 @@ export class TaskStore {
   /** New work admitted explicitly by a coordinator, retry or recovery operation.
    * Its receipt distinguishes it from unmarked interactive outboxes on upgrade. */
   async enqueueNative(id: string, input: TaskInput): Promise<TaskRecord> {
-    return this.enqueueInput(id, input, undefined, true);
+    return this.enqueueInput(id, input, undefined, "native");
+  }
+  async enqueuePrivate(id: string, input: TaskInput): Promise<TaskRecord> {
+    return this.enqueueInput(id, input, undefined, "private");
   }
   /** Recovery admission rechecks its owned deadline after resource attachment,
    * on the same mutation line that would append and reopen the task. */
   async enqueueWorkflowRecovery(id: string, content: string, inputId: string,
     current: (tx: Tx, task: TaskRecord) => Promise<boolean>): Promise<TaskRecord> {
-    return this.enqueueInput(id, { id: inputId, content, mode: "follow_up" }, undefined, true, current);
+    return this.enqueueInput(id, { id: inputId, content, mode: "follow_up" }, undefined, "private", current);
   }
   /** The dedicated request namespace and exact receipt survive outbox
    * consumption. Reopening or another reviewer cannot reinterpret an admitted
    * intent as a different body, sender or inference budget. */
   async enqueueReviewIn(tx: Tx, input: { task_id: string; content: string; input_id: string;
-    sender_conversation_id: string; work_class: InferenceClass; keys?: string[]; work_url?: string }): Promise<void> {
+    sender_conversation_id: string; work_class: InferenceClass; keys?: string[]; work_url?: string; surface_reason?: string }): Promise<void> {
     validateInput(input.content);
     if (!input.input_id.startsWith("source-review:") || input.input_id.length > 512) throw new TaskError("A source review input needs its stable request namespace");
     const task = await this.taskIn(tx, input.task_id);
     if (task === undefined) throw new TaskError("Unknown source review task");
+    if (input.surface_reason !== undefined && (!input.surface_reason.trim() || task.workflow ||
+        task.sources.some(source => source.provider === "scheduled_jobs" && source.account === "local"))) {
+      throw new TaskError("A surfaced chat needs a concrete user-facing reason and cannot replace a scheduled workflow");
+    }
     const native: unknown = Number(task.conversation_id), senderId: unknown = Number(input.sender_conversation_id);
     if (!conversationIdentity(native) || native.toString() !== task.conversation_id ||
       !conversationIdentity(senderId) || senderId.toString() !== input.sender_conversation_id) throw new TaskError("Source review conversation identity is invalid");
@@ -1013,7 +1078,7 @@ export class TaskStore {
     const hash = reviewHash(input.content, sender, input.work_class);
     const receipt = await tx.doc(ReviewInputs, JSON.stringify([task.id, input.input_id]), null);
     if (receipt.receipt !== null) {
-      if (receipt.receipt.hash !== hash || receipt.receipt.sender !== input.sender_conversation_id || receipt.receipt.work_class !== input.work_class ||
+      if (receipt.receipt.hash !== hash || receipt.receipt.surface_reason !== input.surface_reason || receipt.receipt.sender !== input.sender_conversation_id || receipt.receipt.work_class !== input.work_class ||
           receipt.receipt.keys !== undefined && (JSON.stringify(receipt.receipt.keys) !== JSON.stringify(input.keys) || receipt.receipt.work_url !== input.work_url)) {
         throw new TaskError("A source review input ID cannot be reused with different content, sender or inference class");
       }
@@ -1029,12 +1094,12 @@ export class TaskStore {
     const workClass = task.workflow?.job.priority === "critical" ? "critical" : input.work_class;
     await this.inference.assignClassIn(tx, { id: native }, workClass, task.workflow?.job.id);
     await this.indexTaskIn(tx, task, task.sources);
-    receipt.receipt = { hash, sender: input.sender_conversation_id, work_class: input.work_class, ...(input.keys === undefined ? {} : { keys: input.keys }), ...(input.work_url === undefined ? {} : { work_url: input.work_url }) };
+    receipt.receipt = { hash, ...(input.surface_reason ? { surface_reason: input.surface_reason } : {}), sender: input.sender_conversation_id, work_class: input.work_class, ...(input.keys === undefined ? {} : { keys: input.keys }), ...(input.work_url === undefined ? {} : { work_url: input.work_url }) };
   }
   async enqueueScheduled(id: string, content: string, occurrence: ScheduledOccurrence): Promise<TaskRecord> {
     return this.enqueueInput(id, { id: occurrence.id, content, scheduled: occurrence });
   }
-  private async enqueueInput(id: string, input: TaskInput, delivered?: TaskOutcome, native = false,
+  private async enqueueInput(id: string, input: TaskInput, delivered?: TaskOutcome, executor?: "private" | "native",
     current?: (tx: Tx, task: TaskRecord) => Promise<boolean>): Promise<TaskRecord> {
     validateInput(input.content, input.attachments);
     if (input.attachments?.length) {
@@ -1059,7 +1124,11 @@ export class TaskStore {
       await this.updateIn(tx, id, async task => {
         if (!validate(task)) {
           task.pending.push(input);
-          if (native) (await tx.doc(NativeAdmissions, JSON.stringify([id, input.id]), null)).hash = admissionHash(input);
+          if (executor) {
+            const admission = await tx.doc(NativeAdmissions, JSON.stringify([id, input.id]), null);
+            admission.hash = admissionHash(input);
+            if (executor === "private") admission.private = true;
+          }
         }
         // Scheduling a recovery supplies no new verified workflow progress.
         if (!current) task.state = { state: "open" };
@@ -1079,8 +1148,9 @@ export class TaskStore {
   }
   async reconcileLegacyWorker(id: string, call: HostCall): Promise<TaskRecord> {
     const task = await this.get(id);
-    const changed = await this.releaseLegacyWorker(task, call);
-    return changed && task.pending.length ? this.wakeBackground(id) : this.get(id);
+    const first = task.pending[0], privateInput = first !== undefined && await this.executor(task, first) === "pi";
+    const changed = await this.releaseLegacyWorker(task, call, false, privateInput);
+    return (changed || privateInput) && task.pending.length ? this.wakeBackground(id) : this.get(id);
   }
   /** A prior Pi admission may cross the native boundary only after its exact
    * unplaced submission was retired in the same transaction as its inbox item. */
@@ -1091,7 +1161,7 @@ export class TaskStore {
     return prior.status !== "unanswered" || prior.reason !== "aborted" ||
       (await tx.doc(RetiredPiInputs, key, null)).submission !== prior.id;
   }
-  private async verifiedBackgroundInputIn(tx: Tx, task: TaskRecord, input: TaskInput): Promise<boolean> {
+  async verifiedBackgroundInputIn(tx: Tx, task: TaskRecord, input: TaskInput): Promise<boolean> {
     const taskId = task.id;
     if (input.origin !== undefined || input.attachments?.length) return false;
     if (input.scheduled !== undefined) return input.scheduled.id === input.id && input.sender === undefined;
@@ -1129,7 +1199,7 @@ export class TaskStore {
     const inspect = this.inspectLegacyWorker;
     return this.releaseLegacyWorker(task, inspect && (command => inspect(command, signal)), true);
   }
-  private async releaseLegacyWorker(task: TaskRecord, call: HostCall | undefined, nativeOwner = false): Promise<boolean> {
+  private async releaseLegacyWorker(task: TaskRecord, call: HostCall | undefined, nativeOwner = false, privateInput = false): Promise<boolean> {
     const id = task.id, worker = task.worker;
     if (worker.state === "bound") {
       if (!call || !worker.host.host_id || worker.binding.host_id !== worker.host.host_id) {
@@ -1161,7 +1231,11 @@ export class TaskStore {
         queued.set(prior.id, input);
       }
       const live = await tx.doc(LiveDoc, conversation.id);
-      if (live.run !== undefined || live.runFailure !== undefined) throw new TaskError("The original conversation has unsettled execution");
+      if (live.run !== undefined || live.runFailure !== undefined && !(current.pending[0] &&
+          (await Promise.all(live.runFailure.inputs.map(async submission => {
+            const input = await tx.submission(submission);
+            return input?.requestId !== undefined && (await this.pi?.receiptIn(tx, id, input.requestId)) != null;
+          }))).every(Boolean))) throw new TaskError("The original conversation has unsettled execution");
       const inbox = await tx.doc(InboxDoc, conversation.id);
       const admitted = inbox.items.filter(item => item.mode !== "write");
       if (admitted.length !== queued.size) throw new TaskError("The original conversation's queue does not match its admitted receipts");
@@ -1183,13 +1257,16 @@ export class TaskStore {
       for (const input of current.pending) if (!await this.verifiedBackgroundInputIn(tx, current, input)) {
         throw new TaskError("Only admitted source and job work can move to Codex");
       }
-      if (worker.state === "unassigned" && !queued.size) return false;
+      if (privateInput && queued.size && (queued.size !== 1 || queued.values().next().value?.id !== current.pending[0]?.id)) {
+        throw new TaskError("The retained Pi queue needs an individual input owner before execution");
+      }
+      if (worker.state === "unassigned" && (privateInput || !queued.size)) return false;
       if (!nativeOwner && this.isRunning(id)) throw new TaskError("The native task already has an execution owner");
-      for (const [submission, input] of queued) {
+      if (!privateInput) for (const [submission, input] of queued) {
         tx.settleSubmission(submission, { status: "unanswered", reason: "aborted" });
         (await tx.doc(RetiredPiInputs, JSON.stringify([id, input.id]), null)).submission = submission;
       }
-      inbox.items = inbox.items.filter(item => !queued.has(item.id));
+      if (!privateInput) inbox.items = inbox.items.filter(item => !queued.has(item.id));
       await this.updateIn(tx, id, record => { record.worker = { state: "unassigned" }; });
       await tx.appendEntry(AllocationDecisionEntry, conversation.id, { data: { task_id: id, operation: "reconcile",
         previous: worker, current: { state: "unassigned" }, result: { type: "written" },

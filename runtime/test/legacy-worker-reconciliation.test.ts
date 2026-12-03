@@ -57,7 +57,7 @@ async function queued(app: App, conversationId: string, requestId: string, place
   }, BACKGROUND_CONTEXT);
 }
 
-for (const bound of [true, false]) test(`a fresh job moves an exact unplaced Pi admission to Codex once across restart, bound=${bound}`, async () => {
+for (const bound of [true, false]) test(`a fresh job continues the exact unplaced Pi admission once across restart, bound=${bound}`, async () => {
   const directory = await mkdtemp(join(tmpdir(), "reconcile-worker-")); let app = await openScheduled(directory);
   const starts: string[] = []; let probes = 0;
   try {
@@ -65,17 +65,18 @@ for (const bound of [true, false]) test(`a fresh job moves an exact unplaced Pi 
     await app.tasks.enqueueScheduled(id, "Run just this admitted occurrence", scheduledOccurrence);
     const receipt = await queued(app, before.conversation_id, request);
     app.tasks.useCodex(native(starts), async command => { probes++; return absent(command); });
+    app.faux.setResponses([fauxAssistantMessage("Verified original work")]);
     await app.tasks.runBackground(id);
     assert.equal(probes, bound ? 1 : 0);
     assert.equal((await app.tasks.get(id)).worker.state, "unassigned");
     assert.equal((await app.tasks.get(id)).pending.length, 0);
-    assert.equal(starts.length, 1);
+    assert.equal(starts.length, 0);
     const conversation = await app.tasks.conversation(before.conversation_id);
     const retired = await app.session.commit(tx => tx.submissionByRequest(conversation.id, request), BACKGROUND_CONTEXT);
-    assert.equal(retired?.id, receipt); assert.equal(retired?.status, "unanswered");
+    assert.equal(retired?.id, receipt); assert.equal(retired?.status, "done");
     assert.equal((await app.session.snapshot(InboxDoc, conversation.id, BACKGROUND_CONTEXT))?.items.length, 0);
     await app.close(); app = await openScheduled(directory); app.tasks.useCodex(native(starts), absent);
-    await app.tasks.runBackground(id); assert.equal(starts.length, 1);
+    await app.tasks.runBackground(id); assert.equal(starts.length, 0);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 test("absent Rex proof releases an idle source anchor but preserves present, placed and unrelated inputs", async () => {
@@ -141,7 +142,7 @@ test("a verified review receipt and retained peer follow-up use the same native 
     const sender = { type: "task", conversation_id: peer.conversation_id, task_id: peer.id, title: peer.title } satisfies import("../src/generated/TaskMessageSender.js").TaskMessageSender;
     await app.tasks.enqueue(owner.id, text, "peer-follow-up", undefined, "follow_up", undefined, undefined, sender);
     const coordinator = await app.session.root(BACKGROUND_CONTEXT);
-    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: owner.id, content: "Check the admitted change",
+    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: owner.id, content: "Check the admitted change", surface_reason: "Direct user-facing PR review",
       input_id: "source-review:fixture", sender_conversation_id: coordinator.id.toString(), work_class: "review", keys: [] }), BACKGROUND_CONTEXT);
     await app.tasks.runBackground(owner.id);
     assert.equal(starts.length, 2); assert.ok(prompts[0]?.includes(peerContext(text, sender)));
@@ -162,9 +163,10 @@ test("a legacy quota continuation requires the exact old failure and preserves i
           entry: entry.id, reason: "model_error", detail: genuine ? "subscription_sharing_usage_limit_exceeded" : "Unknown effect" });
       }, BACKGROUND_CONTEXT);
       await app.tasks.enqueue(task.id, quotaRecoveryText(request), "quota-recovery:" + old.id, undefined, "follow_up");
+      if (genuine) app.faux.setResponses([fauxAssistantMessage("Checked the original effect")]);
       if (genuine) await app.tasks.runBackground(task.id); else await assert.rejects(app.tasks.runBackground(task.id), /source and job/);
       assert.deepEqual(await app.session.commit(tx => tx.submissionByRequest(conversation.id, request), BACKGROUND_CONTEXT), old);
     }
-    assert.equal(starts.length, 1);
+    assert.equal(starts.length, 0);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });

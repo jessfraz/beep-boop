@@ -350,6 +350,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
                 | RuntimeCommand::ListTasks
                 | RuntimeCommand::SearchTasks { .. }
                 | RuntimeCommand::ReadTask { .. }
+                | RuntimeCommand::StopTask { .. }
                 | RuntimeCommand::RevokeAllocation { .. }
                 | RuntimeCommand::ReconcileLegacyWorker { .. }
                 | RuntimeCommand::ImportCodex { .. }

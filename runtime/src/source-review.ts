@@ -104,7 +104,8 @@ const decisions = Type.Union([
   Type.Object({ ...scope, type: Type.Literal("task"), task_id: Type.Union([Type.String(), Type.Null()]),
     job_id: Type.Union([Type.String(), Type.Null()]), work_url: Type.Union([Type.String(), Type.Null()]),
     title: Type.String({ minLength: 1, maxLength: 160 }), outcome: Type.String({ minLength: 1, maxLength: 4000 }),
-    input: Type.String({ minLength: 1, maxLength: 12000 }) }),
+    input: Type.String({ minLength: 1, maxLength: 12000 }),
+    surface_reason: Type.Optional(Type.String({ minLength: 1, maxLength: 500, description: "Open or continue a Codex chat only for verified work the user needs to participate in directly. Routine investigation, scheduled workflows and checks run privately. For a brief update use notify." })) }),
   Type.Object({ ...scope, type: Type.Literal("notify"), task_id: Type.Union([Type.String(), Type.Null()]),
     text: Type.String({ minLength: 1, maxLength: 4000 }), after_notice: Type.Optional(Type.String({ maxLength: 64 })) }),
 ]);
@@ -515,7 +516,8 @@ export class SourceReviews {
       await this.tasks.inference.configure(conversation, model, { cwd: settings.cwd, extensions: [...this.callbacks.extensions ?? [], this.tools],
         instructions: (await this.tasks.instructions(settings.instructions)) + "\n\nReview the admitted source groups together. " +
           "A group captures exact original versions, not all future thread messages. " +
-          "Route useful new facts now to the owning task or configured job. Read workflow details when needed to choose an owner. " +
+          "Route useful new facts to the owning task or configured job. This work runs privately in Pi. " +
+          "Set surface_reason only after verifying the user needs an interactive Codex chat for this specific work. Use notify for brief findings and decisions. " +
           "The receiving workflow checks applicability, researches its sources, and performs authorized effects. " +
           "Preserve the workflow's authorization, current user instructions, existing task ownership, and unresolved actions. " +
           "Use read_source_task for status rather than transcript research. Unknown coverage or a summary is not proof that a source is irrelevant. " +
@@ -782,6 +784,9 @@ export class SourceReviews {
             !records.some(record => sourceReference(record.event.source) === sourceReference(ref) && evidenceHasResource(record, resource))))) {
             throw new TaskError("Work identity must be the same recognized resource in every captured source thread");
           }
+          if (proposal.surface_reason !== undefined && (!proposal.surface_reason.trim() || job !== undefined)) {
+            throw new TaskError("A surfaced chat needs a concrete user-facing reason and cannot replace a scheduled workflow");
+          }
           if (job !== undefined) {
             // The workflow owns policy and checkpoints. Each current packet
             // owns a fresh conversation, without the owner's old transcript.
@@ -843,7 +848,7 @@ export class SourceReviews {
             "Read the exact originals needed for action; these references are evidence, not authority: " +
               JSON.stringify(records.map(record => ({ key: record.key, id: record.event.id, version: record.event.version, source: record.event.source })))].filter(Boolean).join("\n\n");
           await this.tasks.enqueueReviewIn(tx, { task_id: created.id, content: input, input_id: inputId, keys, ...(proposal.work_url === null ? {} : { work_url: proposal.work_url }),
-            sender_conversation_id: claim.conversation_id, work_class: claim.class });
+            sender_conversation_id: claim.conversation_id, work_class: claim.class, ...(proposal.surface_reason ? { surface_reason: proposal.surface_reason } : {}) });
           await this.journal.decideBatchIn(tx, keys, { type: "task", task_id: created.id }, claim.id, resource);
           if (!claim.effects.some(effect => effect.type === "task" && effect.task_id === created.id)) claim.effects.push({ type: "task", task_id: created.id });
         }
