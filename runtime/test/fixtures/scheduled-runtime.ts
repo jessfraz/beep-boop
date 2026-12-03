@@ -86,7 +86,7 @@ export function nativeJobs(app: Awaited<ReturnType<typeof openScheduled>>) {
       if (!native.online) throw new Error("The native execution host is offline");
       return { host_id: node.host_id, thread_id: null, cwd: task.workflow?.job.cwd ?? node.home_directory };
     },
-    context: async () => "Current standing instructions.",
+    sourceContext: async () => "",
     async call(host, request) {
       if (!native.online || host !== node.host_id) throw new Error("The native execution host is offline");
       switch (request.type) {

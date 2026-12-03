@@ -5,7 +5,6 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDocFamily, defineEntry, type Tx } from "@earendil-works/pi-durable";
 import type { HostCommand } from "./generated/HostCommand.js";
 import type { HostResult } from "./generated/HostResult.js";
-import type { TaskInput } from "./generated/TaskInput.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { TaskState } from "./generated/TaskState.js";
 import { TaskError, type TaskStore } from "./tasks.js";
@@ -27,7 +26,7 @@ export type CodexTransport = {
   call(hostId: string, request: Request, signal: AbortSignal): Promise<HostResult>;
   target(task: TaskRecord): Promise<Target>;
   discover?(source: { keys: string[]; work_url?: string }, signal: AbortSignal): Promise<{ host_id: string; thread_id: string } | undefined>;
-  context(task: TaskRecord, input: TaskInput, keys: readonly string[], signal: AbortSignal): Promise<string>;
+  sourceContext(keys: readonly string[]): Promise<string>;
 };
 
 class BeforeDispatch extends Error {}
@@ -165,7 +164,7 @@ export class CodexWork {
           request = { type: "post_notice", thread_id: target.thread_id, input_id: marker(key), text: input.content };
         } else {
           const keys = source.keys;
-          const context = await this.transport.context(task, input, keys, signal);
+          const context = keys.length ? await this.transport.sourceContext(keys) : "";
           const model = input.scheduled?.job.model ?? task.workflow?.job.model ?? task.model;
           if (model && !["openai", "openai-codex"].includes(model.provider)) throw new TaskError("This workflow's configured model requires another agent");
           // A workflow evidence packet already supplies its exact originals in
