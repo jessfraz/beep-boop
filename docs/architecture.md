@@ -121,8 +121,15 @@ After confirming permanent deletion of private background chats, run
 The manifest comes from a pre-deletion audit of native turns and input:
 every turn must be Beep Boop work, with no human messages or steering.
 
+For a legacy workflow peer input, include an entry in `peer_turns` with its
+`turn_id`, native `client_id`, `sender_task`, Pi `call_id`, and numeric
+`sender_entry` and `result_entry` IDs. The coordinator matches the retained
+native user message against the sending workflow's completed `message_task`
+call and successful reply.
+
 The coordinator checks both native catalogs on each named host, saved private
 admissions and available imported user messages. It releases each idle binding
 in one transaction and retains the original chat identity on its private turn
-receipts. The same manifest can be retried after interruption. When new source
+receipts and scrubs their published and staged search entries. The same
+manifest can be retried after interruption. When new source
 work needs the user, the task can then find or create its next Codex chat.

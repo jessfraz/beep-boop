@@ -7,13 +7,15 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { scheduledTaskId } from "../src/scheduled.js";
+import { Type } from "typebox";
+import { exampleJob } from "./fixtures/background-runtime.js";
 import { Owners } from "../src/codex-work.js";
 import { retirePrivateChats } from "../src/retired-codex.js";
 import { Retrieval } from "../src/retrieval.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
-import { createRegistry, defineDocFamily, Harness } from "@earendil-works/pi-durable";
+import { createRegistry, defineDocFamily, defineExtension, defineTool, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { HistoryStore, ImportedItemEntry, ImportedThreadEntry, importedText } from "../src/history.js";
 import { HistoryObservation } from "../src/history-revisions.js";
@@ -635,6 +637,70 @@ test("private retirement preserves a chat containing a human steering message", 
     await assert.rejects(retirePrivateChats(app.tasks, app.storage, app.imported, manifest, async () => ({ threads: [], next_cursor: null })), /additional user input/);
     assert.deepEqual((await app.tasks.get(task.id)).sources, [{ provider: "codex", account: native.host_id, thread_id: native.thread.id }]);
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("retiring a verified Pi peer hides its existing search and staging rows and preserves other inputs", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "retired-peer-")), app = await open(directory), path = join(directory, "search.sqlite");
+  const retrieval = new Retrieval(app.session, app.imported, app.tasks, path, app.storage);
+  try {
+    const receiver = await app.tasks.create({ title: "Check a finding", outcome: "Finish the source review" });
+    const sender = await app.tasks.create({ title: "Daily check", outcome: "Check sources",
+      workflow: { job: exampleJob(), owner_task_id: receiver.id, work_key: "occurrence:daily" } });
+    const actor = await app.tasks.conversation(sender.conversation_id), input = randomUUID();
+    const peerText = "backgroundamber", native = batch([]);
+    const ext = defineExtension({ name: "legacy-peer", tools: [defineTool({ name: "message_task", description: "Send work to a task",
+      parameters: Type.Object({ task_id: Type.String(), input: Type.String() }),
+      async execute(args) {
+        await app.tasks.enqueueNative(args.task_id, { id: input, content: args.input, sender: {
+          type: "task", task_id: sender.id, conversation_id: sender.conversation_id, title: sender.title } });
+        return { output: [{ type: "text", text: JSON.stringify({ task_id: args.task_id, conversation_id: receiver.conversation_id, input_id: input }) }] };
+      } })] });
+    app.registry.install(ext);
+    await actor.configure({ model: { provider: "openai", modelId: "fixture" }, extensions: [ext] }, BACKGROUND_CONTEXT);
+    const call = fauxToolCall("message_task", { task_id: receiver.id, input: peerText });
+    app.faux.setResponses([fauxAssistantMessage([call], { stopReason: "toolUse" }), fauxAssistantMessage("Done")]);
+    await (await actor.submit({ type: "input", content: "Run the scheduled check" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    await actor.waitForIdle(BACKGROUND_CONTEXT);
+    let client = "", prompt = "";
+    app.tasks.useCodex({ available: () => true, target: async () => assert.fail(), sourceContext: async () => "",
+      async call(_host, request) {
+        if (request.type === "start_turn") { client = request.input_id; prompt = request.prompt;
+          return { type: "codex", response: { type: "accepted", turn_id: "turn-one" } }; }
+        if (request.type === "turn_state") return { type: "codex", response: { type: "completed", text: "Checked" } };
+        return assert.fail("unexpected dispatch");
+      } });
+    await app.tasks.codex!.bind(receiver.id, native.host_id, native.thread.id);
+    await app.tasks.runBackground(receiver.id);
+    const user = { ...item("item1", prompt), data: { type: "userMessage", id: "item1", clientId: client, content: [{ type: "text", text: prompt }] } };
+    const saved = await app.imported.import({ ...native, items: [user] });
+    await retrieval.sync(privateTestHost, true);
+    assert.equal((await retrieval.snapshot(peerText, [], 8)).candidates.length, 1);
+    const db = new DatabaseSync(path, { allowExtension: true });
+    try {
+      db.loadExtension(process.env.AGENT_SQLITE_VEC!);
+      db.prepare(`INSERT INTO staging(conversation_id,run,entry_id,ordinal,part,hash,text,source_set,embedding)
+        SELECT c.conversation_id,'interrupted',c.entry_id,c.ordinal,c.part,c.hash,c.text,c.source_set,v.embedding
+        FROM chunks c JOIN chunk_vectors v ON v.rowid=c.id WHERE c.conversation_id=?`).run(saved.conversation.conversation_id);
+      const entries = (await actor.entries({}, 24, undefined, BACKGROUND_CONTEXT)).items;
+      const assistant = entries.find(e => e.kind === "pi.assistant" && e.model?.some(m => m.role === "assistant" && m.content.some(b => b.type === "toolCall" && b.id === call.id)));
+      const result = entries.find(e => e.kind === "pi.tool-result"); assert.ok(assistant && result);
+      const peer = { turn_id: "turn-one", client_id: client, sender_task: sender.id, sender_entry: assistant.id, result_entry: result.id, call_id: call.id };
+      const chat = { task_id: receiver.id, host_id: native.host_id, thread_id: native.thread.id, turn_ids: ["turn-one"] };
+      const retire = (peer_turns: typeof peer[]) => retirePrivateChats(app.tasks, app.storage, app.imported, [{ ...chat, peer_turns }], async () => ({ threads: [], next_cursor: null }));
+      await assert.rejects(retire([]), /personal or unverified/);
+      await assert.rejects(retire([{ ...peer, call_id: "other-call" }]), /matching successful/);
+      await assert.rejects(retire([{ ...peer, client_id: "unbound" }]), /native client marker/);
+      assert.ok(Number(db.prepare("SELECT count(*) n FROM staging WHERE conversation_id=?").get(saved.conversation.conversation_id)?.n) > 0);
+      await retire([peer]); await retrieval.scrubPrivateHistory();
+      assert.equal(db.prepare("SELECT count(*) n FROM staging WHERE conversation_id=?").get(saved.conversation.conversation_id)?.n, 0);
+      assert.equal(db.prepare("SELECT count(*) n FROM chunks WHERE conversation_id=?").get(saved.conversation.conversation_id)?.n, 0);
+      await app.imported.import({ ...native, thread: { ...native.thread, version: "v2", updated_at: 4 },
+        items: [user, { ...item("item2", "personalquartz"), turn_id: "human-turn" }] });
+      await retrieval.sync(privateTestHost, true);
+      assert.equal((await retrieval.snapshot("personalquartz", [], 8)).candidates.length, 1);
+      assert.equal((await retrieval.snapshot(peerText, [], 8)).candidates.length, 0);
+    } finally { db.close(); }
+  } finally { await retrieval.close(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
 test("private native reviews leave published search and remain private after reimport, while personal turns and titles survive", async () => {

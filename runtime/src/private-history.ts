@@ -50,7 +50,8 @@ export class PrivateHistory {
         const target = receipt.retired_target ?? (await session.snapshot(Targets, id, BACKGROUND_CONTEXT))?.target;
         if (!target?.thread_id) continue;
         const owner = await session.snapshot(Owners, JSON.stringify([target.host_id, target.thread_id]), BACKGROUND_CONTEXT);
-        if (owner?.task_id !== id || !await this.tasks.privateNativeInput(await this.tasks.get(id), inputId)) continue;
+        if (owner?.task_id !== id || !(receipt.retired_target && owner.retired) &&
+            !await this.tasks.privateNativeInput(await this.tasks.get(id), inputId)) continue;
         const list = receipts.get(target.thread_id) ?? [];
         list.push({ marker: marker(document.key), turn: turn.status === "reserved" ? null : turn.turn_id });
         receipts.set(target.thread_id, list);

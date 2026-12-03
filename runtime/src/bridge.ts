@@ -394,8 +394,9 @@ async function handle(request: RuntimeRequest): Promise<void> {
       case "codex_threads":
         emit(id, { type: "codex_threads", page: await listCodex(command.host_id, command.archived, command.cursor) }); break;
       case "retire_private_codex_chats": {
-        const { tasks, storage, histories } = await app();
-        await retirePrivateChats(tasks, storage, histories, command.chats, listCodex); break;
+        const { tasks, storage, histories, retrieval } = await app();
+        await retirePrivateChats(tasks, storage, histories, command.chats, listCodex);
+        await retrieval.scrubPrivateHistory(); break;
       }
       case "import_codex": {
         const application = await app(); const available = await application.environment.environment();

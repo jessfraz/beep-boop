@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, defineDocFamily, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { retainedChild } from "./fixtures/retained-task.js";
 import { retirePrivateChats } from "../src/retired-codex.js";
 import { HistoryStore } from "../src/history.js";
 import { Turns } from "../src/codex-work.js";
@@ -216,6 +217,9 @@ test("verified retirement lets a resolved source task reopen in a new chat and s
     }), /task is active/);
     assert.equal((await app.tasks.get(task.id)).pending.length, 1);
     assert.equal(await app.tasks.interruptBackground(task.conversation_id), true);
+    await retainedChild(app, task.id, { id: "old-child", title: "Old check", outcome: "Review the source", input: "Review", inputId: "child-input" });
+    await assert.rejects(retire(), /task is active/);
+    await app.tasks.update(task.id, actor => { actor.agents[0]!.state = { state: "done" }; actor.agents[0]!.pending = []; });
     await retire();
     assert.deepEqual((await app.tasks.get(task.id)).sources, []);
     const saved = await app.session.snapshot(Turns, privateKey, BACKGROUND_CONTEXT);
