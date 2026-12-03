@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDocFamily, defineTask, type TaskId } from "@earendil-works/pi-durable";
 import { CodexInbox } from "../src/codex-inbox.js";
+import { marker, Turns } from "../src/codex-work.js";
 import { scheduledTaskId } from "../src/scheduled.js";
 import type { ScheduledJob } from "../src/generated/ScheduledJob.js";
 import type { TaskRecord } from "../src/generated/TaskRecord.js";
@@ -68,20 +69,43 @@ test("a queued scheduler diagnostic stays local while the Inbox delivers a workf
     }, BACKGROUND_CONTEXT);
     await app.tasks.update(id, saved => { saved.pending.push({ id: "notice:" + legacy.id, content: "Tracking is delayed.", notice_entry: legacy.id.toString() }); });
     const inbox = new CodexInbox(app.tasks); await inbox.prepare(app.storage);
-    await root.commit(async tx => {
+    const [accepted, missing] = await root.commit(async tx => {
+      const accepted = await tx.appendEntry(UserNoticeEntry, root.id, { data: legacy.data });
+      const missing = await tx.appendEntry(UserNoticeEntry, root.id, { data: legacy.data });
+      for (const entry of [accepted, missing]) {
+        (await tx.doc(Turns, JSON.stringify([id, "notice:" + entry.id]), null)).turn = { status: "reserved" };
+      }
       await tx.appendEntry(UserNoticeEntry, root.id, { data: legacy.data });
       const source = await tx.appendEntry(root.id, { kind: "fixture.verified_shipment", data: {} });
       await tx.appendEntry(UserNoticeEntry, root.id, { data: { task_id: task.id, source_conversation_id: root.id.toString(),
         source_entry_id: source.id.toString(), text: action, notice_origin: { job_id: "tracking", title: "Tracking" } } });
+      return [accepted, missing];
     }, BACKGROUND_CONTEXT);
-    app.tasks.useCodex({ available: () => true, target: async () => ({ host_id: "fixture", cwd: "/workspace", thread_id: null }),
+    const acceptedKey = JSON.stringify([id, "notice:" + accepted.id]), missingKey = JSON.stringify([id, "notice:" + missing.id]);
+    const probes: string[] = [], observed: string[] = [];
+    app.tasks.useCodex({ available: () => true, target: async () => assert.fail("The reservation already has a bound chat"),
       sourceContext: async () => assert.fail("A notice needs no task context"), call: async (_host, request) => {
-        if (request.type === "create_inbox") return { type: "codex", response: { type: "thread", thread_id: "inbox" } };
+        assert.ok("thread_id" in request && request.thread_id === "inbox");
+        if (request.type === "find_turn") {
+          probes.push(request.input_id);
+          if (probes.length === 1) throw new Error("Native lookup unavailable");
+          return { type: "codex", response: { type: "found", turn_id: request.input_id === marker(acceptedKey) ? "original-turn" : null } };
+        }
         if (request.type === "post_notice") { received.push(request.text); return { type: "codex", response: { type: "accepted", turn_id: request.input_id } }; }
-        if (request.type === "turn_state") return { type: "codex", response: { type: "completed", text: "Acknowledged" } };
+        if (request.type === "turn_state") {
+          observed.push(request.turn_id); return { type: "codex", response: { type: "completed", text: "Acknowledged" } };
+        }
         assert.fail("Unexpected native request");
       } });
+    await app.tasks.codex!.bind(id, "fixture", "inbox");
+    await assert.rejects(inbox.deliver(new AbortController().signal), /Native lookup unavailable/);
+    assert.equal((await app.session.snapshot(Turns, acceptedKey, BACKGROUND_CONTEXT))?.turn?.status, "reserved");
+    assert.ok((await app.tasks.get(id)).pending.some(input => input.id === "notice:" + accepted.id));
     await inbox.deliver(new AbortController().signal);
+    assert.deepEqual(probes, [marker(acceptedKey), marker(acceptedKey), marker(missingKey)]);
+    assert.equal((await app.session.snapshot(Turns, acceptedKey, BACKGROUND_CONTEXT))?.turn?.status, "completed");
+    assert.equal((await app.session.snapshot(Turns, missingKey, BACKGROUND_CONTEXT))?.turn?.status, "interrupted");
+    assert.equal(observed[0], "original-turn");
     assert.deepEqual(received, [action]);
     assert.deepEqual((await app.tasks.get(id)).pending, []);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }

@@ -173,7 +173,7 @@ export class CodexWork {
       const obsolete = id === nativeInboxTaskId && noticeEntry !== undefined && input.id === "notice:" + noticeEntry &&
         (previous == null || previous.status === "reserved") &&
         await session.commit(tx => isWorkflowProgressNotice(tx, noticeEntry, input.content), BACKGROUND_CONTEXT);
-      if (obsolete || previous?.status === "completed" || previous?.status === "failed" || previous?.status === "interrupted") {
+      if (obsolete && previous == null || previous?.status === "completed" || previous?.status === "failed" || previous?.status === "interrupted") {
         await this.tasks.update(id, current => { current.pending = current.pending.filter(item => item.id !== input.id); }); continue;
       }
       const target = await this.target(task, signal, source);
@@ -227,6 +227,13 @@ export class CodexWork {
       }
       if (turnId === null) {
         const found = await this.call(target.host_id, { type: "find_turn", thread_id: target.thread_id, input_id: marker(key) }, signal);
+        if (obsolete && found.type === "found" && found.turn_id === null) {
+          await session.commit(async tx => {
+            (await tx.doc(Turns, key, null)).turn = { status: "interrupted", turn_id: null, summary: "Scheduler diagnostic withdrawn before native admission" };
+            await this.tasks.updateIn(tx, id, current => { current.pending = current.pending.filter(item => item.id !== input.id); });
+          }, BACKGROUND_CONTEXT);
+          continue;
+        }
         if (found.type !== "found" || found.turn_id === null) throw new TaskError("Native turn admission is uncertain; the original input is retained without resubmission");
         turnId = found.turn_id;
       }
