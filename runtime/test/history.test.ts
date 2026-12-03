@@ -238,6 +238,39 @@ test("retained cold originals remain readable offline and full user text is avai
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("two native file references retain their own link to the same recorded image after retry", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-history-renditions-"));
+  let app = await open(directory);
+  try {
+    const original = item("image-pair", "Compare both images.");
+    const paths = ["/fixture/before.png", "/fixture/after.png"];
+    original.data = { type: "userMessage", content: paths.map(path => ({ type: "localImage", path })) };
+    const initial = await app.imported.import(batch([original]));
+    const conversation = await app.imported.conversation(initial.conversation.conversation_id);
+    assert.ok(conversation);
+    const entry = (await conversation.entries({ order: "ascending" }, 20, undefined, BACKGROUND_CONTEXT)).items.find(ImportedItemEntry.is);
+    assert.ok(entry);
+
+    const bytes = Buffer.from("synthetic recorded rendition");
+    const sha256 = createHash("sha256").update(bytes).digest("hex");
+    const root = join(directory, "assets"), path = join(root, sha256);
+    await mkdir(root);
+    await writeFile(path, bytes);
+    const image: HistoryAssetRef = { path, item_id: original.id, version: original.version, kind: "inline_media",
+      media_type: "image/png", sha256, size: bytes.length };
+    const renditions = paths.map(source_path => ({ ...image, source_path }));
+    for (const assets of [[renditions[0]!], renditions, renditions]) {
+      assert.equal((await app.imported.import(batch([{ ...original, assets }]))).added_items, 0);
+    }
+    await app.session.close(BACKGROUND_CONTEXT);
+    app = await open(directory);
+    const retained = await app.imported.entry(initial.conversation.conversation_id, entry.id.toString());
+    assert.ok(ImportedItemEntry.is(retained));
+    assert.deepEqual(retained.data.item.assets, renditions);
+    assert.deepEqual(await app.imported.original(retained), original.data);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("media-only evidence versions alias one immutable message and survive reopen without repeating text", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-history-evidence-alias-")); let app = await open(directory);
   try {

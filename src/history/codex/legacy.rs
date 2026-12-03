@@ -3,9 +3,9 @@
 //! and filename together authorize a read.
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io::{BufRead, BufReader, Read, Seek, SeekFrom},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
+    os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
 
@@ -17,7 +17,8 @@ use uuid::Uuid;
 use crate::history::{
     HistoryGapCode, HistoryResponse, HistoryThread,
     codex::{
-        CodexHistory, NativeEntry, PAGE_BYTES, bounded, digest, gap, gap_response, remove_encrypted,
+        CodexHistory, NativeEntry, PAGE_BYTES, bounded, digest, gap, gap_response, open_rollout,
+        remove_encrypted,
     },
 };
 
@@ -96,29 +97,6 @@ struct Header {
     _instructions: serde::de::IgnoredAny,
 }
 
-fn open(home: &Path, path: &Path) -> Result<File> {
-    ensure!(
-        path.starts_with(home) && fs::canonicalize(path)? == path,
-        "Invalid legacy Codex rollout path"
-    );
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let opened = file.metadata()?;
-    let resolved = fs::canonicalize(path)?;
-    ensure!(
-        resolved == path && resolved.starts_with(home),
-        "Legacy rollout escaped Codex home"
-    );
-    let checked = fs::metadata(resolved)?;
-    ensure!(
-        opened.is_file() && opened.dev() == checked.dev() && opened.ino() == checked.ino(),
-        "Legacy rollout changed during open"
-    );
-    Ok(file)
-}
-
 fn line(reader: &mut BufReader<File>, max: usize, buffer: &mut Vec<u8>) -> Result<usize> {
     buffer.clear();
     let n = reader.take(max as u64 + 1).read_until(b'\n', buffer)?;
@@ -183,7 +161,7 @@ fn discover(
             continue;
         };
         let path = entry.path();
-        let file = open(home, &path)?;
+        let file = open_rollout(home, &path)?;
         let meta = file.metadata()?;
         let mut reader = BufReader::new(file);
         let mut buffer = Vec::new();
@@ -292,7 +270,7 @@ impl Rollout {
             ));
         }
         let id = Uuid::parse_str(&self.thread.id)?;
-        let file = open(&self.home, &self.path)?;
+        let file = open_rollout(&self.home, &self.path)?;
         let meta = file.metadata()?;
         let ver = version(id, &meta);
         let mut pos = saved.unwrap_or_else(|| Cursor {

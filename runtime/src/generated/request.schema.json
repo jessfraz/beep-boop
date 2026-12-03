@@ -923,6 +923,13 @@
           "format": "uint64",
           "minimum": 0
         },
+        "source_path": {
+          "description": "Original native local image reference when the bytes are a model-visible rendition.",
+          "type": [
+            "string",
+            "null"
+          ]
+        },
         "version": {
           "type": "string"
         }
