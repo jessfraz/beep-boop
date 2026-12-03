@@ -110,7 +110,7 @@ async function openApplication(): Promise<Application> {
   retirePushDispatcher(registry);
   const tasks = new TaskStore(harness, inference);
   const inbox = new CodexInbox(tasks);
-  await inbox.prepare();
+  await inbox.prepare(storage);
   const progress = new WorkflowProgress(harness, registry, tasks);
   await startup.run("task_migration", () => tasks.prepare());
   const attachments = new AttachmentStore(state); tasks.useAttachments(attachments);

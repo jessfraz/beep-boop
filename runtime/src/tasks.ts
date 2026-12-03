@@ -102,6 +102,9 @@ export const LastTaskNotice = defineDocFamily<{ notice: { id: string; text: stri
   kind: "agent.task.last-notice", scope: "session", family: true, version: 1, initial: () => ({ notice: null }), checkpointWhen: () => true,
 });
 export function noticeTextIdentity(text: string): string { return text.normalize("NFKC").trim().replace(/\s+/gu, " "); }
+export function taskNoticeDigest(taskId: string, text: string): string {
+  return createHash("sha256").update(JSON.stringify([taskId, noticeTextIdentity(text)])).digest("hex");
+}
 export type OutcomeSink = {
   prepare?(): Promise<void>;
   recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string): Promise<void>;
@@ -135,34 +138,32 @@ export async function publishMainNotice(session: Harness, conversation: Conversa
     }) }];
   const data: UserNoticeData = { task_id: taskId, source_conversation_id: conversation.id.toString(),
     source_entry_id: entry.id.toString(), text: notice.text, ...(notice.origin === undefined ? {} : { notice_origin: notice.origin }) };
-  if (notice.inboxOnly) {
-    const identity = taskId === null || notice.requested ? requestId
-      : "task-notice:" + createHash("sha256").update(JSON.stringify([taskId, noticeTextIdentity(notice.text)])).digest("hex");
-    const submitted = await root.submit({ type: "write", requestId: identity, entry: { kind: UserNoticeEntry.kind, data } }, BACKGROUND_CONTEXT);
-    return (await submitted.status(BACKGROUND_CONTEXT)).status === "done" ? "published" : "queued";
-  }
-  const projection = conversation.id === root.id ? null : {
+  const projection = notice.inboxOnly || conversation.id === root.id ? null : {
     requestId: "notice-context:" + JSON.stringify([entry.id.toString(), notice.key]), text: content.map(part => part.text), at: Date.now(),
   };
   const contextWrite = (value: NoticeProjection): SubmissionDraft => ({ type: "write", requestId: value.requestId, entry: {
     kind: "agent.notice_context", model: [{ role: "user", content: value.text.map(text => ({ type: "text", text })), timestamp: value.at }],
   } });
   if (taskId !== null && !notice.requested && previous === undefined) {
-    const taskRequestId = "task-notice:" + createHash("sha256").update(JSON.stringify([taskId, noticeTextIdentity(notice.text)])).digest("hex");
+    const digest = taskNoticeDigest(taskId, notice.text);
+    const taskRequestId = "task-notice:" + digest;
     const admission = await root.commit(async tx => {
       const existing = await tx.submissionByRequest(root.id, taskRequestId);
-      const saved = await tx.doc(PendingNoticeProjection, taskRequestId, null);
       if (existing !== undefined) {
-        const pending = saved.pending;
+        const pending = notice.inboxOnly ? null : (await tx.doc(PendingNoticeProjection, taskRequestId, null)).pending;
         return { id: existing.id, reused: true,
           projection: pending === null ? null : { requestId: pending.requestId, text: [...pending.text], at: pending.at } };
       }
       const id = await root.submit(tx, { type: "write", requestId: taskRequestId, entry: { kind: UserNoticeEntry.kind, data } });
       // Pi admits one submission per commit. Retain the winning projection with
       // its display admission so any retry can finish it using the same identity.
-      saved.pending = projection;
+      if (projection !== null) (await tx.doc(PendingNoticeProjection, taskRequestId, null)).pending = projection;
       const last = await tx.doc(LastTaskNotice, taskId, null);
-      if (!notice.reviewAdmission || last.notice === null) last.notice = { id: taskRequestId.slice("task-notice:".length), text: notice.text };
+      // Review reserves its notice before delivery. A delayed effect or a worker
+      // publishing the same text must preserve the reviewer's comparison token.
+      if (last.notice === null || !notice.reviewAdmission && noticeTextIdentity(last.notice.text) !== noticeTextIdentity(notice.text)) {
+        last.notice = { id: digest, text: notice.text };
+      }
       return { id, reused: false, projection };
     }, BACKGROUND_CONTEXT);
     if (admission.projection !== null) {

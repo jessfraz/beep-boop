@@ -1358,7 +1358,7 @@ test("a provider signal needing a user decision publishes once without manufactu
   } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
-test("separate outcomes for one waiting decision publish only one question", { timeout: 15_000 }, async () => {
+for (const publisher of ["review", "worker"]) test(`a ${publisher} notice prevents later source reviews from repeating the same waiting decision`, { timeout: 15_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-review-waiting-notice-"));
   const app = await open(join(directory, "session.sqlite"), { workers: 1 });
   const controller = new AbortController();
@@ -1384,7 +1384,24 @@ test("separate outcomes for one waiting decision publish only one question", { t
       await pump(async () => !(await app.session.inspect(BACKGROUND_CONTEXT)).tasks.some(task => task.record.kind === "agent.source.effects"));
     };
     const first = "The cache is too small. Approve more storage, or keep fewer builds?";
-    await review(report, { ...oldState, actor: "Retention task owns the storage decision" }, first);
+    if (publisher === "worker") {
+      app.tasks.useCodex({ available: () => true, target: async () => assert.fail("A notice cannot allocate a chat"),
+        sourceContext: async () => assert.fail("A notice cannot generate"), call: async () => assert.fail("A notice cannot dispatch") });
+      const worker = createSourceTools(app.sources, app.executions).worker;
+      app.registry.install(worker);
+      const conversation = await app.tasks.conversation(owner.conversation_id);
+      await app.tasks.inference.configure(conversation, fixtureModel, { extensions: [worker], instructions: "Report the storage decision." });
+      const unbind = app.executions.bind(owner.conversation_id, { role: "worker", model: fixtureModel, cwd: "/workspace/example",
+        hosts: [], call: async () => assert.fail("A notice needs no host operation") });
+      try {
+        app.faux.setResponses([fauxAssistantMessage(fauxToolCall("notify_user", { text: first }, { id: "worker-notice" }), { stopReason: "toolUse" }),
+          input => { toolResult(input, "notify_user"); return fauxAssistantMessage(""); }]);
+        const result = await (await conversation.submit({ type: "input", content: "Check the cache." }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+        assert.equal(result.status, "done");
+      } finally { unbind(); }
+    } else {
+      await review(report, { ...oldState, actor: "Retention task owns the storage decision" }, first);
+    }
     await review(owner, oldState, "Continue caching fewer builds or approve a larger plan to retain everything.", { text: first, repeat: true });
     const texts = async () => (await root.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT))
       .items.filter(UserNoticeEntry.is).map(notice => notice.data.text);
@@ -1392,6 +1409,11 @@ test("separate outcomes for one waiting decision publish only one question", { t
 
     const changedPrice = "The larger storage plan now costs $80 per month. Approve it or stay with fewer builds?";
     await review(report, oldState, changedPrice, { text: first, repeat: false });
+    if (publisher === "worker") {
+      assert.equal(await app.sources.notify(owner.conversation_id, "worker-notice", [], owner.id, first), "already_published");
+      await review(owner, oldState, "Should the monthly $80 storage plan be enabled?", { text: changedPrice, repeat: true });
+      assert.ok(!(await root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items.some(entry => entry.kind === "agent.notice_context"));
+    }
     assert.deepEqual(await texts(), [first, changedPrice]);
   } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
