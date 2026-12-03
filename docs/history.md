@@ -91,8 +91,10 @@ history.
 Background workers use `search_tasks` to find related work and original Codex
 messages. After a restart, a pending lookup waits for its history connection
 to reattach. Its 15-minute limit starts when the original call first ran and
-includes time spent offline. On expiry the worker receives a coverage gap and
-can answer from the current source. Import and other searches continue.
+includes time spent offline. For a private source review, all its lookups share
+15 minutes from the time Pi first places that input. A new source input gets
+its own budget. On expiry the worker receives a coverage gap and can answer
+from the current source. Import and other searches continue.
 
 The importer reuses completed item versions, resumes paginated reads, and
 verifies retained checkpoints. If a local image file has disappeared, Codex
