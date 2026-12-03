@@ -39,6 +39,7 @@ function addGap(progress: ImportProgress, gap: string, priority = true): void {
 
 type Sources = { nodes: AgentNode[]; online: string[] };
 type Recovery = { waiting: Promise<void>; selected(): Sources | undefined; call: HostCall };
+const reconnectDelaysMs = [500, 1000, 2000, 4000, 8000, 16000];
 
 /** One coordinator import owns its source walk, index, and host effects. */
 export class CodexImporter {
@@ -46,6 +47,7 @@ export class CodexImporter {
   private requestSources: ((sources: Sources) => void) | "finishing" | undefined;
   private embeddingHost: (() => string | undefined) | undefined;
   private readonly listeners = new Set<(progress: ImportProgress) => void>();
+  private readonly readRetries = new Map<string, number>();
   constructor(private readonly session: Harness, private readonly history: HistoryStore, private readonly assetRoot: string) {}
   isRunning(): boolean { return this.active !== undefined; }
   async status(): Promise<ImportProgress> {
@@ -113,13 +115,26 @@ export class CodexImporter {
     for (const notify of this.listeners) notify(snapshot);
   }
   private async read(host: string, request: HistoryRequest, call: HostCall): Promise<HistoryResponse> {
-    const result = await call({ type: "on_node", host_id: host, command: { type: "history", request } });
-    if (result.type === "failed") throw new Error(result.message);
-    if (result.type !== "history") throw new Error("History host returned another response type");
-    return result.response;
+    for (;;) {
+      const result = await call({ type: "on_node", host_id: host, command: { type: "history", request } });
+      if (result.type === "failed" && result.delivery !== undefined) {
+        // All HistoryRequests are reads. A disconnected host gets one backoff
+        // budget per outage, shared by its catalog pages, items and assets.
+        const attempt = this.readRetries.get(host) ?? 0, wait = reconnectDelaysMs[attempt];
+        if (wait === undefined) throw new Error(result.message);
+        this.readRetries.set(host, attempt + 1);
+        await new Promise<void>(resolve => setTimeout(resolve, wait));
+        continue;
+      }
+      this.readRetries.delete(host);
+      if (result.type === "failed") throw new Error(result.message);
+      if (result.type !== "history") throw new Error("History host returned another response type");
+      return result.response;
+    }
   }
   private async walk(nodes: AgentNode[], online: string[], call: HostCall, index: () => Promise<void>,
     existingIndex?: Promise<void>): Promise<ImportProgress> {
+    this.readRetries.clear();
     const progress = initial(); progress.host_id = nodes[0]?.host_id ?? null; await this.publish(progress);
     // Retained text can index while source pages commit. Only finish records a
     // postwalk checkpoint, and this request retains both operations until drained.

@@ -30,8 +30,10 @@ beep-boop history search "ERR_SURFACE_413" --mode keyword
 The background history job checks registered hosts hourly. A manual import
 can run between checks. Both include archived chats. Each import reads new
 chats across the selected hosts before refreshing previously retained chats.
-Offline hosts and unavailable attachments appear as coverage gaps. Retained
-Codex evidence remains searchable while its source host is offline.
+If a worker disconnects during a history read, the importer retries the same
+page or attachment offset on that machine. Persistent outages and unavailable
+attachments appear as coverage gaps. Retained Codex evidence remains searchable
+while its source host is offline.
 
 Repeat `--host` to select the machines whose chats to read. Use
 `--embedding-host` to run embedding inference on a registered machine by

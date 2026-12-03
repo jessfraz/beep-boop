@@ -71,6 +71,73 @@ async function originals(app: Awaited<ReturnType<typeof open>>, id: string) {
   return { conversation, entries: entries.items.filter(ImportedItemEntry.is), all: entries.items };
 }
 
+test("a reconnect resumes the same inventory cursor and item read on the owning host", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-import-reconnect-")), app = await open(directory);
+  const source = thread("after-reconnect");
+  let cursorReads = 0, itemReads = 0;
+  const transport: HostCall = async command => {
+    if (command.type !== "on_node" || command.command.type !== "history") throw new Error("Unexpected import operation");
+    assert.equal(command.host_id, laptop.host_id);
+    const request = command.command.request;
+    if (request.type === "list") {
+      if (request.archived) return { type: "history", response: { type: "list", threads: [], next_cursor: null } };
+      if (request.cursor === null) return { type: "history", response: { type: "list", threads: [], next_cursor: "page-two" } };
+      assert.equal(request.cursor, "page-two");
+      if (++cursorReads === 1) return { type: "failed", delivery: "not_started", message: "Worker reconnecting" };
+      return { type: "history", response: { type: "list", threads: [source], next_cursor: null } };
+    }
+    if (request.type !== "read") throw new Error("No media in this fixture");
+    assert.equal(request.thread_id, source.id);
+    if (++itemReads === 1) return { type: "failed", delivery: "outcome_uncertain", message: "Reply lost" };
+    return { type: "history", response: page(source, [item("retained")]) };
+  };
+  try {
+    const result = await app.importer.run([laptop], [laptop.host_id], [], transport, () => {}, async () => {});
+    assert.equal(result.phase, "complete");
+    assert.equal(result.items_added, 1);
+    assert.deepEqual([cursorReads, itemReads], [2, 2]);
+    assert.equal((await app.histories.checkpoint(source.id, laptop.host_id))?.complete, true);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a lasting history outage shares its retry budget and allows other hosts to finish", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-import-outage-")), app = await open(directory);
+  const available = thread("other-host"), attempts = { active: 0, archived: 0, denied: 0 };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const clock = setInterval(() => t.mock.timers.tick(60_000), 10);
+  const transport: HostCall = async command => {
+    if (command.type !== "on_node" || command.command.type !== "history") throw new Error("Unexpected operation");
+    const request = command.command.request;
+    if (command.host_id === laptop.host_id && request.type === "list") {
+      attempts[request.archived ? "archived" : "active"]++;
+      return { type: "failed", delivery: "not_started", message: "Worker disconnected" };
+    }
+    assert.equal(command.host_id, coordinator.host_id);
+    if (request.type === "list") {
+      if (request.archived) {
+        attempts.denied++;
+        return { type: "failed", message: "Native archive is unreadable" };
+      }
+      return { type: "history", response: { type: "list", threads: [available], next_cursor: null } };
+    }
+    if (request.type !== "read") throw new Error("No media in this fixture");
+    return { type: "history", response: page(available, [item("survives-outage")]) };
+  };
+  try {
+    const result = await app.importer.run([laptop, coordinator], [laptop.host_id, coordinator.host_id],
+      [], transport, () => {}, async () => {});
+    assert.equal(result.phase, "partial");
+    assert.equal(result.gap_count, 3);
+    assert.ok(attempts.active > 1 && attempts.active < 12);
+    assert.equal(attempts.archived, 1);
+    assert.equal(attempts.denied, 1);
+    assert.equal((await app.histories.checkpoint(available.id, coordinator.host_id))?.complete, true);
+  } finally {
+    clearInterval(clock); t.mock.timers.reset();
+    await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("host progress advances before waiting for the next host's paged inventory", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-import-host-progress-")), app = await open(directory);
   const first = thread("first-host"), second = thread("second-host"), updates: ImportProgress[] = [];
