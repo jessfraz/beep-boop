@@ -83,6 +83,16 @@ stream_max_retries = 0
             }
             panic!("isolated Codex daemon never accepted connections");
         }
+        async fn start_when_idle(client: &mut Codex, chat: &str, marker: &str, prompt: &str) -> String {
+            loop {
+                match client.start_turn(chat, marker, prompt, None, None).await.unwrap() {
+                    Dispatch::Accepted { turn_id } => return turn_id,
+                    Dispatch::Busy => sleep(Duration::from_millis(10)).await,
+                    Dispatch::MissingThread => panic!("fixture chat disappeared before {marker}"),
+                    Dispatch::Uncertain => panic!("delivery of {marker} became uncertain"),
+                }
+            }
+        }
         let mut client = connect(&socket, &runtime).await;
         let empty = client.create_thread(root.path(), None).await.unwrap();
         let id = client.create_thread(root.path(), Some("Parcel pickup\nDetails belong in the prompt")).await.unwrap();
@@ -234,13 +244,7 @@ stream_max_retries = 0
                 assert!(matches!(second_client.turn_state(&chat, &old_turn).await.unwrap(), TurnState::Interrupted),
                     "a retained positive receipt cannot keep the dead daemon's turn running");
             }
-            let next = loop {
-                match second_client.start_turn(&chat, "new-work", "new after lost writer", None, None).await.unwrap() {
-                    Dispatch::Accepted { turn_id } => break turn_id,
-                    Dispatch::Busy => sleep(Duration::from_millis(10)).await,
-                    _ => panic!("the restarted writer failed to admit the next turn"),
-                }
-            };
+            let next = start_when_idle(&mut second_client, &chat, "new-work", "new after lost writer").await;
             assert_ne!(old_turn, next);
             assert!(payloads.recv().await.unwrap().contains("new after lost writer"));
             second_client.interrupt_turn(&chat, &next).await.unwrap();
@@ -283,9 +287,8 @@ stream_max_retries = 0
         assert!(matches!(recovered.turn_state(&orphan, &interrupted).await.unwrap(), TurnState::Interrupted));
 
         release.send(false).unwrap();
-        let Dispatch::Accepted { turn_id: stopped } = desktop
-            .start_turn(&orphan, "manual-stop", "stop this fixture", None, None).await.unwrap()
-        else { panic!("explicit-stop dispatch failed"); };
+        // The completed turn can reach history before Codex releases its writer.
+        let stopped = start_when_idle(&mut desktop, &orphan, "manual-stop", "stop this fixture").await;
         assert!(payloads.recv().await.unwrap().contains("stop this fixture"));
         desktop.interrupt_turn(&orphan, &stopped).await.unwrap();
         loop {
