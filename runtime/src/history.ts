@@ -471,6 +471,10 @@ export class HistoryStore {
       tx.scanEntries({ conversationId: thread.native_id!, order: "descending" }, 1), BACKGROUND_CONTEXT)).items[0]?.id : thread.watermark;
     return { conversation_id: thread.native_id.toString(), thread_id: thread.record.thread.id, watermark: tail?.toString() ?? "empty" };
   }
+  async searchCheckpoint(threadId: string) {
+    const state = await this.session.snapshot(Threads, identity(threadId), BACKGROUND_CONTEXT);
+    return state?.native_id != null && state.record ? this.inventoryOwner(state) : undefined;
+  }
   async *inventory(): AsyncIterable<{ conversation_id: string; thread_id: string; watermark: string }> {
     let cursor: Cursor | undefined;
     do {

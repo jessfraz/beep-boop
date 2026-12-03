@@ -29,7 +29,19 @@ export class PrivateHistory {
   private checked: Promise<void> | undefined;
   constructor(private readonly storage: Pick<Storage, "scanDocuments">, private readonly tasks: TaskStore, private readonly histories: HistoryStore) {}
 
-  imported(thread: string): void { const rule = this.loaded.get(thread); if (rule) delete rule.visibility; }
+  imported(entry: EntryRecord): void {
+    if (!ImportedItemEntry.is(entry)) return;
+    const { thread_id, item } = entry.data, rule = this.loaded.get(thread_id);
+    if (!rule) return;
+    delete rule.visibility;
+    if (item.role !== "user") return;
+    const data = item.data;
+    const client = data !== null && typeof data === "object" && !Array.isArray(data) ? data.clientId : null;
+    // An imported native marker can settle a reservation before the daemon
+    // returns its turn ID. It fences publication just like a new turn receipt.
+    if (rule.receipts.some(receipt => receipt.turn === item.turn_id || receipt.marker === client ||
+      (receipt.turn === null && data === null))) this.invalidate();
+  }
   invalidate(): void { this.version++; this.rules = undefined; this.checked = undefined; }
 
   private async load(): Promise<Map<string, Rule>> {
@@ -150,10 +162,10 @@ export class PrivateHistory {
       // Wait only for posted writes. A model request may still own an embedding.
       await index.settledWrites();
       for (const [thread, rule] of await this.current()) {
-        const imported = await this.histories.get(thread);
-        if (!imported) continue;
-        const id = imported.conversation_id, checkpoint = index.checkpoint(id);
-        if (!checkpoint || (!checkpoint.dirty && checkpoint.watermark.endsWith("/" + rule.version))) continue;
+        const source = await this.histories.searchCheckpoint(thread);
+        if (!source) continue;
+        const id = source.conversation_id, checkpoint = index.checkpoint(id);
+        if (!checkpoint || (!checkpoint.dirty && checkpoint.watermark === source.watermark + "/" + rule.version)) continue;
         const view = await this.view(id, rule);
         await index.restrictEntries(id, entries => this.histories.importedEntries(id, entries, view.entry));
       }

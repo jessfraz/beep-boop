@@ -647,9 +647,12 @@ test("private native reviews leave published search and remain private after rei
   }
 });
 
-for (const lane of ["document", "query"]) test("an accepted private receipt fences a pending " + lane + " embedding", { timeout: 10_000 }, async () => {
+for (const [lane, evidence] of [["document", "receipt"], ["query", "receipt"], ["document", "marker"], ["warm", "marker"], ["cold", "marker"]]) {
+test("private history updates from " + evidence + " during " + lane + " retrieval", { timeout: 10_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-private-receipt-"));
-  const app = await open(directory), search = new Retrieval(app.session, app.imported, app.tasks, join(directory, "search.sqlite"), app.storage);
+  let app = await open(directory);
+  const opened = () => new Retrieval(app.session, app.imported, app.tasks, join(directory, "search.sqlite"), app.storage);
+  let search = opened();
   let enter = () => {}, unblock = () => {};
   const entered = new Promise<void>(resolve => { enter = resolve; });
   const released = new Promise<void>(resolve => { unblock = resolve; });
@@ -657,7 +660,7 @@ for (const lane of ["document", "query"]) test("an accepted private receipt fenc
     await app.session.root(BACKGROUND_CONTEXT);
     const task = await app.tasks.create({ title: "Private review", outcome: "Review", execution: "coordinator" });
     app.tasks.useCodex({ available: () => true, target: async () => assert.fail(), context: async () => "", call: async () => assert.fail() });
-    const source = batch([item("item1", "orchidprivacy original"), item("item2", "orchidprivacy result", "assistant")]);
+    const source = batch([item("item2", "orchidprivacy result", "assistant")]);
     await app.tasks.codex!.bind(task.id, source.host_id, source.thread.id);
     const key = JSON.stringify([task.id, "source-review:fixture"]);
     await app.session.commit(async tx => {
@@ -667,16 +670,31 @@ for (const lane of ["document", "query"]) test("an accepted private receipt fenc
     }, BACKGROUND_CONTEXT);
     await app.imported.import(source);
     const held: typeof privateTestHost = async command => { enter(); await released; return privateTestHost(command); };
-    if (lane === "query") await search.sync(privateTestHost);
-    const pending = lane === "query" ? search.search("orchidprivacy", [], 8, held) : search.sync(held, true);
-    await entered;
-    await app.session.commit(async tx => { (await tx.doc(privateTestTurns, key, null)).turn = { status: "running", turn_id: "turn-one" }; }, BACKGROUND_CONTEXT);
-    assert.deepEqual((await search.snapshot("orchidprivacy", [], 8)).candidates, [], "old rows disappear while inference is still held");
+    if (lane !== "document") await search.sync(privateTestHost);
+    if (lane === "warm" || lane === "cold") {
+      assert.equal((await search.snapshot("orchidprivacy", [], 8)).candidates.length, 1);
+      if (lane === "cold") await search.close();
+    }
+    const pending = lane === "query" ? search.search("orchidprivacy", [], 8, held) :
+      lane === "document" ? search.sync(held, true) : undefined;
+    if (pending) await entered;
+    if (evidence === "receipt") {
+      await app.session.commit(async tx => { (await tx.doc(privateTestTurns, key, null)).turn = { status: "running", turn_id: "turn-one" }; }, BACKGROUND_CONTEXT);
+    } else {
+      const original = item("item1", "The source-review input");
+      original.data = { type: "userMessage", clientId: createHash("sha256").update(key).digest("hex"), text: original.text };
+      await app.imported.import({ ...source, thread: { ...source.thread, version: "v2", updated_at: 3 }, items: [original] });
+    }
+    if (lane === "cold") {
+      await app.session.close(BACKGROUND_CONTEXT); app = await open(directory); search = opened();
+    }
+    assert.deepEqual((await search.snapshot("orchidprivacy", [], 8)).candidates, [], "new source proof removes stale text before document inference returns");
     unblock();
     const completed = await pending;
-    if (completed) assert.deepEqual(completed.candidates, [], "user delivery rechecks a changed receipt");
+    if (completed) assert.deepEqual(completed.candidates, [], "user delivery rechecks changed evidence");
     assert.deepEqual((await search.snapshot("orchidprivacy", [], 8)).candidates, [], "a late writer cannot republish private text");
   } finally {
     unblock(); await search.close(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true });
   }
 });
+}
