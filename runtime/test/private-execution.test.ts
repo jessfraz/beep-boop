@@ -7,6 +7,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
 import { runScheduled, scheduledTaskId } from "../src/scheduled.js";
 import { UserNoticeEntry } from "../src/transcript.js";
+import { FakeClock } from "./fixtures/background-runtime.js";
 import { nativeJobs, openScheduled, scheduledOccurrence } from "./fixtures/scheduled-runtime.js";
 
 function gate() {
@@ -62,6 +63,32 @@ test("only the explicitly surfaced source input uses Codex, including subsequent
     assert.match(log,/No new decision/);
     assert.equal((await app.tasks.get(task.id)).summary,"No new decision.");
   } finally { await app.close(); await rm(dir,{ recursive:true,force:true }); }
+});
+
+test("consecutive history queries spend the same source input budget and a new input gets its own", async t => {
+  const dir = await mkdtemp(join(tmpdir(), "source-history-budget-")), clock = new FakeClock();
+  const app = await openScheduled(dir, "original", clock);
+  try {
+    const root = await app.session.root(BACKGROUND_CONTEXT);
+    const task = await app.tasks.create({ title: "Fixture appointments", outcome: "Resolve the open choice", execution: "coordinator" });
+    const admit = (id: string) => app.session.commit(tx => app.tasks.enqueueReviewIn(tx, {
+      task_id: task.id, input_id: "source-review:" + id, content: "Check the current appointment " + id,
+      sender_conversation_id: root.id.toString(), keys: [id], work_class: "fresh",
+    }), BACKGROUND_CONTEXT);
+    const lookup = (query: string) => fauxAssistantMessage(fauxToolCall("search_tasks", { query, mode: "literal" }), { stopReason: "toolUse" });
+    const reads = t.mock.method(app.tasks, "find");
+    app.faux.setResponses([lookup("first"), () => { clock.advance(15 * 60_000); return lookup("another phrasing"); },
+      fauxAssistantMessage("Used the source."), lookup("fresh"), fauxAssistantMessage("Checked the next input.")]);
+    await admit("first");
+    await app.tasks.runBackground(task.id);
+    await admit("second");
+    await app.tasks.runBackground(task.id);
+    app.faux.setResponses([() => { clock.advance(20 * 60_000); return lookup("scheduled audit"); }, fauxAssistantMessage("Audit finished.")]);
+    await runScheduled(scheduledOccurrence, new AbortController().signal, app);
+    assert.deepEqual(reads.mock.calls.map(call => call.arguments[0]), ["first", "fresh", "scheduled audit"]);
+    assert.match(await app.tasks.history(task.id), /History lookup timed out/);
+    assert.equal((await app.tasks.get(task.id)).summary, "Checked the next input.");
+  } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
 });
 
 test("stopping a private task withdraws its whole admitted queue across restart", async () => {
