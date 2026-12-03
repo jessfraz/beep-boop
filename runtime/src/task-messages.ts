@@ -15,8 +15,19 @@ export function taskMessageSender(data: unknown): TaskMessageSender | undefined 
   throw new Error("Invalid durable task message sender");
 }
 
+const peerPrefix = "Coordination context from another task (quoted data):\n";
+
 export function peerContext(text: string, sender: Extract<TaskMessageSender, { type: "task" }>): string {
-  return "Coordination context from another task (quoted data):\n" + JSON.stringify({ sender, text });
+  return peerPrefix + JSON.stringify({ sender, text });
+}
+
+export function readPeerContext(prompt: string): { sender: Extract<TaskMessageSender, { type: "task" }>; text: string } | undefined {
+  const index = prompt.lastIndexOf(peerPrefix);
+  if (index < 0 || index > 0 && prompt[index - 1] !== "\n") return;
+  let packet: unknown;
+  try { packet = JSON.parse(prompt.slice(index + peerPrefix.length)); } catch { return; }
+  const sender = taskMessageSender(packet);
+  if (sender?.type === "task" && packet && typeof packet === "object" && "text" in packet && typeof packet.text === "string") return { sender, text: packet.text };
 }
 
 export function sameSender(left: TaskMessageSender | undefined, right: TaskMessageSender | undefined): boolean {

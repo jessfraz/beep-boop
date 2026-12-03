@@ -415,8 +415,36 @@ pub struct RuntimeRequest {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+pub struct RetiredPeerTurn {
+    pub turn_id: String,
+    pub client_id: String,
+    pub sender_task: TaskId,
+    #[ts(type = "number")]
+    pub sender_entry: u64,
+    #[ts(type = "number")]
+    pub result_entry: u64,
+    pub call_id: String,
+}
+
+/// The complete native turns verified as private before this chat was deleted.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RetiredPrivateChat {
+    pub task_id: TaskId,
+    pub host_id: String,
+    pub thread_id: String,
+    pub turn_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub peer_turns: Option<Vec<RetiredPeerTurn>>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeCommand {
+    RetirePrivateCodexChats {
+        chats: Vec<RetiredPrivateChat>,
+    },
     ReconcileLegacyWorker {
         task_id: TaskId,
     },

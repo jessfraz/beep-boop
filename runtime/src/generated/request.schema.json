@@ -2153,8 +2153,99 @@
         }
       ]
     },
+    "RetiredPeerTurn": {
+      "type": "object",
+      "properties": {
+        "call_id": {
+          "type": "string"
+        },
+        "client_id": {
+          "type": "string"
+        },
+        "result_entry": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sender_entry": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "sender_task": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "turn_id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "turn_id",
+        "client_id",
+        "sender_task",
+        "sender_entry",
+        "result_entry",
+        "call_id"
+      ]
+    },
+    "RetiredPrivateChat": {
+      "description": "The complete native turns verified as private before this chat was deleted.",
+      "type": "object",
+      "properties": {
+        "host_id": {
+          "type": "string"
+        },
+        "peer_turns": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/RetiredPeerTurn"
+          }
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "thread_id": {
+          "type": "string"
+        },
+        "turn_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "host_id",
+        "thread_id",
+        "turn_ids"
+      ]
+    },
     "RuntimeCommand": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "chats": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RetiredPrivateChat"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "retire_private_codex_chats"
+            }
+          },
+          "required": [
+            "type",
+            "chats"
+          ]
+        },
         {
           "type": "object",
           "properties": {

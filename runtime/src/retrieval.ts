@@ -124,6 +124,8 @@ export class Retrieval {
       return title ? { ...candidate, title } : candidate;
     }));
   }
+  scrubPrivateHistory(): Promise<void> { return this.privateHistory.check(this.open()); }
+
   private async published(read: (index: SearchIndex) => Promise<SearchResult>): Promise<SearchResult> {
     for (;;) {
       const index = this.open(), version = this.privateHistory.version;

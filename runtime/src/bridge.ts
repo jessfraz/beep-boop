@@ -1,4 +1,5 @@
 import { join } from "node:path";
+import { retirePrivateChats } from "./retired-codex.js";
 import { AttachmentStore } from "./attachments.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
@@ -89,7 +90,7 @@ function backgroundCall(command: import("./generated/HostCommand.js").HostComman
   return hostRequests.call(backgroundOwner, command, signal);
 }
 
-type Application = TriageApplication & { harness: Harness; tasks: TaskStore; resources: ResourceStore;
+type Application = TriageApplication & { storage: SqliteStorage; harness: Harness; tasks: TaskStore; resources: ResourceStore;
   histories: HistoryStore; attachments: AttachmentStore; background: BackgroundScheduler;
   telemetry: DiagnosticsTelemetry; startup: StartupDiagnostics; collectors: SourceCollectors; reviews: SourceReviews; progress: WorkflowProgress };
 async function openApplication(): Promise<Application> {
@@ -177,7 +178,7 @@ async function openApplication(): Promise<Application> {
     }),
   });
   registry.install(reviews.tools);
-  const core = { harness, tasks, environment, executions, sources, resources, histories, importer, retrieval, attachments, telemetry, collectors, reviews, progress };
+  const core = { storage, harness, tasks, environment, executions, sources, resources, histories, importer, retrieval, attachments, telemetry, collectors, reviews, progress };
   const background = new BackgroundScheduler(harness, registry, tasks, {
     ready: waitForBackground,
     async plan(cadence, after, now, signal) {
@@ -310,6 +311,12 @@ async function triageSources(application: TriageApplication, id: number, command
 async function handle(request: RuntimeRequest): Promise<void> {
   const { id, command } = request;
   try {
+    async function listCodex(host_id: string, archived: boolean, cursor: string | null) {
+      const result = await hostRequests.call(id, { type: "on_node", host_id, command: { type: "codex", request: { type: "list_threads", archived, cursor } } });
+      if (result.type === "failed") throw new TaskError(result.message);
+      if (result.type !== "codex" || result.response.type !== "threads") throw new TaskError("The selected host returned no Codex thread inventory");
+      return result.response.page;
+    }
     switch (command.type) {
       case "run_background": {
         if (backgroundOwner !== undefined) throw new TaskError("The coordinator already owns background execution");
@@ -384,12 +391,12 @@ async function handle(request: RuntimeRequest): Promise<void> {
         await auth.logout();
         emit(id, { type: "auth_status", status: await auth.status() });
         break;
-      case "codex_threads": {
-        const result = await hostRequests.call(id, { type: "on_node", host_id: command.host_id,
-          command: { type: "codex", request: { type: "list_threads", archived: command.archived, cursor: command.cursor } } });
-        if (result.type === "failed") throw new TaskError(result.message);
-        if (result.type !== "codex" || result.response.type !== "threads") throw new TaskError("The selected host returned no Codex thread inventory");
-        emit(id, { type: "codex_threads", page: result.response.page }); break;
+      case "codex_threads":
+        emit(id, { type: "codex_threads", page: await listCodex(command.host_id, command.archived, command.cursor) }); break;
+      case "retire_private_codex_chats": {
+        const { tasks, storage, histories, retrieval } = await app();
+        await retirePrivateChats(tasks, storage, histories, command.chats, listCodex);
+        await retrieval.scrubPrivateHistory(); break;
       }
       case "import_codex": {
         const application = await app(); const available = await application.environment.environment();
