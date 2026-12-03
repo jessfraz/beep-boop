@@ -118,7 +118,7 @@ async function openApplication(): Promise<Application> {
   const assets = join(state, "history", "assets");
   const histories = new HistoryStore(harness, assets, storage); tasks.useHistory(histories);
   const importer = new CodexImporter(harness, histories, assets);
-  const retrieval = new Retrieval(harness, histories, tasks, join(state, "search.sqlite"));
+  const retrieval = new Retrieval(harness, histories, tasks, join(state, "search.sqlite"), storage);
   const executions = new Executions();
   await executions.prepareRecovery(harness);
   const sources = new SourceJournal(harness, tasks, executions);
@@ -416,6 +416,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
         for (const candidate of result.candidates) {
           const record = await application.histories.byConversation(candidate.conversation_id);
           if (record === undefined) continue;
+          if (candidate.title) record.thread.title = candidate.title;
           const host = await application.histories.nativeHost(record.thread.id);
           matches.push({ conversation_id: record.conversation_id, title: record.thread.title,
             excerpt: candidate.matches.map(match => match.text).join("\n").slice(0, 24000), score: candidate.score,

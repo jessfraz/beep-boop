@@ -15,12 +15,13 @@ import { prepareSourceSets, sourceReferences, sourceSet, sourceSetsPending, type
 export type SearchRecord = { entry_id: string; ordinal: number; text: string; source_refs: readonly string[]; gaps?: string[] };
 export type SearchWatermark = { conversation_id: string; watermark: string };
 export type SearchMatch = { entry_id: string; text: string; source_refs: string[] };
-export type SearchCandidate = { conversation_id: string; score: number; matches: SearchMatch[] };
+export type SearchCandidate = { conversation_id: string; title?: string; score: number; matches: SearchMatch[] };
 export type SearchResult = { candidates: SearchCandidate[]; gaps: string[] };
 export type Embed = (texts: string[], purpose: EmbeddingPurpose) => Promise<EmbeddingBatch>;
 type Row = Record<string, SQLOutputValue>;
 type Chunk = Omit<SearchRecord, "source_refs"> & { part: number; hash: string; source_set: string };
 type RankedChunk = { id: number; value: number };
+export class SearchScopeChanged extends Error {}
 class MissingSearchSource extends Error {
   constructor(readonly original: Error) { super(original.message, { cause: original }); }
 }
@@ -140,13 +141,14 @@ export class SearchIndex {
   private readonly db: DatabaseSync;
   private space: EmbeddingSpace | undefined;
   private mutations = Promise.resolve();
+  private lastWrite = Promise.resolve();
   private readonly source: { path: string; extension: string } | undefined;
   private readonly readers = new Map<SearchMode, IndexWorker<PublishedSearch, SearchResult>>();
   private publisher: IndexWorker<SearchMutation, void> | undefined;
   private settingSpace: Promise<void> | undefined;
   private closed = false;
   private closing: Promise<void> | undefined;
-  constructor(path: string, extension = process.env.AGENT_SQLITE_VEC) {
+  constructor(path: string, extension = process.env.AGENT_SQLITE_VEC, private readonly scopeVersion = () => 0) {
     if (extension === undefined || extension.length === 0) throw new Error("sqlite-vec is unavailable; use the Nix installation");
     this.source = path === ":memory:" || path === "" ? undefined : { path: resolve(path), extension };
     if (path !== ":memory:") mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
@@ -228,9 +230,12 @@ export class SearchIndex {
       // Record iteration and embeddings stay with their current owner; only
       // bounded staged rows and publication identifiers cross to the writer.
       this.publisher ??= new IndexWorker("./search-publisher.js", this.source, "History publication");
-      await this.publisher.request(mutation);
+      const written = this.publisher.request(mutation);
+      this.lastWrite = written.catch(() => {});
+      await written;
     }
   }
+  settledWrites(): Promise<void> { return this.lastWrite; }
   markDirty(conversation_id: string): Promise<void> {
     return this.publish({ type: "dirty", conversation_id });
   }
@@ -248,6 +253,8 @@ export class SearchIndex {
   }
   upsert(conversation_id: string, watermark: string, records: AsyncIterable<SearchRecord>, embed: Embed): Promise<void> {
     return this.mutate(async () => {
+      const version = this.scopeVersion();
+      const checkScope = () => { if (version !== this.scopeVersion()) throw new SearchScopeChanged("Native history eligibility changed during indexing"); };
       await this.markDirty(conversation_id);
       const revision = number(this.db.prepare("SELECT revision FROM conversations WHERE id=?").get(conversation_id)!, "revision");
       const run = randomUUID(); let pending: Chunk[] = []; const gaps = new Set<string>();
@@ -281,6 +288,7 @@ export class SearchIndex {
           if (embedding === undefined) throw new Error("Search batch has no embedding");
           return { entry_id: chunk.entry_id, ordinal: chunk.ordinal, part: chunk.part, hash: chunk.hash, text: chunk.text, source_set: chunk.source_set, embedding };
         });
+        checkScope();
         await this.publish({ type: "stage", conversation_id, run, chunks: staged, sources });
         sources = [];
         // Cache hits need no model I/O. Keep queued chat requests moving
@@ -302,6 +310,7 @@ export class SearchIndex {
         for (const chunk of chunks(record, set.id)) { pending.push(chunk); if (pending.length === BATCH) await stage(); }
       }
       await stage();
+      checkScope();
       await this.publish({ type: "publish", conversation_id, run, watermark, revision, gaps: [...gaps], vectors: this.space !== undefined });
     });
   }
@@ -314,15 +323,26 @@ export class SearchIndex {
   needsScopeCheck(): boolean {
     return this.db.prepare("SELECT 1 FROM metadata WHERE key='codex_scope_pending'").get() !== undefined;
   }
+  async restrictEntries(id: string, originals: (entries: string[]) => Promise<string[]>): Promise<void> {
+    const entries = this.db.prepare(`SELECT entry_id FROM chunks WHERE conversation_id=? AND entry_id>?
+      UNION SELECT entry_id FROM staging WHERE conversation_id=? AND entry_id>?
+      ORDER BY entry_id LIMIT 64`);
+    let after = "";
+    for (;;) {
+      const page = entries.all(id, after, id, after).map(row => string(row, "entry_id"));
+      if (!page.length) break;
+      const valid = new Set(await originals(page));
+      const removed = page.filter(entry => !valid.has(entry));
+      if (removed.length) await this.publish({ type: "trim", conversation_id: id, entries: removed, vectors: this.space !== undefined });
+      after = page[page.length - 1]!;
+    }
+  }
   async restrictToCodex(inventory: AsyncIterable<SearchWatermark>, originals: (id: string, entries: string[]) => Promise<string[]>): Promise<void> {
     if (!this.needsScopeCheck()) return;
     const retained = new Set<string>();
     for await (const item of inventory) retained.add(item.conversation_id);
     const cursor = this.db.prepare("SELECT value FROM metadata WHERE key='codex_scope_after'").get()?.value;
     let ownerAfter = typeof cursor === "string" ? cursor : "";
-    const entries = this.db.prepare(`SELECT entry_id FROM chunks WHERE conversation_id=? AND entry_id>?
-      UNION SELECT entry_id FROM staging WHERE conversation_id=? AND entry_id>?
-      ORDER BY entry_id LIMIT 64`);
     for (;;) {
       const owners = this.db.prepare("SELECT id FROM conversations WHERE id>? ORDER BY id LIMIT 64").all(ownerAfter);
       if (!owners.length) break;
@@ -333,15 +353,7 @@ export class SearchIndex {
         // Owner identity alone cannot prove that every indexed entry came
         // from Codex. Interrupted imports can have staged text and vectors for
         // entries that never appeared in the published generation.
-        let after = "";
-        for (;;) {
-          const page = entries.all(id, after, id, after).map(row => string(row, "entry_id"));
-          if (!page.length) break;
-          const valid = new Set(await originals(id, page));
-          const removed = page.filter(entry => !valid.has(entry));
-          if (removed.length) await this.mutate(() => this.publish({ type: "trim", conversation_id: id, entries: removed, vectors: this.space !== undefined }));
-          after = page[page.length - 1]!;
-        }
+        await this.restrictEntries(id, page => originals(id, page));
       }
       if (stale.length) await this.removeOwners(stale);
       ownerAfter = string(owners[owners.length - 1]!, "id");

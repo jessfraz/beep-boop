@@ -219,6 +219,7 @@ export class TaskStore {
   private outcomes: OutcomeSink | undefined;
   private environment: CoordinatorEnvironment | undefined;
   private histories: HistoryStore | undefined;
+  private searchVisibility: ((id: string) => Promise<((entry: EntryRecord) => boolean) | undefined>) | undefined;
   private attachments: AttachmentStore | undefined;
   private monitor: WorkflowProgress | undefined;
   constructor(readonly session: Harness, readonly inference = new ConversationModels()) { inference.bind(session); }
@@ -315,7 +316,9 @@ export class TaskStore {
     const { value: copied } = await this.recordsStore.insertIn(tx, id, legacy); await this.indexTaskIn(tx, copied); return copied;
   }
   useEnvironment(environment: CoordinatorEnvironment): void { this.environment = environment; }
-  useHistory(history: HistoryStore): void { this.histories = history; }
+  useHistory(history: HistoryStore, visibility?: (id: string) => Promise<((entry: EntryRecord) => boolean) | undefined>): void {
+    this.histories = history; this.searchVisibility = visibility;
+  }
   useAttachments(attachments: AttachmentStore): void { this.attachments = attachments; }
   pi: PiWork | undefined;
   usePi(environment: PiEnvironment): void { this.pi = new PiWork(this, environment); }
@@ -807,9 +810,11 @@ export class TaskStore {
   private async historyScore(conversationId: string, tokens: readonly string[]): Promise<number> {
     const conversation = await this.conversation(conversationId);
     const matched = new Set<string>();
+    const visible = await this.searchVisibility?.(conversationId);
     const revisions = new Map<string, RevisionView>();
     for await (const entries of this.historyPages(conversation, { order: "descending" })) {
       for (const entry of entries) {
+        if (visible && !visible(entry)) continue;
         const status = await this.revision(entry, revisions);
         if (status === "superseded" || status === "outside_snapshot") continue;
         const content = key(text(entry));
@@ -834,7 +839,7 @@ export class TaskStore {
       const summary = key([task.summary, ...task.agents.map((agent) => agent.summary)].join(" "));
       let score = sourceMatch ? 1000 : 0;
       for (const token of tokens) score += title.includes(token) ? 4 : summary.includes(token) ? 2 : 0;
-      if (originals && !sourceMatch && tokens.length > 0) {
+      if (originals && !this.isBackgroundTask(task) && !sourceMatch && tokens.length > 0) {
         score += await this.historyScore(task.conversation_id, tokens);
         for (const agent of task.agents) score += await this.historyScore(agent.conversation_id, tokens);
       }
@@ -857,6 +862,7 @@ export class TaskStore {
     for (const [rank, candidate] of indexed.candidates.entries()) {
       const task = tasks.find((task) => task.conversation_id === candidate.conversation_id || task.agents.some((agent) => agent.conversation_id === candidate.conversation_id));
       const imported = await this.histories?.byConversation(candidate.conversation_id) ?? null;
+      if (imported && candidate.title) imported.thread.title = candidate.title;
       add({ conversation_id: candidate.conversation_id, title: task?.title ?? imported?.thread.title ?? "Main conversation",
         excerpt: candidate.matches.map((match) => match.text).join("\n").slice(0, 24_000), score: candidate.score,
         entry_ids: [...new Set(candidate.matches.map((match) => match.entry_id))],
@@ -892,7 +898,32 @@ export class TaskStore {
     });
     return this.get(id);
   }
-  async *records(conversationId: string): AsyncIterable<SearchRecord> {
+  async privateNativeInput(task: TaskRecord, inputId: string): Promise<boolean> {
+    const key = JSON.stringify([task.id, inputId]);
+    const review = (await this.session.snapshot(ReviewInputs, key, BACKGROUND_CONTEXT))?.receipt;
+    if (review) return !("surface_reason" in review && review.surface_reason);
+    const pending = task.pending.find(input => input.id === inputId);
+    if (pending?.scheduled?.id === inputId || task.workflow?.work_key === "occurrence:" + inputId) return true;
+    const admission = await this.session.snapshot(NativeAdmissions, key, BACKGROUND_CONTEXT);
+    if (admission && "private" in admission && admission.private === true) return true;
+    if (!task.workflow || !admission?.hash || !inputId.startsWith("workflow-reconcile:")) return false;
+    const conversation = await this.conversation(task.conversation_id);
+    let cursor: Cursor | undefined;
+    do {
+      const page = await this.session.commit(tx => tx.scanTasks({ conversationId: conversation.id, kind: "agent.workflow_progress_recovery" }, 64, cursor), BACKGROUND_CONTEXT);
+      for (const saved of page.items) {
+        const value = saved.input;
+        if (!value || typeof value !== "object" || Array.isArray(value) || value.id !== task.id) continue;
+        const recovery = value.recovery;
+        if (recovery && typeof recovery === "object" && !Array.isArray(recovery) && recovery.kind === "continue" &&
+            recovery.input_id === inputId && typeof recovery.content === "string" && admission.hash === admissionHash({ id: inputId, content: recovery.content, mode: "follow_up" })) return true;
+      }
+      cursor = page.next;
+    } while (cursor !== undefined);
+    return false;
+  }
+
+  async *records(conversationId: string, visible?: (entry: EntryRecord) => boolean): AsyncIterable<SearchRecord> {
     const imported = await this.histories?.byConversation(conversationId);
     if (imported === undefined) return;
     const task = (await this.findOwner(conversationId))?.task;
@@ -903,7 +934,7 @@ export class TaskStore {
     for await (const entries of this.historyPages(conversation, { order: "ascending" })) {
       for (const entry of entries) {
         // Adopted historical chats can also contain later Pi model turns.
-        if (!ImportedItemEntry.is(entry) && !ImportedThreadEntry.is(entry)) continue;
+        if ((!ImportedItemEntry.is(entry) && !ImportedThreadEntry.is(entry)) || (visible && !visible(entry))) continue;
         if (ImportedItemEntry.is(entry) && entry.data.item.role === "thinking") continue;
         const status = await this.revision(entry, revisions, true);
         if (status === "superseded" || status === "outside_snapshot") continue;

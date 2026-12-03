@@ -65,6 +65,17 @@ contribute only entries originating in Codex. The coordinator's source
 evidence, authorization, task receipts, and future checks have their own
 storage and lifecycle.
 
+A scheduled occurrence or private source review can have a historical native
+Codex turn. Beep Boop uses its saved admission, machine and chat binding, and
+native turn receipt to exclude that turn from keyword and semantic search.
+The cleanup also removes existing chunks and vectors when an embedding worker
+is offline. Personal continuations, explicit user-facing work, and the inbox
+remain searchable. A mixed chat keeps its personal messages and chosen title.
+A title copied from a private prompt is omitted from search results.
+The search policy applies to retained originals after a native chat disappears
+from its machine. Private Pi execution stays in the coordinator's local debug
+history.
+
 The importer reuses completed item versions, resumes paginated reads, and
 verifies retained checkpoints. A missing attachment is reported separately
 from a missing transcript. A failed or partial scan retains its prior state.
