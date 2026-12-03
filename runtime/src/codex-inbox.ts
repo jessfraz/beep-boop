@@ -1,14 +1,12 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, InboxDoc, ROOT_CONVERSATION_ID, type Cursor as ScanCursor, type EntryId, type Harness, type Storage } from "@earendil-works/pi-durable";
-import { Turns } from "./codex-work.js";
+import { nativeInboxTaskId as owner, Turns } from "./codex-work.js";
 import type { TaskInput } from "./generated/TaskInput.js";
-import { scheduledTaskId } from "./scheduled.js";
 import { LastTaskNotice, noticeTextIdentity, taskNoticeDigest, TaskError, type TaskStore } from "./tasks.js";
 import { UserNoticeEntry } from "./transcript.js";
 
 const Cursor = defineDoc<{ ready: boolean; last: EntryId | null; receiptCursor?: ScanCursor | null }>({ kind: "agent.codex.inbox", scope: "session",
   version: 1, initial: () => ({ ready: false, last: null }), checkpointWhen: () => true });
-const owner = scheduledTaskId("beep-boop:codex-inbox");
 function noticeInputId(entry: EntryId): string { return "notice:" + entry; }
 
 /** Follow the exact display admission. The reviewer's comparison token may be

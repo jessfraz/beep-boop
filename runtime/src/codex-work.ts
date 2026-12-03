@@ -8,6 +8,10 @@ import type { HostResult } from "./generated/HostResult.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { TaskState } from "./generated/TaskState.js";
 import { TaskError, type TaskStore } from "./tasks.js";
+import { scheduledTaskId } from "./scheduled.js";
+import { isWorkflowProgressNotice } from "./workflow-progress.js";
+
+export const nativeInboxTaskId = scheduledTaskId("beep-boop:codex-inbox");
 
 type Request = Extract<HostCommand, { type: "codex" }>["request"];
 type Response = Extract<HostResult, { type: "codex" }>["response"];
@@ -161,11 +165,18 @@ export class CodexWork {
         throw new TaskError("The old execution already admitted this input; inspect its existing receipt before continuing");
       }
       const source = await this.tasks.sourceInput(id, input);
-      const target = await this.target(task, signal, source), key = JSON.stringify([id, input.id]);
+      const key = JSON.stringify([id, input.id]);
       const previous = (await session.snapshot(Turns, key, BACKGROUND_CONTEXT))?.turn;
-      if (previous?.status === "completed" || previous?.status === "failed" || previous?.status === "interrupted") {
+      // A historical scheduler diagnostic can already be queued. Keep any prior
+      // native receipt and let accepted turns finish, but never post the diagnostic.
+      const noticeEntry = input.notice_entry;
+      const obsolete = id === nativeInboxTaskId && noticeEntry !== undefined && input.id === "notice:" + noticeEntry &&
+        (previous == null || previous.status === "reserved") &&
+        await session.commit(tx => isWorkflowProgressNotice(tx, noticeEntry, input.content), BACKGROUND_CONTEXT);
+      if (obsolete || previous?.status === "completed" || previous?.status === "failed" || previous?.status === "interrupted") {
         await this.tasks.update(id, current => { current.pending = current.pending.filter(item => item.id !== input.id); }); continue;
       }
+      const target = await this.target(task, signal, source);
       let turnId: string | null = previous?.status === "running" ? previous.turn_id : null;
       if (previous == null) {
         let request: Request;

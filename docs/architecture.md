@@ -103,6 +103,10 @@ The first startup starts at the current journal position. A restart or offline
 host retains subsequent notices for delivery. `beep-boop notices` reads the
 journal directly.
 
+The workflow monitor records overdue work and recovery evidence locally.
+Job progress and blockers are available through job status. A verified
+deadline or decision can still reach the Inbox through source review.
+
 Beep Boop starts and continues Codex turns with full filesystem access and
 approval prompts disabled. This applies to work and inbox turns, including
 turns in existing chats. Codex can retain turn settings for subsequent turns

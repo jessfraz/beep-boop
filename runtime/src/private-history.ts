@@ -1,16 +1,14 @@
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Cursor, EntryRecord, Storage } from "@earendil-works/pi-durable";
-import { Owners, Targets, Turns, marker, turnKeyParts } from "./codex-work.js";
+import { Owners, Targets, Turns, marker, nativeInboxTaskId as inbox, turnKeyParts } from "./codex-work.js";
 import { type HistoryStore, ImportedItemEntry, ImportedThreadEntry } from "./history.js";
 import type { SearchIndex } from "./search.js";
-import { scheduledTaskId } from "./scheduled.js";
 import type { TaskStore } from "./tasks.js";
 
 type Receipt = { marker: string; turn: string | null };
 type Visibility = { entry: (entry: EntryRecord) => boolean; title: (title: string) => boolean };
 type Rule = { receipts: Receipt[]; version: string; visibility?: Promise<Visibility> };
-const inbox = scheduledTaskId("beep-boop:codex-inbox");
 
 /** Native turn IDs and submission markers are scoped to the chat that received the
  * work. The import ledger folds copies from other machines into that same chat. */
