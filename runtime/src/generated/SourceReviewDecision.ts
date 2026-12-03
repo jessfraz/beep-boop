@@ -6,4 +6,8 @@ export type SourceReviewDecision = { "type": "dismiss", groups: Array<string>, k
 /**
  * A concrete reason this work needs a user-facing Codex conversation.
  */
-surface_reason?: string, title: string, outcome: string, input: string, } | { "type": "notify", groups: Array<string>, keys: Array<string>, task_id: TaskId | null, text: string, after_notice?: string, };
+surface_reason?: string, title: string, outcome: string, input: string, } | { "type": "notify", groups: Array<string>, keys: Array<string>, task_id: TaskId | null, text: string, after_notice?: string,
+/**
+ * This update corrects the owning task's previous user-facing notice.
+ */
+correction?: boolean, };

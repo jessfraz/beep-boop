@@ -121,6 +121,10 @@ pub enum SourceReviewDecision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         after_notice: Option<String>,
+        /// This update corrects the owning task's previous user-facing notice.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        correction: Option<bool>,
     },
 }
 
