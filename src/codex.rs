@@ -206,27 +206,19 @@ impl Codex {
         }
     }
 
-    pub async fn create_thread(&mut self, cwd: &Path) -> Result<String> {
-        self.start_thread(cwd, None).await
+    pub async fn create_thread(&mut self, cwd: &Path, title: Option<&str>) -> Result<String> {
+        self.start_thread(cwd, title, None).await
     }
 
     pub async fn create_inbox(&mut self, cwd: &Path) -> Result<String> {
-        let thread_id = self.start_thread(cwd, Some(INBOX_INSTRUCTIONS)).await?;
-        let _: serde::de::IgnoredAny = self
-            .rpc(
-                "thread/name/set",
-                ThreadName {
-                    thread_id: &thread_id,
-                    name: "Beep Boop Inbox",
-                },
-            )
-            .await?;
-        Ok(thread_id)
+        self.start_thread(cwd, Some("Beep Boop Inbox"), Some(INBOX_INSTRUCTIONS))
+            .await
     }
 
     async fn start_thread(
         &mut self,
         cwd: &Path,
+        title: Option<&str>,
         developer_instructions: Option<&str>,
     ) -> Result<String> {
         let reply: ThreadReply = self
@@ -249,6 +241,18 @@ impl Codex {
             !reply.thread.id.is_empty(),
             "Codex returned an empty thread ID"
         );
+        if let Some(name) = title.and_then(|title| title.trim().lines().next()) {
+            let name: String = name.chars().take(160).collect();
+            let _: serde::de::IgnoredAny = self
+                .rpc(
+                    "thread/name/set",
+                    ThreadName {
+                        thread_id: &reply.thread.id,
+                        name: &name,
+                    },
+                )
+                .await?;
+        }
         Ok(reply.thread.id)
     }
 

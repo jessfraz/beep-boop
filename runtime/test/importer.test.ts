@@ -55,12 +55,13 @@ function native(producer: Producer): HostCall {
 async function open(directory: string) {
   // Import and adoption need storage, not an inference provider.
   const models = createModels();
-  const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
+  const storage = await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite")));
+  const session = await Harness.open(storage,
     { models, registry: createRegistry(), identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const assets = join(directory, "assets"), histories = new HistoryStore(session, assets);
   const importer = new CodexImporter(session, histories, assets);
   let indexes = 0;
-  return { session, histories, importer, assets, models, indexCount: () => indexes,
+  return { session, storage, histories, importer, assets, models, indexCount: () => indexes,
     run: (producer: Producer, nodes = [coordinator]) => importer.run(nodes, nodes.map((node) => node.host_id), [], native(producer), () => {}, async () => { indexes += 1; }) };
 }
 async function originals(app: Awaited<ReturnType<typeof open>>, id: string) {
@@ -233,7 +234,7 @@ test("same-version imports repair native lineage before completed skips and affe
       const tasks = new TaskStore(app.session, new ConversationModels(app.models)); tasks.useHistory(app.histories);
       const adopted = await tasks.adopt(seeded.conversation_id, { id: randomUUID(), outcome: "Continue the retained discussion",
         evidence: "Synthetic existing context", model: DEFAULT_MODEL });
-      const index = new Retrieval(app.session, app.histories, tasks, join(directory, "search.sqlite")); retrieval = index;
+      const index = new Retrieval(app.session, app.histories, tasks, join(directory, "search.sqlite"), app.storage); retrieval = index;
       const embedding: HostCall = async (command) => {
         if (command.type !== "embed") throw new Error("A lineage repair must not start model or worker effects");
         embeddings += command.texts.length;
@@ -409,7 +410,7 @@ async function stoppedDuringIndexing(directory: string, producer: Producer) {
 test("source text and cursors commit while native embedding is held, and joined imports finish with current published watermarks", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-importer-prewalk-search-")); const app = await open(directory);
   const tasks = new TaskStore(app.session, new ConversationModels(app.models)); tasks.useHistory(app.histories);
-  const retrieval = new Retrieval(app.session, app.histories, tasks, join(directory, "search.sqlite"));
+  const retrieval = new Retrieval(app.session, app.histories, tasks, join(directory, "search.sqlite"), app.storage);
   let release = () => {}, entered = () => {}, releaseSource = () => {}, sourceEntered = () => {}, sourceFinished = () => {}, checkpointed = () => {};
   let indexes = 0, inventories = 0, hold = false, sourceStartedBeforeEmbedding = false;
   const gate = new Promise<void>((resolve) => { release = resolve; });
@@ -763,7 +764,7 @@ test("explicit hosts join restored index recovery and commit new chats before it
       ? { type: "list", threads: request.archived ? [] : [retained], next_cursor: null } : page(retained, [item("retained")]));
     const { app } = stopped;
     const tasks = new TaskStore(app.session, new ConversationModels(app.models)); tasks.useHistory(app.histories);
-    const retrieval = new Retrieval(app.session, app.histories, tasks, join(directory, "search.sqlite"));
+    const retrieval = new Retrieval(app.session, app.histories, tasks, join(directory, "search.sqlite"), app.storage);
     const embedding = signal(), release = signal(), walked = signal();
     const inventories: string[] = [], updates: ImportProgress[] = [], operations: Promise<ImportProgress>[] = [];
     let indexes = 0, failOnce = timing === "failed first batch";

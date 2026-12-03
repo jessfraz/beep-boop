@@ -55,10 +55,11 @@ async function invoke(session: Harness, conversation: Conversation, call: ToolCa
 test("search and task reads bound imported coverage while Pi retains every canonical diagnostic", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-import-coverage-"));
   const models = createModels(), registry = createRegistry();
-  const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
+  const storage = await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite")));
+  const session = await Harness.open(storage,
     { models, registry, identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const history = new HistoryStore(session), tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(history);
-  const retrieval = new Retrieval(session, history, tasks, join(directory, "search.sqlite"));
+  const retrieval = new Retrieval(session, history, tasks, join(directory, "search.sqlite"), storage);
   const executions = new Executions(), tools = createAppTools(tasks, executions); registry.install(tools.main);
   const call: HostCall = async (command) => {
     assert.equal(command.type, "embed", "Coverage reads must not start workers or host effects");
@@ -129,12 +130,13 @@ test("coordinator tools find older substantive context beside a newer shallow ca
   const directory = await mkdtemp(join(tmpdir(), "agent-search-tools-"));
   const models = createModels();
   const registry = createRegistry();
-  const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
+  const storage = await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite")));
+  const session = await Harness.open(storage,
     { models, registry, identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const history = new HistoryStore(session); const tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(history);
   const executions = new Executions(), tools = createAppTools(tasks, executions);
   registry.install(tools.main);
-  const retrieval = new Retrieval(session, history, tasks, join(directory, "search.sqlite"));
+  const retrieval = new Retrieval(session, history, tasks, join(directory, "search.sqlite"), storage);
   const query = "connector decisions";
   const inspected: string[] = [];
   const decision = item("decision", "DECISION_MARKER Connector decision: use variant Z3 because the measured fit is correct.", 1);
@@ -197,11 +199,12 @@ test("coordinator search retains fresh matching tasks while an import fills the 
   const directory = await mkdtemp(join(tmpdir(), "agent-search-live-tasks-"));
   const models = createModels();
   const registry = createRegistry();
-  const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
+  const storage = await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite")));
+  const session = await Harness.open(storage,
     { models, registry, identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const history = new HistoryStore(session); const tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(history);
   const executions = new Executions(), tools = createAppTools(tasks, executions); registry.install(tools.main);
-  const retrieval = new Retrieval(session, history, tasks, join(directory, "search.sqlite"));
+  const retrieval = new Retrieval(session, history, tasks, join(directory, "search.sqlite"), storage);
   const importer = new CodexImporter(session, history, join(directory, "assets"));
   const node: AgentNode = { host_id: "fixture-source", name: "Desktop", rex_server: "https://desktop.example.test", coordinator: null,
     agent_program: "agent", home_directory: "/example/home", launch: { state_dir: null, runtime: null, config: null, instructions: null, model: null } };
@@ -259,10 +262,11 @@ test("coordinator search retains fresh matching tasks while an import fills the 
 test("automatic context reads published keyword matches while a native corpus update is held", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-search-snapshot-"));
   const models = createModels();
-  const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
+  const storage = await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite")));
+  const session = await Harness.open(storage,
     { models, registry: createRegistry(), identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const history = new HistoryStore(session), tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(history);
-  const retrieval = new Retrieval(session, history, tasks, join(directory, "search.sqlite"));
+  const retrieval = new Retrieval(session, history, tasks, join(directory, "search.sqlite"), storage);
   let release = () => {}, start = () => {}; let held = false;
   const gate = new Promise<void>((resolve) => { release = resolve; }), started = new Promise<void>((resolve) => { start = resolve; });
   const call: HostCall = async (command) => {
@@ -290,10 +294,11 @@ test("semantic reads after reopen bypass an owned full catchup and retain increm
   const directory = await mkdtemp(join(tmpdir(), "agent-search-owned-catchup-"));
   const open = async () => {
     const models = createModels();
-    const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
+    const storage = await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite")));
+    const session = await Harness.open(storage,
       { models, registry: createRegistry(), identity: { attribution: null } }, BACKGROUND_CONTEXT);
     const history = new HistoryStore(session), tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(history);
-    return { session, history, tasks, retrieval: new Retrieval(session, history, tasks, join(directory, "search.sqlite")) };
+    return { session, history, tasks, retrieval: new Retrieval(session, history, tasks, join(directory, "search.sqlite"), storage) };
   };
   const embedding: HostCall = async (command) => {
     assert.ok(command.type === "embed");

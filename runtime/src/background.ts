@@ -20,7 +20,7 @@ import type { JobRunReceipt } from "./generated/JobRunReceipt.js";
 import type { JobExecution } from "./generated/JobExecution.js";
 import type { JobExecutionState } from "./generated/JobExecutionState.js";
 import type { RuntimeCommand } from "./generated/RuntimeCommand.js";
-import { TaskError, TaskStore } from "./tasks.js";
+import { StoppedTask, TaskError, TaskStore } from "./tasks.js";
 import { occurrencePrompt, scheduledTaskId } from "./scheduled.js";
 import { validateInput } from "./attachments.js";
 import { validRequest } from "./protocol.js";
@@ -176,6 +176,7 @@ export class BackgroundScheduler {
           await callbacks.ready?.(runtime.signal);
           runtime.signal.throwIfAborted();
           const input = task.input;
+          let stopped = false;
           try {
             switch (input.work.type) {
               case "sources": await callbacks.refreshSources(runtime.signal); break;
@@ -213,14 +214,17 @@ export class BackgroundScheduler {
             }
           } catch (error) {
             if (runtime.signal.aborted) throw error;
-            await runtime.commit(async (tx) => {
-              const state = await tx.doc(State), saved = state.triggers.find((trigger) => same(trigger.key, input.key));
-              if (saved !== undefined) { saved.error = failure(error); saved.error_scope = "work"; }
-              // Retain the same admitted work. Its consumer reconciles its stable request identity.
-              return { status: "sleeping", until: runtime.now() + Math.min(3_600_000, 60_000 * 2 ** Math.min(task.state.checkpoint.attempt, 6)),
-                checkpoint: { phase: "execute", attempt: task.state.checkpoint.attempt + 1 } };
-            }, context);
-            return;
+            if (error instanceof StoppedTask) stopped = true;
+            else {
+              await runtime.commit(async (tx) => {
+                const state = await tx.doc(State), saved = state.triggers.find((trigger) => same(trigger.key, input.key));
+                if (saved !== undefined) { saved.error = failure(error); saved.error_scope = "work"; }
+                // Retain the same admitted work. Its consumer reconciles its stable request identity.
+                return { status: "sleeping", until: runtime.now() + Math.min(3_600_000, 60_000 * 2 ** Math.min(task.state.checkpoint.attempt, 6)),
+                  checkpoint: { phase: "execute", attempt: task.state.checkpoint.attempt + 1 } };
+              }, context);
+              return;
+            }
           }
           await runtime.commit(async (tx) => {
             const state = await tx.doc(State), lane = state.lanes.find((item) => item.id === laneId(input.key));
@@ -237,7 +241,7 @@ export class BackgroundScheduler {
             if (lane?.active_runs !== undefined) lane.active_runs = lane.active_runs.filter(id => id !== runtime.taskId);
             const saved = state.triggers.find((trigger) => same(trigger.key, input.key));
             if (saved?.error_scope === "work") { saved.error = null; saved.error_scope = null; }
-            return terminal();
+            return stopped ? { status: "terminal", outcome: { status: "aborted" } } : terminal();
           }, context);
         },
       },

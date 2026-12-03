@@ -8,11 +8,11 @@ import { BackgroundScheduler } from "../src/background.js";
 import { runScheduled, scheduledTaskId } from "../src/scheduled.js";
 import type { TaskState } from "../src/generated/TaskState.js";
 import { DAY, START, FakeClock, exampleJob, openBackground, planned, pump } from "./fixtures/background-runtime.js";
-import { nativeJobs, openScheduled } from "./fixtures/scheduled-runtime.js";
+import { piJobs, openScheduled } from "./fixtures/scheduled-runtime.js";
 
 test("an unbound occurrence still rejects ambiguous historical workflow owners", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-unbound-workflow-owner-")), app = await openScheduled(directory), job = exampleJob();
-  const native = nativeJobs(app);
+  const native = piJobs(app);
   try {
     for (const title of ["First historical owner", "Second historical owner"]) await app.tasks.create({ title, outcome: job.prompt,
       sources: [{ provider: "scheduled_jobs", account: "local", thread_id: job.id }] });
@@ -37,7 +37,7 @@ for (const mismatch of ["job", "revision", "work key", "missing owner", "removed
         workflow: { job: mismatch === "job" ? { ...job, id: "another-job" } : mismatch === "revision" ? { ...job, revision: "stale" } : job,
           owner_task_id: mismatch === "missing owner" ? "11111111-1111-4111-8111-111111111111" : owner.id,
           work_key: mismatch === "work key" ? "another-owned-input" : "occurrence:" + occurrence.id } });
-      const native = nativeJobs(app);
+      const native = piJobs(app);
       await assert.rejects(runScheduled(occurrence, new AbortController().signal, app), /owner|ownership|snapshot/);
       assert.equal(native.starts.length, 0);
       assert.deepEqual((await app.tasks.get(task.id)).pending, []);
@@ -99,7 +99,7 @@ test("manual and cron runs honor their persisted canonical owner across restart 
     const retained = await app.tasks.conversation(owner.conversation_id);
     await (await retained.submit({ type: "write", entry: { kind: "fixture.old_owner", model: [{ role: "user", content: "OLDER_CANONICAL_TRANSCRIPT", timestamp: 1 }] } }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
     let scheduler = background(); await scheduler.start({ poll_interval_seconds: 60, sources: false, jobs: [previous] });
-    nativeJobs(app).answer = () => "The previous occurrence finished.";
+    piJobs(app).answer = () => "The previous occurrence finished.";
     await scheduler.runJob({ type: "run_job", request_id: "previous-owned-run", job_id: previous.id, schedule_id: null });
     await pump(async () => (await scheduler.status()).pending === 0);
     assert.equal((await scheduler.getJob(previous.id)).task_id, owner.id);
@@ -114,7 +114,7 @@ test("manual and cron runs honor their persisted canonical owner across restart 
     assert.equal((await app.tasks.get(manual.task_id)).workflow?.owner_task_id, owner.id);
     await app.close(); hold = false; app = await openScheduled(directory, "current", clock);
     scheduler = background();
-    const native = nativeJobs(app);
+    const native = piJobs(app);
     native.answer = request => {
       assert.match(request.prompt, /CURRENT_CAPTURED_POLICY/);
       assert.doesNotMatch(request.prompt, /OLDER_CANONICAL_|OLDER_OCCURRENCE_|OLDER_HISTORICAL_/);

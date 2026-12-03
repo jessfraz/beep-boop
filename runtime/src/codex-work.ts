@@ -13,13 +13,13 @@ import { TaskError, type TaskStore } from "./tasks.js";
 type Request = Extract<HostCommand, { type: "codex" }>["request"];
 type Response = Extract<HostResult, { type: "codex" }>["response"];
 type Target = { host_id: string; cwd: string; thread_id: string | null; unused?: boolean };
-const Targets = defineDocFamily<{ target: Target | null }, null>({ kind: "agent.codex.target", scope: "session", family: true, version: 1,
+export const Targets = defineDocFamily<{ target: Target | null }, null>({ kind: "agent.codex.target", scope: "session", family: true, version: 1,
   initial: () => ({ target: null }), checkpointWhen: () => true });
-const Owners = defineDocFamily<{ task_id: string | null }, null>({ kind: "agent.codex.owner", scope: "session", family: true, version: 1,
+export const Owners = defineDocFamily<{ task_id: string | null }, null>({ kind: "agent.codex.owner", scope: "session", family: true, version: 1,
   initial: () => ({ task_id: null }), checkpointWhen: () => true });
 type Turn = { status: "reserved" } | { status: "running"; turn_id: string; waiting_for_owner?: true } |
   { status: "completed" | "failed" | "interrupted"; turn_id: string | null; summary: string };
-const Turns = defineDocFamily<{ turn: Turn | null }, null>({ kind: "agent.codex.turn", scope: "session", family: true, version: 1,
+export const Turns = defineDocFamily<{ turn: Turn | null }, null>({ kind: "agent.codex.turn", scope: "session", family: true, version: 1,
   initial: () => ({ turn: null }), checkpointWhen: () => true });
 const Result = defineEntry<{ host_id: string; thread_id: string; turn_id: string | null; input_id: string; status: string; summary: string }>("agent.codex.result");
 export type CodexTransport = {
@@ -31,7 +31,7 @@ export type CodexTransport = {
 };
 
 class BeforeDispatch extends Error {}
-function marker(key: string): string { return createHash("sha256").update(key).digest("hex"); }
+export function marker(key: string): string { return createHash("sha256").update(key).digest("hex"); }
 function object(value: unknown): value is Record<string, unknown> { return typeof value === "object" && value !== null && !Array.isArray(value); }
 function result(text: string): { state: TaskState; summary: string } {
   const fallback = { state: { state: "open" }, summary: text.trim().slice(-4000) } satisfies { state: TaskState; summary: string };
@@ -112,7 +112,9 @@ export class CodexWork {
     // A lost create response can leave an empty chat. No prompt may be sent
     // until the returned thread ID is committed, so recovery can create anew
     // on this same host without repeating a turn or any external work.
-    const response = await this.call(target.host_id, { type: task.pending[0]?.notice_entry === undefined ? "create_thread" : "create_inbox", cwd: target.cwd }, signal);
+    const response = await this.call(target.host_id, task.pending[0]?.notice_entry === undefined
+      ? { type: "create_thread", cwd: target.cwd, title: task.title }
+      : { type: "create_inbox", cwd: target.cwd }, signal);
     if (response.type !== "thread") throw new TaskError("The host did not confirm native thread creation");
     const bound = { ...target, thread_id: response.thread_id, unused: true };
     await session.commit(tx => this.bindIn(tx, task.id, bound), BACKGROUND_CONTEXT);

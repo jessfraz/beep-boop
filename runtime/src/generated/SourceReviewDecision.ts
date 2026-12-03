@@ -2,4 +2,8 @@
 import type { JobId } from "./JobId.js";
 import type { TaskId } from "./TaskId.js";
 
-export type SourceReviewDecision = { "type": "dismiss", groups: Array<string>, keys: Array<string>, reason: string, } | { "type": "task", groups: Array<string>, keys: Array<string>, task_id: TaskId | null, job_id: JobId | null, work_url: string | null, title: string, outcome: string, input: string, } | { "type": "notify", groups: Array<string>, keys: Array<string>, task_id: TaskId | null, text: string, after_notice?: string, };
+export type SourceReviewDecision = { "type": "dismiss", groups: Array<string>, keys: Array<string>, reason: string, } | { "type": "task", groups: Array<string>, keys: Array<string>, task_id: TaskId | null, job_id: JobId | null, work_url: string | null,
+/**
+ * A concrete reason this work needs a user-facing Codex conversation.
+ */
+surface_reason?: string, title: string, outcome: string, input: string, } | { "type": "notify", groups: Array<string>, keys: Array<string>, task_id: TaskId | null, text: string, after_notice?: string, };

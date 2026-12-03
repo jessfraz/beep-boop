@@ -1,7 +1,7 @@
 # Architecture
 
 The coordinator owns the decision to act. Each execution host owns its Codex
-threads. The coordinator keeps the reference and the receipt it needs to follow
+threads. Pi runs scheduled occurrences and internal investigations on the coordinator. The coordinator keeps the reference and the receipt it needs to follow
 up on a particular source version or scheduled occurrence.
 
 ```mermaid
@@ -12,7 +12,10 @@ flowchart TB
     review --> coordinator
     jobs[Schedules and due checks] --> coordinator
     coordinator --> ledger[(Task state and delivery receipts)]
-    coordinator -->|Authenticated worker connection| host[Owning host]
+    coordinator -->|Scheduled work and internal checks| pi[Background Pi]
+    pi -->|Tools and local outcome receipts| ledger
+    pi -->|Verified update| inbox
+    coordinator -->|Explicit user-facing task| host[Owning host]
     host -->|Local app server| codex[Native Codex chat]
     codex -->|Turn ID and terminal result| ledger
     ledger --> review
@@ -29,7 +32,10 @@ flowchart TB
 2. Source review looks for the current owner of the source thread or work
    resource and applies the configured workflow. Routine updates can end here.
    A selected task gets a durable input for the specific versions that changed.
-3. The coordinator selects the task's bound Codex thread. A new task can start
+3. Pi runs each scheduled occurrence and checks current sources under the captured
+   workflow. Pi Durable logs its model and tool activity locally. A source reviewer
+   can promote a verified interactive task with an explicit reason. For that input,
+   the coordinator selects the task's bound Codex thread. A new task can start
    a fresh chat on its selected host. An explicit binding can associate a task
    with an existing chat. For a verified GitHub pull request, a unique native
    PR attachment across all registered hosts can identify its existing chat.
@@ -55,7 +61,11 @@ selects a task and records the input it needs to run. The execution adapter
 maps that input to a host, native chat and turn. Beep Boop keeps the receipt
 so a reconnect can recover the same turn.
 
-Codex is the implemented adapter. A second agent would need equivalents for
+Pi submissions and Codex turns each retain their original executor across
+reconnects. A previous native admission completes on its owning machine. A
+subsequent routine check uses Pi even when the task has a native chat.
+
+Another interactive adapter would need equivalents for
 starting or continuing a chat, finding an accepted input after a disconnect,
 reading its outcome and stopping its turn. The source adapters, job schedules
 and source journal can be reused.
@@ -77,6 +87,10 @@ registered machine. Codex client pins are an organizational preference. The
 scheduler uses the task state and due checks independently of those pins.
 
 ## Delivery
+
+Beep Boop names a newly created Codex work chat from the task title before
+sending its first turn. Continuing or binding an existing chat preserves its
+native name, including any rename from another Codex client.
 
 Work and its result appear in the owning Codex chat. A finding that needs
 attention without more work goes into **Beep Boop Inbox** on the coordinator’s

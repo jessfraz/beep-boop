@@ -11,7 +11,7 @@ import type { JobProgress } from "../src/generated/JobProgress.js";
 import { WorkflowProgress } from "../src/workflow-progress.js";
 import { UserNoticeEntry } from "../src/transcript.js";
 import { exampleJob, FakeClock, pump } from "./fixtures/background-runtime.js";
-import { nativeJobs, openScheduled } from "./fixtures/scheduled-runtime.js";
+import { piJobs, openScheduled } from "./fixtures/scheduled-runtime.js";
 
 function object(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -21,7 +21,7 @@ async function open(directory: string, clock: FakeClock) {
   const progress = new WorkflowProgress(app.session, app.registry, app.tasks, clock.now);
   progress.useReceipts((tx, id, conversation, request) => app.sources.reconcilesIn(tx, id, conversation, request),
     (id, conversation, request, signal) => app.sources.prepareReconciliations(id, conversation, request, signal));
-  return { ...app, progress, native: nativeJobs(app) };
+  return { ...app, progress, native: piJobs(app) };
 }
 async function sourceReview(app: Awaited<ReturnType<typeof open>>, id: string, key: string, content: string) {
   const sender = await app.session.root(BACKGROUND_CONTEXT);
@@ -94,7 +94,7 @@ test("a workflow deadline leaves an old human input queued after startup recover
       return recovery?.identity === "pending:old-human-message" &&
         (await app.session.getTask(recovery.task, BACKGROUND_CONTEXT))?.state.status === "terminal";
     });
-    await pump(() => app.tasks.codex?.running(task.id) === false);
+    await pump(() => !app.tasks.isRunning(task.id));
     assert.equal(app.native.starts.length, 0);
     assert.deepEqual((await app.tasks.get(task.id)).pending, queued.pending);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
@@ -392,8 +392,9 @@ test("an older overdue workflow survives restart and a newer success without dup
     await pump(async () => (await app.progress.status(job.id)).status === "overdue" && (await notices(app)).length === 1);
     const before = (await notices(app))[0]; assert.ok(before);
     assert.equal(before.model, undefined, "Monitoring must not fabricate assistant or user context");
-    const original = await app.session.commit(tx => app.tasks.codex!.turnIn(tx, older.id, "source-review:older"), BACKGROUND_CONTEXT);
-    assert.equal(original?.status, "failed");
+    const conversation = await app.tasks.conversation(older.conversation_id);
+    const original = await app.session.commit(tx => tx.submissionByRequest(conversation.id, "source-review:older"), BACKGROUND_CONTEXT);
+    assert.equal(original?.status, "unanswered");
     const newer = await work(app, job, "newer");
     app.native.answer = () => JSON.stringify({ summary: "Current readback verified.", state: { state: "resolved", evidence: "Verified current host readback." } });
     await app.tasks.runBackground(newer.id);
@@ -470,7 +471,7 @@ test("a delayed failure summary cannot postpone the original verified-progress d
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-test("one native continuation verifies unfinished work and reuses its original Codex chat", async () => {
+test("one private continuation verifies unfinished work in its owning Pi conversation", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-progress-continuation-")), clock = new FakeClock();
   const app = await open(directory, clock);
   try {
@@ -483,12 +484,27 @@ test("one native continuation verifies unfinished work and reuses its original C
     };
     await app.tasks.runBackground(task.id);
     await app.progress.start(); clock.advance(120_001);
-    await pump(async () => (await app.tasks.get(task.id)).state.state === "resolved");
+    await pump(async () => (await app.tasks.get(task.id)).state.state === "resolved" && !app.tasks.isRunning(task.id));
     const [original, recovery] = app.native.starts;
     assert.equal(app.native.starts.length, 2);
-    assert.ok(original && recovery && original.thread_id === recovery.thread_id && original.input_id !== recovery.input_id);
+    assert.ok(original && recovery && original.conversation_id === recovery.conversation_id && original.input_id !== recovery.input_id);
     clock.advance(180_001);
     await pump(async () => (await app.progress.status(job.id)).pending_work === 0);
     assert.equal(app.native.starts.length, 2);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("stopping a source workflow retires its deadline while later source work remains eligible", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "stopped-workflow-")), clock = new FakeClock(), app = await open(directory, clock);
+  try {
+    const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob;
+    const task = await work(app, job, "stop-before-placement");
+    assert.ok(await app.tasks.interruptBackground(task.conversation_id));
+    await app.progress.start(); clock.advance(120_001);
+    assert.equal((await app.progress.status(job.id)).pending_work,0);
+    assert.deepEqual(await notices(app),[]);
+    assert.equal(app.native.starts.length,0);
+    await sourceReview(app,task.id,"new-after-stop","Check a newly admitted version.");
+    assert.equal((await app.progress.status(job.id)).pending_work,1);
+  } finally { await app.close(); await rm(directory,{recursive:true,force:true}); }
 });

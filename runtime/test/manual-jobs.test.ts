@@ -17,7 +17,7 @@ import type { JobRunReceipt } from "../src/generated/JobRunReceipt.js";
 import type { TaskStore } from "../src/tasks.js";
 import { DAY, START, exampleJob, FakeClock, openBackground, planned, pump } from "./fixtures/background-runtime.js";
 import { openManual } from "./fixtures/manual-runtime.js";
-import { nativeJobs, openScheduled } from "./fixtures/scheduled-runtime.js";
+import { piJobs, openScheduled } from "./fixtures/scheduled-runtime.js";
 
 function request(requestId: string, scheduleId: string | null = null): Extract<RuntimeCommand, { type: "run_job" }> {
   return { type: "run_job", job_id: "example-review", schedule_id: scheduleId, request_id: requestId };
@@ -290,7 +290,7 @@ test("a manually admitted task executes its reviewed focus through the actual ba
     const job = exampleJob("reviewed", "MANUAL_REVIEWED_DOMAIN_POLICY"); job.cwd = "/workspace/manual-review";
     const schedule = job.schedules[0]; assert.ok(schedule); schedule.focus = "Research"; schedule.prompt = "MANUAL_REVIEWED_FOCUS";
     await scheduler.syncJobs([job]);
-    const native = nativeJobs(app);
+    const native = piJobs(app);
     native.answer = turn => {
       assert.match(turn.prompt, /MANUAL_REVIEWED_DOMAIN_POLICY/);
       assert.match(turn.prompt, /MANUAL_REVIEWED_FOCUS/);

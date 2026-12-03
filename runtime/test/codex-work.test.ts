@@ -10,7 +10,7 @@ import { UserNoticeEntry } from "../src/transcript.js";
 import type { CodexTransport } from "../src/codex-work.js";
 import { admittedPullRequest, uniqueNativeOwner } from "../src/source-work.js";
 import type { SourceEvent } from "../src/generated/SourceEvent.js";
-import { runScheduled, scheduledTaskId } from "../src/scheduled.js";
+import { occurrencePrompt, runScheduled, scheduledTaskId } from "../src/scheduled.js";
 import { openScheduled, scheduledOccurrence } from "./fixtures/scheduled-runtime.js";
 
 test("scheduled native work reconciles a lost start response after reopening and preserves the requested result", async () => {
@@ -19,7 +19,7 @@ test("scheduled native work reconciles a lost start response after reopening and
   const occurrence = { ...scheduledOccurrence, manual: { request_id: "manual-run", input: "Check the current reading" } };
   const transport: CodexTransport = {
     available: () => true,
-    target: async task => ({ host_id: "machine-a", cwd: task.workflow!.job.cwd, thread_id: null }),
+    target: async task => ({ host_id: "machine-a", cwd: task.pending[0]?.scheduled?.job.cwd ?? "/", thread_id: null }),
     context: async () => "Current standing instructions.",
     async call(host, request) {
       assert.equal(host, "machine-a");
@@ -41,7 +41,11 @@ test("scheduled native work reconciles a lost start response after reopening and
   };
   try {
     app.tasks.useCodex(transport);
-    await assert.rejects(runScheduled(occurrence, new AbortController().signal, app), /after write/);
+    // Emulate the previous release dispatching this exact occurrence before restart.
+    const previous = await app.tasks.create({ id: scheduledTaskId(occurrence.id), title: occurrence.job.title, outcome: occurrence.job.prompt,
+      model: occurrence.job.model, execution: "coordinator" });
+    await app.tasks.enqueueScheduled(previous.id, occurrencePrompt(occurrence), occurrence);
+    await assert.rejects(app.tasks.codex!.run(previous.id), /after write/);
     await app.close(); app = await openScheduled(directory); app.tasks.useCodex(transport);
     await runScheduled(occurrence, new AbortController().signal, app);
     await runScheduled(occurrence, new AbortController().signal, app);
@@ -112,7 +116,7 @@ test("source work stays on its bound native host and an absent uncertain marker 
     const other = await app.tasks.create({ title: "Other", outcome: "Verify another task" });
     await app.tasks.codex!.bind(task.id, "machine-b", "thread-b");
     await assert.rejects(app.tasks.codex!.bind(other.id, "machine-b", "thread-b"), /already owns/);
-    const admit = () => app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, content: "Review this exact signal",
+    const admit = () => app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, content: "Review this exact signal", surface_reason: "The user requested a decision in this chat",
       input_id: "source-review:stable", sender_conversation_id: task.conversation_id, work_class: "cron", keys: ["event-version-2"] }), BACKGROUND_CONTEXT);
     await admit(); await assert.rejects(app.tasks.runBackground(task.id), /uncertain/);
     await assert.rejects(app.tasks.runBackground(task.id), /uncertain/); assert.equal(starts, 1);
@@ -134,6 +138,7 @@ test("recovery recreates an unconfirmed empty chat on the original machine and p
       assert.equal(host, "original-host");
       switch (request.type) {
         case "create_thread":
+          assert.deepEqual(request, { type: "create_thread", cwd: "/work", title: "Review" });
           if (++creates === 1) throw new Error("lost create response");
           return { type: "codex", response: { type: "thread", thread_id: creates === 2 ? "lost-empty-thread" : "surviving-thread" } };
         case "start_turn":
@@ -217,7 +222,7 @@ test("only a unique unclaimed pull request chat with complete machine coverage r
       const queries: string[] = [], calls: string[] = [], fallback = "new-" + variant;
       const task = await app.tasks.create({ title: "Review change", outcome: "Report current status", execution: "coordinator" });
       const marker = "source-review:" + variant;
-      await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, content: "Review this PR", input_id: marker,
+      await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, content: "Review this PR", surface_reason: "The user needs to review the change", input_id: marker,
         sender_conversation_id: task.conversation_id, work_class: "review", keys: ["exact-version"], work_url: "https://github.com/acme/example/pull/7" }), BACKGROUND_CONTEXT);
       app.tasks.useCodex({
         available: () => true, context: async () => "", target: async () => ({ host_id: "coordinator", thread_id: null, cwd: "/w" }),

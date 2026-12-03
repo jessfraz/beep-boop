@@ -42,7 +42,7 @@ async function open(directory: string) {
     return { type: "embeddings", batch: { space: { id: "synthetic-revisions", model_revision: "one", model_digest: "one", dimensions: 3,
       pooling: "last", normalization: "l2", instruction_version: 1 }, vectors: command.texts.map(() => [1, 0, 0]) } };
   };
-  const retrieval = new Retrieval(session, store, tasks, join(directory, "search.sqlite"));
+  const retrieval = new Retrieval(session, store, tasks, join(directory, "search.sqlite"), storage);
   return { session, storage, store, tasks, retrieval, embedded, embed,
     async close() { await retrieval.close(); await session.close(BACKGROUND_CONTEXT); } };
 }

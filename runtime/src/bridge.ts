@@ -118,7 +118,7 @@ async function openApplication(): Promise<Application> {
   const assets = join(state, "history", "assets");
   const histories = new HistoryStore(harness, assets, storage); tasks.useHistory(histories);
   const importer = new CodexImporter(harness, histories, assets);
-  const retrieval = new Retrieval(harness, histories, tasks, join(state, "search.sqlite"));
+  const retrieval = new Retrieval(harness, histories, tasks, join(state, "search.sqlite"), storage);
   const executions = new Executions();
   await executions.prepareRecovery(harness);
   const sources = new SourceJournal(harness, tasks, executions);
@@ -221,6 +221,28 @@ async function openApplication(): Promise<Application> {
   });
   const jobTools = createJobTools(background, executions); registry.install(jobTools);
   const triageTools = [guidance, tools.host, tools.main, sourceTools.main, browserTools, jobTools];
+  registry.install(tools.worker);
+  registry.install(sourceTools.worker);
+  const privateTools = [guidance, tools.host, tools.worker, sourceTools.worker, browserTools];
+  tasks.usePi({ async prepare(task, input, signal) {
+    await waitForBackground(signal);
+    const job = input.scheduled?.job ?? task.workflow?.job;
+    const model = job?.model ?? await environment.model(task.model);
+    await inference.preflight(model);
+    const base = await environment.defaultHost(await environment.hosts(job?.cwd ?? "/", null, []));
+    if (!base) throw new TaskError("The background execution host is offline");
+    const host = { ...base, cwd: job?.cwd ?? base.cwd };
+    return { model, cwd: host.cwd, extensions: privateTools,
+      bind: conversation => executions.bind(conversation.id.toString(), {
+        model, cwd: host.cwd, hosts: [host], default_host: host, origin_host_id: host.host_id, role: "worker",
+        connectedHosts: () => environment.hosts(host.cwd, host.host_id, [host]),
+        project: () => backgroundCall(host.host_id === null ? { type: "project_guidance", cwd: host.cwd } :
+          { type: "on_node", host_id: host.host_id, command: { type: "project_guidance", cwd: host.cwd } }, signal),
+        search: (query, refs, limit, mode = "semantic") => retrieval.search(query, refs, limit,
+          operation => backgroundCall(operation, signal), importer.isRunning(), mode),
+        call: operation => backgroundCall(environment.route(operation, host), signal),
+      }) };
+  } });
   tasks.useCodex({
     available: () => backgroundAvailable,
     call: (host_id, request, signal) => backgroundCall({ type: "on_node", host_id, command: { type: "codex", request } }, signal),
@@ -394,6 +416,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
         for (const candidate of result.candidates) {
           const record = await application.histories.byConversation(candidate.conversation_id);
           if (record === undefined) continue;
+          if (candidate.title) record.thread.title = candidate.title;
           const host = await application.histories.nativeHost(record.thread.id);
           matches.push({ conversation_id: record.conversation_id, title: record.thread.title,
             excerpt: candidate.matches.map(match => match.text).join("\n").slice(0, 24000), score: candidate.score,
@@ -412,6 +435,11 @@ async function handle(request: RuntimeRequest): Promise<void> {
       case "list_resources": emit(id, { type: "resources", resources: await (await app()).resources.list() }); break;
       case "collect_resources": emit(id, { type: "resources", resources: await (await app()).resources.collect(command.host_id, (operation) => hostRequests.call(id, operation)) }); break;
       case "search_tasks": emit(id, { type: "tasks", tasks: await (await app()).tasks.search(command.query) }); break;
+      case "stop_task": {
+        const { tasks } = await app(), task = await tasks.get(command.task_id);
+        if (!await tasks.interruptBackground(task.conversation_id)) throw new TaskError("This task has no admitted work to stop");
+        break;
+      }
       case "read_task": {
         const { tasks } = await app();
         emit(id, { type: "task", task: await tasks.get(command.task_id), history: await tasks.history(command.task_id) });

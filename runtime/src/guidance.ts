@@ -42,7 +42,7 @@ export function createGuidance(executions: Executions): Extension {
       const projectAlreadyIncluded = project.snapshot.sources.length > 0
         && project.snapshot.sources.every((source) => coveredSources.has(source.sha256));
       if (project.snapshot.text.trim() && !projectAlreadyIncluded) parts.push(project.snapshot.text);
-      if (shared.workflow_policy.trim()) parts.push(`# Agent workflow\n\n${shared.workflow_policy}`);
+      if (execution.role !== "worker" && shared.workflow_policy.trim()) parts.push(`# Agent workflow\n\n${shared.workflow_policy}`);
       record(execution, id, { fresh: true });
       return parts.join("\n\n");
     } catch (error) {

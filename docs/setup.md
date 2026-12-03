@@ -19,7 +19,7 @@ the source adapters and job directories there. `serve` listens on the native
 Tailscale interface and a private Unix socket. With the coordinator running,
 `beep-boop status` reports its source-review inference account. Use
 `beep-boop login` for the ChatGPT plan sign-in if that is the configured
-review provider. Native worker turns use the owning host's Codex credentials.
+Pi review and job provider. Native worker turns use the owning host's Codex credentials.
 Beep Boop requests full access and disables interactive approval prompts on
 both work and inbox turns.
 
@@ -37,7 +37,7 @@ beep-boop serve
 `beep-boop nodes` shows which registered machines are online. Use a returned
 host ID with `beep-boop codex-threads --host HOST_ID`. The catalog comes from
 that host's own Codex daemon. A live worker connection and a running,
-authenticated Codex profile are both needed to execute work. Codex 0.172
+authenticated Codex profile are both needed to execute a surfaced native turn. Codex 0.172
 honors the per-chat idle release requested by Beep Boop. With Codex 0.163,
 set `thread_unload_delay_secs` in the host’s Codex configuration to control
 how quickly another app server can take over an idle chat.
@@ -156,8 +156,8 @@ An eligible idle task releases its binding without opening a Codex chat.
 The [coordinator example](../examples/coordinator.toml) covers sources and job
 directories. The [worker example](../examples/client.toml) covers connection
 settings. Use `context_repositories` for the guidance shared with source work.
-The coordinator can use its configured Pi provider for review. Select a
-Codex-compatible model for jobs dispatched to native hosts.
+The configured Pi provider runs scheduled work, source review and background
+checks. Interactive work surfaced to Codex uses a model supported by its host.
 
 Sources are optional `[[sources]]` entries. Set `enabled = false` to skip a feed
 without even discovering its accounts. An empty list disables external intake;

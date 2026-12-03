@@ -33,11 +33,12 @@ async function addCodexItem(history: HistoryStore, id: string, text: string) {
 test("closing retrieval fences queued and future work without opening SQLite", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-retrieval-close-"));
   const models = createModels();
-  const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
+  const storage = await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite")));
+  const session = await Harness.open(storage,
     { models, registry: createRegistry(), identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const histories = new HistoryStore(session), tasks = new TaskStore(session, new ConversationModels(models));
   tasks.useHistory(histories);
-  const path = join(directory, "search.sqlite"), retrieval = new Retrieval(session, histories, tasks, path);
+  const path = join(directory, "search.sqlite"), retrieval = new Retrieval(session, histories, tasks, path, storage);
   const call: HostCall = async () => { assert.fail("Closed retrieval must not start a host effect"); };
   try {
     const indexing = retrieval.sync(call);
@@ -61,11 +62,12 @@ test("closing retrieval fences queued and future work without opening SQLite", a
 test("retired indexing cannot publish a late embedding and remains resumable", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-retrieval-cancel-"));
   const models = createModels();
-  const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
+  const storage = await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite")));
+  const session = await Harness.open(storage,
     { models, registry: createRegistry(), identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const histories = new HistoryStore(session), tasks = new TaskStore(session, new ConversationModels(models));
   tasks.useHistory(histories);
-  const retrieval = new Retrieval(session, histories, tasks, join(directory, "search.sqlite"));
+  const retrieval = new Retrieval(session, histories, tasks, join(directory, "search.sqlite"), storage);
   const controller = new AbortController();
   const sync: (call: HostCall, all: boolean, signal: AbortSignal) => Promise<void> = retrieval.sync.bind(retrieval);
   const embedding: HostCall = async (command) => {
@@ -96,11 +98,12 @@ test("retired indexing cannot publish a late embedding and remains resumable", a
 test("semantic reads retain the published generation while background indexing owns new native text", { timeout: 10_000 }, async (t) => {
   const directory = await mkdtemp(join(tmpdir(), "agent-retrieval-background-"));
   const models = createModels();
-  const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
+  const storage = await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite")));
+  const session = await Harness.open(storage,
     { models, registry: createRegistry(), identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const histories = new HistoryStore(session), tasks = new TaskStore(session, new ConversationModels(models));
   tasks.useHistory(histories);
-  const retrieval = new Retrieval(session, histories, tasks, join(directory, "search.sqlite"));
+  const retrieval = new Retrieval(session, histories, tasks, join(directory, "search.sqlite"), storage);
   let release = () => {}, entered = () => {}, holding = false, released = false;
   const held = new Promise<void>((resolve) => { release = () => { released = true; resolve(); }; });
   const started = new Promise<void>((resolve) => { entered = resolve; });

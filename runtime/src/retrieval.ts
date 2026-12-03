@@ -1,7 +1,9 @@
-import type { Harness } from "@earendil-works/pi-durable";
+import type { Harness, Storage } from "@earendil-works/pi-durable";
 import type { HostCall, TaskStore } from "./tasks.js";
 import { isHistoryEntry, type HistoryStore } from "./history.js";
-import { SearchIndex, type Embed, type SearchResult } from "./search.js";
+import { SearchIndex, SearchScopeChanged, type Embed, type SearchResult } from "./search.js";
+import { PrivateHistory } from "./private-history.js";
+import { Owners, Targets, Turns } from "./codex-work.js";
 import type { SearchMode } from "./generated/SearchMode.js";
 
 /** Commit notifications enqueue work; indexing never reenters the Pi commit. */
@@ -15,9 +17,14 @@ export class Retrieval {
   private scopeCheck: Promise<void> | undefined;
   private scopeError: string | undefined;
   private closing: Promise<void> | undefined;
-  constructor(session: Harness, private readonly histories: HistoryStore, private readonly tasks: TaskStore, private readonly path: string) {
+  private readonly privateHistory: PrivateHistory;
+  constructor(session: Harness, private readonly histories: HistoryStore, private readonly tasks: TaskStore, private readonly path: string, storage: Pick<Storage, "scanDocuments">) {
+    this.privateHistory = new PrivateHistory(storage, tasks, histories);
+    tasks.useHistory(histories, async id => (await this.privateHistory.projection(id)).visible);
     const observation = session.observeCommits({ advance: (publication) => {
+      if (publication.changes.some(change => change.type === "document" && [Turns.definition.kind, Targets.definition.kind, Owners.definition.kind].includes(change.record.kind))) this.privateHistory.invalidate();
       for (const change of publication.changes) if (change.type === "entry" && (isHistoryEntry(change.value) || change.value.kind === "agent.source_links")) {
+        this.privateHistory.imported(change.value);
         this.dirty.set(change.value.conversationId.toString(), change.value.id.toString());
       }
     }, end: () => {} });
@@ -34,7 +41,7 @@ export class Retrieval {
   private assertOpen(): void {
     if (this.closing !== undefined) throw new Error("History retrieval is closed");
   }
-  private open(): SearchIndex { this.assertOpen(); return this.index ??= new SearchIndex(this.path); }
+  private open(): SearchIndex { this.assertOpen(); return this.index ??= new SearchIndex(this.path, undefined, () => this.privateHistory.version); }
   private embed(call: HostCall, signal?: AbortSignal): Embed {
     return async (texts, purpose) => {
       this.assertOpen(); signal?.throwIfAborted();
@@ -58,17 +65,27 @@ export class Retrieval {
       this.assertOpen(); signal?.throwIfAborted(); yield item;
     }
   }
+  private async *inventory(signal?: AbortSignal) {
+    for await (const record of this.scan(this.histories.inventory(), signal)) {
+      yield { conversation_id: record.conversation_id, watermark: record.watermark + await this.privateHistory.suffix(record.thread_id) };
+    }
+  }
+  private async *records(id: string, signal?: AbortSignal) {
+    const { visible } = await this.privateHistory.projection(id);
+    yield* this.scan(this.tasks.records(id, visible), signal);
+  }
   private async changed(call: HostCall, signal?: AbortSignal): Promise<void> {
     const index = this.open(), embed = this.embed(call, signal);
     for (const [id, queued] of [...this.dirty]) {
       this.assertOpen(); signal?.throwIfAborted();
-      if (!await this.histories.byConversation(id)) { if (this.dirty.get(id) === queued) this.dirty.delete(id); continue; }
-      const checkpoint = index.checkpoint(id);
-      if (checkpoint?.watermark === queued && !checkpoint.dirty) {
+      const imported = await this.histories.byConversation(id);
+      if (!imported) { if (this.dirty.get(id) === queued) this.dirty.delete(id); continue; }
+      const watermark = queued + await this.privateHistory.suffix(imported.thread.id), checkpoint = index.checkpoint(id);
+      if (checkpoint?.watermark === watermark && !checkpoint.dirty) {
         if (this.dirty.get(id) === queued) this.dirty.delete(id);
         continue;
       }
-      await index.upsert(id, queued, this.scan(this.tasks.records(id), signal), embed);
+      await index.upsert(id, watermark, this.records(id, signal), embed);
       if (this.dirty.get(id) === queued) this.dirty.delete(id);
     }
   }
@@ -82,22 +99,45 @@ export class Retrieval {
   /** Full catchup keeps the explicit import request's host-call ownership. */
   sync(call: HostCall, all = false, signal?: AbortSignal): Promise<void> {
     return this.queue(async () => {
-      signal?.throwIfAborted();
-      await this.scope();
-      if (!this.ready || all) {
-        await this.open().reconcile(this.scan(this.histories.inventory(), signal),
-          (id) => this.scan(this.tasks.records(id), signal), this.embed(call, signal));
-        this.ready = true;
+      for (;;) {
+        try {
+          signal?.throwIfAborted();
+          await this.privateHistory.check(this.open());
+          await this.scope();
+          if (!this.ready || all) {
+            await this.open().reconcile(this.inventory(signal),
+              (id) => this.records(id, signal), this.embed(call, signal));
+            this.ready = true;
+          }
+          await this.changed(call, signal);
+          return;
+        } catch (error) {
+          if (!(error instanceof SearchScopeChanged)) throw error;
+          this.ready = false;
+        }
       }
-      await this.changed(call, signal);
     });
+  }
+  private async publicCandidates(result: SearchResult) {
+    return Promise.all(result.candidates.map(async candidate => {
+      const { title } = await this.privateHistory.projection(candidate.conversation_id);
+      return title ? { ...candidate, title } : candidate;
+    }));
+  }
+  private async published(read: (index: SearchIndex) => Promise<SearchResult>): Promise<SearchResult> {
+    for (;;) {
+      const index = this.open(), version = this.privateHistory.version;
+      await this.privateHistory.check(index);
+      void this.scope()?.catch(() => {});
+      const result = await read(index), candidates = await this.publicCandidates(result);
+      if (version === this.privateHistory.version) return { candidates, gaps: result.gaps };
+    }
   }
   /** Automatic context must not hold user admission behind corpus catchup. */
   async snapshot(query: string, sources: string[], limit: number): Promise<SearchResult> {
     const coverage = "Automatic context includes published keyword matches and current task metadata only. Use search_tasks for semantic lookup before starting separate work when this context is insufficient.";
     try {
-      void this.scope()?.catch(() => {});
-      const result = await this.open().search(query, undefined, sources, limit, "keyword");
+      const result = await this.published(index => index.search(query, undefined, sources, limit, "keyword"));
       return { candidates: result.candidates, gaps: [coverage, ...result.gaps, ...(this.scopeError ? [this.scopeError] : [])] };
     } catch (error) {
       return { candidates: [], gaps: [coverage, error instanceof Error ? error.message : "History search is unavailable"] };
@@ -112,8 +152,7 @@ export class Retrieval {
     else if (this.dirty.size > 0) gaps.push("History changes await indexing; results use the published index");
     else if (!this.ready) gaps.push("History index freshness is unverified; results use the published index");
     try {
-      void this.scope()?.catch(() => {});
-      const result = await this.open().search(query, this.embed(call), sources, limit, mode);
+      const result = await this.published(index => index.search(query, this.embed(call), sources, limit, mode));
       return { candidates: result.candidates, gaps: [...gaps, ...result.gaps, ...(this.scopeError ? [this.scopeError] : [])] };
     } catch (error) { return { candidates: [], gaps: [...gaps, error instanceof Error ? error.message : "History search is unavailable"] }; }
   }

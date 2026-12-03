@@ -469,9 +469,13 @@ export class HistoryStore {
     // those discoverable after a restart even if the native chat never changes.
     const tail = adopted ? (await this.session.commit(tx =>
       tx.scanEntries({ conversationId: thread.native_id!, order: "descending" }, 1), BACKGROUND_CONTEXT)).items[0]?.id : thread.watermark;
-    return { conversation_id: thread.native_id.toString(), watermark: tail?.toString() ?? "empty" };
+    return { conversation_id: thread.native_id.toString(), thread_id: thread.record.thread.id, watermark: tail?.toString() ?? "empty" };
   }
-  async *inventory(): AsyncIterable<{ conversation_id: string; watermark: string }> {
+  async searchCheckpoint(threadId: string) {
+    const state = await this.session.snapshot(Threads, identity(threadId), BACKGROUND_CONTEXT);
+    return state?.native_id != null && state.record ? this.inventoryOwner(state) : undefined;
+  }
+  async *inventory(): AsyncIterable<{ conversation_id: string; thread_id: string; watermark: string }> {
     let cursor: Cursor | undefined;
     do {
       if (this.storage) {
@@ -503,7 +507,7 @@ export class HistoryStore {
   }
 
   /** Read provenance for legacy indexed rows without rebuilding their text or vectors. */
-  async importedEntries(id: string, entries: string[]): Promise<string[]> {
+  async importedEntries(id: string, entries: string[], visible?: (entry: EntryRecord) => boolean): Promise<string[]> {
     const pending = new Set<EntryId>();
     for (const value of entries) {
       const key: unknown = Number(value);
@@ -515,7 +519,7 @@ export class HistoryStore {
     return this.session.commit(async tx => {
       const valid: string[] = [];
       const accept = (entry: EntryRecord) => {
-        if (pending.delete(entry.id) && entry.conversationId === owner && (ImportedItemEntry.is(entry) || ImportedThreadEntry.is(entry))) {
+        if (pending.delete(entry.id) && entry.conversationId === owner && (!visible || visible(entry)) && (ImportedItemEntry.is(entry) || ImportedThreadEntry.is(entry))) {
           valid.push(entry.id.toString());
         }
       };

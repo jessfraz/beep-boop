@@ -973,6 +973,12 @@
             "cwd": {
               "type": "string"
             },
+            "title": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "type": "string",
               "const": "create_thread"

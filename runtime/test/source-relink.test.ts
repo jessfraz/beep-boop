@@ -28,10 +28,11 @@ function event(version: string, account = "alpha"): SourceEvent {
 async function open(directory: string) {
   const models = createModels();
   const registry = createRegistry();
-  const session = await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite"))),
+  const storage = await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite")));
+  const session = await Harness.open(storage,
     { models, registry, identity: { attribution: null } }, BACKGROUND_CONTEXT);
   const histories = new HistoryStore(session), tasks = new TaskStore(session, new ConversationModels(models)); tasks.useHistory(histories);
-  const sources = new SourceJournal(session, tasks), retrieval = new Retrieval(session, histories, tasks, join(directory, "search.sqlite"));
+  const sources = new SourceJournal(session, tasks), retrieval = new Retrieval(session, histories, tasks, join(directory, "search.sqlite"), storage);
   const close = async () => { await retrieval.close(); await session.close(BACKGROUND_CONTEXT); };
   const entries = async (id: string) => (await (await tasks.conversation(id)).entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT)).items;
   const evidence = async (id: string, text: string) => (await tasks.conversation(id)).submit({ type: "write", entry: {

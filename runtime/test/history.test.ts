@@ -6,11 +6,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
+import { scheduledTaskId } from "../src/scheduled.js";
 import { Retrieval } from "../src/retrieval.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
-import { createRegistry, Harness } from "@earendil-works/pi-durable";
+import { createRegistry, defineDocFamily, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { HistoryStore, ImportedItemEntry, ImportedThreadEntry, importedText } from "../src/history.js";
 import { HistoryObservation } from "../src/history-revisions.js";
@@ -21,6 +22,8 @@ import { createSourceTools, SourceJournal } from "../src/sources.js";
 import { SearchIndex, type Embed, type SearchRecord } from "../src/search.js";
 import { history } from "../src/transcript.js";
 import { fixtureModel } from "./model.js";
+import type { EmbeddingSpace } from "../src/generated/EmbeddingSpace.js";
+import type { HostCall } from "../src/tasks.js";
 import type { HistoryImportBatch } from "../src/generated/HistoryImportBatch.js";
 import type { HistoryItem } from "../src/generated/HistoryItem.js";
 import type { HistoryAssetRef } from "../src/generated/HistoryAssetRef.js";
@@ -465,7 +468,7 @@ test("cold Codex-only search scrubs old mixed rows without an embedding host and
     const ids = () => database.prepare("SELECT id FROM chunks WHERE text LIKE '%zirconiumcached%' ORDER BY id").all();
     const previous = ids(); assert.ok(previous.length);
     database.prepare("UPDATE metadata SET value=? WHERE key='source_projection'").run("observed-source-revisions-v2");
-    const first = new Retrieval(app.session, app.imported, app.tasks, path); retrieval = first;
+    const first = new Retrieval(app.session, app.imported, app.tasks, path, app.storage); retrieval = first;
     const offline = async () => { throw new Error("embedding host is offline"); };
     const cold = await first.search("legacyamethyst", [], 10, offline, false, "keyword");
     assert.deepEqual(cold.candidates, []);
@@ -517,7 +520,7 @@ test("Codex cutover purges Pi staging and retains the verified native cache even
     assert.equal(database.prepare("SELECT count(*) AS count FROM chunks WHERE conversation_id=?").get(owner)?.count, 0);
     database.prepare("UPDATE metadata SET value=? WHERE key='source_projection'").run("codex-source-revisions-v4");
 
-    const first = new Retrieval(app.session, app.imported, app.tasks, path); retrieval = first;
+    const first = new Retrieval(app.session, app.imported, app.tasks, path, app.storage); retrieval = first;
     const offline = async () => { throw new Error("embedding host is offline"); };
     for (let i = 0; i < 200; i++) {
       const result = await first.search("pistaged", [], 8, offline, false, "keyword");
@@ -538,3 +541,160 @@ test("Codex cutover purges Pi staging and retains the verified native cache even
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+const privateTestTurns = defineDocFamily<{ turn: { status: "reserved" } | { status: "running"; turn_id: string } | { status: "completed"; turn_id: string; summary: string } | null }, null>({
+    kind: "agent.codex.turn", scope: "session", family: true, version: 1, initial: () => ({ turn: null }), checkpointWhen: () => true });
+const privateTestSpace = { id: "local", model_revision: "fixture", model_digest: "fixture", dimensions: 8,
+  pooling: "last", normalization: "l2", instruction_version: 1 } satisfies EmbeddingSpace;
+const privateTestEmbed: Embed = async texts => ({ space: privateTestSpace, vectors: texts.map(() => [1, 0, 0, 0, 0, 0, 0, 0]) });
+const privateTestHost: HostCall = async command => {
+  if (command.type !== "embed") throw new Error("Unexpected command");
+  return { type: "embeddings", batch: await privateTestEmbed(command.texts, command.purpose) };
+};
+
+test("private native reviews leave published search and remain private after reimport, while personal turns and titles survive", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-private-history-"));
+  let app = await open(directory);
+  const path = join(directory, "search.sqlite"), legacy = new SearchIndex(path);
+  let retrieval: Retrieval | undefined;
+  const reviews = defineDocFamily<{ receipt: { hash: string; surface_reason?: string } | null }, null>({
+    kind: "agent.task.review-input", scope: "session", family: true, version: 1, initial: () => ({ receipt: null }), checkpointWhen: () => true });
+  const privatePrompt = "coppertriage automatic review";
+  const source = (id: string, title: string, personal: boolean, revision: string) => {
+    const thread = { ...batch([]).thread, id, title, version: revision };
+    const content = [item("item1", privatePrompt), item("item2", "coppertriage private tool output", "tool")];
+    if (personal) content.push({ ...item("item3", "personalquartz keep this change"), turn_id: "human-turn" });
+    return batch(content, { thread });
+  };
+  try {
+    await app.session.root(BACKGROUND_CONTEXT);
+    app.tasks.useCodex({ available: () => true, target: async () => assert.fail("existing binding"), context: async () => "",
+      call: async () => assert.fail("reading search must never start a turn") });
+    const cases = [source("private", privatePrompt, false, "v1"), source("mixed", "Personal notebook", true, "v1"),
+      source("human", privatePrompt, false, "v1"), source("inbox", "Inbox", false, "v1"),
+      source("surfaced", "Visible project", false, "v1")];
+    const owners: string[] = [];
+    for (const batch of cases) {
+      const task = await app.tasks.create({ ...(batch.thread.id === "inbox" ? { id: scheduledTaskId("beep-boop:codex-inbox") } : {}),
+        title: "Fixture", outcome: "Review", execution: "coordinator" });
+      await app.tasks.codex!.bind(task.id, batch.host_id, batch.thread.id);
+      if (batch.thread.id !== "human") await app.session.commit(async tx => {
+        await app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:fixture", content: privatePrompt,
+          sender_conversation_id: "1", work_class: "cron", keys: ["evidence-version"] });
+        const key = JSON.stringify([task.id, "source-review:fixture"]);
+        if (batch.thread.id === "surfaced") {
+          const receipt = (await tx.doc(reviews, key, null)).receipt; assert.ok(receipt);
+          receipt.surface_reason = "The user needs to continue this work";
+        }
+        (await tx.doc(privateTestTurns, key, null)).turn =
+          { status: "completed", turn_id: "turn-one", summary: "Reviewed" };
+      }, BACKGROUND_CONTEXT);
+      const { conversation } = await app.imported.import(batch);
+      owners.push(conversation.conversation_id);
+      await legacy.upsert(conversation.conversation_id, "previous-release", app.tasks.records(conversation.conversation_id), privateTestEmbed);
+    }
+    const before = await legacy.search("coppertriage", undefined, [], 8, "keyword");
+    assert.equal(before.candidates.length, cases.length);
+    await legacy.close();
+    const extension = process.env.AGENT_SQLITE_VEC; assert.ok(extension);
+    const old = new DatabaseSync(path, { allowExtension: true });
+    old.loadExtension(extension); old.enableLoadExtension(false);
+    const hidden = old.prepare("SELECT id FROM chunks WHERE conversation_id=? OR (conversation_id=? AND text LIKE '%coppertriage%')").all(owners[0]!, owners[1]!).map(row => row.id);
+    assert.ok(hidden.length >= 4);
+    old.exec(`CREATE VIRTUAL TABLE chunk_candidates USING vec0(embedding bit[8]);
+      INSERT INTO chunk_candidates(rowid,embedding) SELECT rowid,vec_quantize_binary(embedding) FROM chunk_vectors;
+      INSERT INTO metadata VALUES('binary_candidates_v1','ready')`);
+    old.prepare(`INSERT INTO staging(conversation_id,run,entry_id,ordinal,part,hash,text,source_set,embedding)
+      SELECT c.conversation_id,'interrupted',c.entry_id,c.ordinal,c.part,c.hash,c.text,c.source_set,v.embedding
+      FROM chunks c JOIN chunk_vectors v ON v.rowid=c.id WHERE c.conversation_id=?`).run(owners[0]!);
+    assert.ok(Number(old.prepare("SELECT count(*) n FROM staging").get()?.n) > 0);
+    old.close();
+    for (const reopening of [false, true]) {
+      if (reopening) {
+        await retrieval?.close(); await app.session.close(BACKGROUND_CONTEXT); app = await open(directory);
+        // The private-only chat has also disappeared from the native catalog. Its retained ledger still applies.
+        for (const entry of cases.slice(1)) await app.imported.import({ ...entry, thread: { ...entry.thread, version: "v2", updated_at: 3 } });
+      }
+      retrieval = new Retrieval(app.session, app.imported, app.tasks, path, app.storage);
+      const keyword = await retrieval.snapshot("coppertriage", [], 8);
+      assert.deepEqual(new Set(keyword.candidates.map(c => c.conversation_id)), new Set(owners.slice(2)), "personal, surfaced and inbox chats remain searchable");
+      const semantic = await retrieval.search("fixture query", [], 8, privateTestHost);
+      assert.ok(semantic.candidates.every(c => c.conversation_id !== owners[0] &&
+        (c.conversation_id !== owners[1] || c.matches.every(m => !m.text.includes("coppertriage")))));
+      assert.equal((await retrieval.snapshot("notebook", [], 8)).candidates[0]?.conversation_id, owners[1]);
+      assert.equal((await retrieval.snapshot("personalquartz", [], 8)).candidates[0]?.conversation_id, owners[1]);
+      const projection = new DatabaseSync(path, { allowExtension: true }); projection.loadExtension(extension);
+      for (const id of hidden) {
+        assert.ok(typeof id === "number");
+        for (const table of ["chunk_vectors", "chunk_candidates"]) assert.equal(projection.prepare("SELECT rowid FROM " + table + " WHERE rowid=?").get(id), undefined);
+      }
+      assert.equal(projection.prepare("SELECT count(*) n FROM staging WHERE conversation_id=?").get(owners[0]!)?.n, 0);
+      projection.close();
+      const documents: string[] = [];
+      await retrieval.sync(async command => { if (command.type === "embed" && command.purpose === "document") documents.push(...command.texts); return privateTestHost(command); }, true);
+      const db = new DatabaseSync(path);
+      try {
+        assert.equal(db.prepare("SELECT count(*) n FROM chunks WHERE conversation_id=?").get(owners[0]!)?.n, 0);
+        assert.equal(db.prepare("SELECT count(*) n FROM staging WHERE conversation_id=?").get(owners[0]!)?.n, 0);
+        assert.equal(db.prepare("SELECT count(*) n FROM chunks WHERE conversation_id=? AND text LIKE '%coppertriage%'").get(owners[1]!)?.n, 0);
+      } finally { db.close(); }
+      assert.ok(!documents.some(text => text.includes("private tool output")), "a refresh cannot re-embed reusable private text");
+      const original = await app.imported.conversation(owners[0]!);
+      assert.ok((await original!.entries({}, 20, undefined, BACKGROUND_CONTEXT)).items.some(e => ImportedItemEntry.is(e) && e.data.item.text === privatePrompt));
+    }
+  } finally {
+    await retrieval?.close(); await legacy.close(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true });
+  }
+});
+
+for (const [lane, evidence] of [["document", "receipt"], ["query", "receipt"], ["document", "marker"], ["warm", "marker"], ["cold", "marker"]]) {
+test("private history updates from " + evidence + " during " + lane + " retrieval", { timeout: 10_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-private-receipt-"));
+  let app = await open(directory);
+  const opened = () => new Retrieval(app.session, app.imported, app.tasks, join(directory, "search.sqlite"), app.storage);
+  let search = opened();
+  let enter = () => {}, unblock = () => {};
+  const entered = new Promise<void>(resolve => { enter = resolve; });
+  const released = new Promise<void>(resolve => { unblock = resolve; });
+  try {
+    await app.session.root(BACKGROUND_CONTEXT);
+    const task = await app.tasks.create({ title: "Private review", outcome: "Review", execution: "coordinator" });
+    app.tasks.useCodex({ available: () => true, target: async () => assert.fail(), context: async () => "", call: async () => assert.fail() });
+    const source = batch([item("item2", "orchidprivacy result", "assistant")]);
+    await app.tasks.codex!.bind(task.id, source.host_id, source.thread.id);
+    const key = JSON.stringify([task.id, "source-review:fixture"]);
+    await app.session.commit(async tx => {
+      await app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:fixture", content: "Handle the packet",
+        sender_conversation_id: "1", work_class: "cron", keys: ["source-version"] });
+      (await tx.doc(privateTestTurns, key, null)).turn = { status: "reserved" };
+    }, BACKGROUND_CONTEXT);
+    await app.imported.import(source);
+    const held: typeof privateTestHost = async command => { enter(); await released; return privateTestHost(command); };
+    if (lane !== "document") await search.sync(privateTestHost);
+    if (lane === "warm" || lane === "cold") {
+      assert.equal((await search.snapshot("orchidprivacy", [], 8)).candidates.length, 1);
+      if (lane === "cold") await search.close();
+    }
+    const pending = lane === "query" ? search.search("orchidprivacy", [], 8, held) :
+      lane === "document" ? search.sync(held, true) : undefined;
+    if (pending) await entered;
+    if (evidence === "receipt") {
+      await app.session.commit(async tx => { (await tx.doc(privateTestTurns, key, null)).turn = { status: "running", turn_id: "turn-one" }; }, BACKGROUND_CONTEXT);
+    } else {
+      const original = item("item1", "The source-review input");
+      original.data = { type: "userMessage", clientId: createHash("sha256").update(key).digest("hex"), text: original.text };
+      await app.imported.import({ ...source, thread: { ...source.thread, version: "v2", updated_at: 3 }, items: [original] });
+    }
+    if (lane === "cold") {
+      await app.session.close(BACKGROUND_CONTEXT); app = await open(directory); search = opened();
+    }
+    assert.deepEqual((await search.snapshot("orchidprivacy", [], 8)).candidates, [], "new source proof removes stale text before document inference returns");
+    unblock();
+    const completed = await pending;
+    if (completed) assert.deepEqual(completed.candidates, [], "user delivery rechecks changed evidence");
+    assert.deepEqual((await search.snapshot("orchidprivacy", [], 8)).candidates, [], "a late writer cannot republish private text");
+  } finally {
+    unblock(); await search.close(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true });
+  }
+});
+}

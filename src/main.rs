@@ -178,6 +178,10 @@ enum TasksAction {
     Read {
         task_id: TaskId,
     },
+    /// Stop the running background task and its current tool call.
+    Stop {
+        task_id: TaskId,
+    },
     /// Revoke one interrupted or uncertain allocation by its exact ID.
     Recover {
         task_id: TaskId,
@@ -635,6 +639,7 @@ async fn main() -> Result<()> {
             },
         },
         Action::Tasks { command } => match command {
+            TasksAction::Stop { task_id } => RuntimeCommand::StopTask { task_id },
             TasksAction::ReconcileLegacy { task_id } => {
                 RuntimeCommand::ReconcileLegacyWorker { task_id }
             }
@@ -1144,7 +1149,7 @@ async fn request(
             match decode_coordinator_event(&frame)? {
                 RuntimeEventKind::Done => {
                     ensure!(
-                        received || matches!(command, RuntimeCommand::BindCodexThread { .. }),
+                        received || matches!(command, RuntimeCommand::BindCodexThread { .. } | RuntimeCommand::StopTask { .. }),
                         "Coordinator completed without a result"
                     );
                     return Ok(());

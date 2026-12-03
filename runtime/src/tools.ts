@@ -249,7 +249,7 @@ export function createJobTools(jobs: BackgroundScheduler, executions: Executions
 }
 
 export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: () => BackgroundScheduler): {
-  host: Extension; main: Extension;
+  host: Extension; main: Extension; worker: Extension;
 } {
   async function workflowRequest(task: TaskRecord, input: string, requestId: string, attachments: string[] | undefined) {
     const owners = task.sources.filter(source => source.provider === "scheduled_jobs" && source.account === "local");
@@ -445,11 +445,13 @@ export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: 
           : { kind: action, task_id: task.id, conversation_id: task.conversation_id });
         const inputId = await api.memo("input_id", randomUUID(), context);
         const attachments = await tasks.attachmentRefs(args.attachments);
-        await tasks.enqueueNative(task.id, { id: inputId, content: args.input, mode, ...(attachments === undefined ? {} : { attachments }),
-          sender: await executions.sender(tasks, api.conversationId.toString()) });
+        const input = { id: inputId, content: args.input, mode, ...(attachments === undefined ? {} : { attachments }),
+          sender: await executions.sender(tasks, api.conversationId.toString()) };
+        if (execution.role === "triage") await tasks.enqueuePrivate(task.id, input);
+        else await tasks.enqueueNative(task.id, input);
         return agentOutput("delegate_task", args, api.conversationId.toString(), await tasks.wakeBackground(task.id));
       } }),
     record,
   ] });
-  return { host, main };
+  return { host, main, worker: defineExtension({ name: "background-task-tools", tools: [searchTask, readTask, record] }) };
 }
