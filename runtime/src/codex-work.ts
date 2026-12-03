@@ -8,6 +8,10 @@ import type { HostResult } from "./generated/HostResult.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { TaskState } from "./generated/TaskState.js";
 import { TaskError, type TaskStore } from "./tasks.js";
+import { scheduledTaskId } from "./scheduled.js";
+import { isWorkflowProgressNotice } from "./workflow-progress.js";
+
+export const nativeInboxTaskId = scheduledTaskId("beep-boop:codex-inbox");
 
 type Request = Extract<HostCommand, { type: "codex" }>["request"];
 type Response = Extract<HostResult, { type: "codex" }>["response"];
@@ -161,11 +165,18 @@ export class CodexWork {
         throw new TaskError("The old execution already admitted this input; inspect its existing receipt before continuing");
       }
       const source = await this.tasks.sourceInput(id, input);
-      const target = await this.target(task, signal, source), key = JSON.stringify([id, input.id]);
+      const key = JSON.stringify([id, input.id]);
       const previous = (await session.snapshot(Turns, key, BACKGROUND_CONTEXT))?.turn;
-      if (previous?.status === "completed" || previous?.status === "failed" || previous?.status === "interrupted") {
+      // A historical scheduler diagnostic can already be queued. Keep any prior
+      // native receipt and let accepted turns finish, but never post the diagnostic.
+      const noticeEntry = input.notice_entry;
+      const obsolete = id === nativeInboxTaskId && noticeEntry !== undefined && input.id === "notice:" + noticeEntry &&
+        (previous == null || previous.status === "reserved") &&
+        await session.commit(tx => isWorkflowProgressNotice(tx, noticeEntry, input.content), BACKGROUND_CONTEXT);
+      if (obsolete && previous == null || previous?.status === "completed" || previous?.status === "failed" || previous?.status === "interrupted") {
         await this.tasks.update(id, current => { current.pending = current.pending.filter(item => item.id !== input.id); }); continue;
       }
+      const target = await this.target(task, signal, source);
       let turnId: string | null = previous?.status === "running" ? previous.turn_id : null;
       if (previous == null) {
         let request: Request;
@@ -216,6 +227,13 @@ export class CodexWork {
       }
       if (turnId === null) {
         const found = await this.call(target.host_id, { type: "find_turn", thread_id: target.thread_id, input_id: marker(key) }, signal);
+        if (obsolete && found.type === "found" && found.turn_id === null) {
+          await session.commit(async tx => {
+            (await tx.doc(Turns, key, null)).turn = { status: "interrupted", turn_id: null, summary: "Scheduler diagnostic withdrawn before native admission" };
+            await this.tasks.updateIn(tx, id, current => { current.pending = current.pending.filter(item => item.id !== input.id); });
+          }, BACKGROUND_CONTEXT);
+          continue;
+        }
         if (found.type !== "found" || found.turn_id === null) throw new TaskError("Native turn admission is uncertain; the original input is retained without resubmission");
         turnId = found.turn_id;
       }

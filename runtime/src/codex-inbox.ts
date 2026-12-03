@@ -1,13 +1,33 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDoc, InboxDoc, ROOT_CONVERSATION_ID, type Cursor as ScanCursor, type EntryId, type Storage } from "@earendil-works/pi-durable";
+import { defineDoc, InboxDoc, ROOT_CONVERSATION_ID, type Cursor as ScanCursor, type EntryId, type Harness, type Storage } from "@earendil-works/pi-durable";
+import { nativeInboxTaskId as owner, Turns } from "./codex-work.js";
 import type { TaskInput } from "./generated/TaskInput.js";
-import { scheduledTaskId } from "./scheduled.js";
-import { LastTaskNotice, taskNoticeDigest, TaskError, type TaskStore } from "./tasks.js";
+import { LastTaskNotice, noticeTextIdentity, taskNoticeDigest, TaskError, type TaskStore } from "./tasks.js";
 import { UserNoticeEntry } from "./transcript.js";
 
 const Cursor = defineDoc<{ ready: boolean; last: EntryId | null; receiptCursor?: ScanCursor | null }>({ kind: "agent.codex.inbox", scope: "session",
   version: 1, initial: () => ({ ready: false, last: null }), checkpointWhen: () => true });
-const owner = scheduledTaskId("beep-boop:codex-inbox");
+function noticeInputId(entry: EntryId): string { return "notice:" + entry; }
+
+/** Follow the exact display admission. The reviewer's comparison token may be
+ * a reservation made before its display entry or native turn existed. */
+export async function lastNoticeForReview(session: Harness, taskId: string) {
+  const notice = (await session.snapshot(LastTaskNotice, taskId, BACKGROUND_CONTEXT))?.notice;
+  if (!notice) return null;
+  const entry = await session.commit(async tx => {
+    const receipt = await tx.submissionByRequest(ROOT_CONVERSATION_ID, "task-notice:" + taskNoticeDigest(taskId, notice.text));
+    if (receipt?.type === "write" && receipt.status === "done") return tx.entry(UserNoticeEntry, receipt.entry);
+    return undefined;
+  }, BACKGROUND_CONTEXT);
+  let inbox_delivery: "no_receipt" | "uncertain" | "admitted" | "completed" = "no_receipt";
+  if (entry?.conversationId === ROOT_CONVERSATION_ID && entry.data.task_id === taskId && typeof entry.data.text === "string" &&
+      noticeTextIdentity(entry.data.text) === noticeTextIdentity(notice.text)) {
+    const turn = (await session.snapshot(Turns, JSON.stringify([owner, noticeInputId(entry.id)]), BACKGROUND_CONTEXT))?.turn;
+    if (turn?.status === "reserved") inbox_delivery = "uncertain";
+    else if (turn?.turn_id) inbox_delivery = turn.status === "completed" ? "completed" : "admitted";
+  }
+  return { ...notice, inbox_delivery };
+}
 
 export class CodexInbox {
   constructor(private readonly tasks: TaskStore) {}
@@ -69,7 +89,7 @@ export class CodexInbox {
         const notices: TaskInput[] = [];
         for (const entry of entries.items) {
           if (entry.id === cursor.last) continue;
-          if (UserNoticeEntry.is(entry) && entry.data.text?.trim()) notices.push({ id: "notice:" + entry.id,
+          if (UserNoticeEntry.is(entry) && entry.data.text?.trim()) notices.push({ id: noticeInputId(entry.id),
             content: entry.data.text, notice_entry: entry.id.toString() });
         }
         const last = entries.items.at(-1)?.id;

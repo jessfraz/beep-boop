@@ -6,6 +6,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import { InboxDoc } from "@earendil-works/pi-durable";
+import { CodexInbox } from "../src/codex-inbox.js";
 import type { SourceReviewDecision } from "../src/generated/SourceReviewDecision.js";
 import type { TaskRecord } from "../src/generated/TaskRecord.js";
 import { SourceReviews } from "../src/source-review.js";
@@ -60,6 +61,70 @@ async function publish(app: App, task: TaskRecord, summary: string, callId: stri
   const records = await app.sources.events({ provider: "task_outcomes", pending: true });
   const result = records.find(record => record.outcome?.task_id === task.id); assert.ok(result?.outcome?.entry_id); return result;
 }
+
+for (const delivery of ["no_receipt", "uncertain", "admitted", "completed"]) test(`source review corrects only a notice that reached the Inbox: ${delivery}`, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-correction-")), app = await openScheduled(directory);
+  const signal = new AbortController().signal, inbox = new CodexInbox(app.tasks);
+  const first = "You own the release review.", correction = "Another reviewer owns the release.", action = "Approve the new maintenance window.";
+  const reachedInbox = delivery === "completed" || delivery === "admitted";
+  try {
+    const { reader } = reviews(app), task = await app.tasks.create({ title: "Release review", outcome: "Identify the required decision" });
+    app.tasks.useCodex({
+      available: () => true, target: async () => ({ host_id: "fixture", cwd: "/workspace", thread_id: null }),
+      sourceContext: async () => assert.fail("A notice needs no source context"),
+      async call(_host, request) {
+        switch (request.type) {
+          case "create_inbox": return { type: "codex", response: { type: "thread", thread_id: "inbox" } };
+          case "post_notice":
+            assert.equal(request.text, first);
+            return { type: "codex", response: delivery === "uncertain" ? { type: "uncertain" } : { type: "accepted", turn_id: "notice-turn" } };
+          case "find_turn": return { type: "codex", response: { type: "found", turn_id: null } };
+          case "turn_state":
+            if (delivery === "admitted") throw new Error("Host disconnected after native acceptance");
+            return { type: "codex", response: { type: "completed", text: "Acknowledged" } };
+          default: assert.fail("Unexpected native operation");
+        }
+      },
+    });
+    if (delivery !== "no_receipt") await inbox.prepare(app.storage);
+    await publish(app, task, first, "original");
+    app.faux.setResponses([input => proposal(input, { type: "notify", task_id: task.id, text: first }), fauxAssistantMessage("")]);
+    assert.equal(await reader.review(0, signal), true);
+    await pump(async () => (await notices(app)).length === 1);
+    if (delivery === "no_receipt") await inbox.prepare(app.storage); // An existing admission predates the native Inbox.
+    if (delivery === "admitted") await assert.rejects(inbox.deliver(signal), /disconnected/u);
+    else if (delivery === "uncertain") await assert.rejects(inbox.deliver(signal), /uncertain/u);
+    else await inbox.deliver(signal);
+
+    await publish(app, task, correction, "attribution");
+    let observed: unknown, previousId = "";
+    app.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("read_source_task", {task_id: task.id}), {stopReason: "toolUse"}),
+      input => {
+        const prior = parsed(toolText(input, "read_source_task")).last_notice;
+        assert.ok(object(prior) && typeof prior.id === "string"); assert.equal(prior.text, first);
+        observed = prior.inbox_delivery; previousId = prior.id;
+        return fauxAssistantMessage(fauxToolCall("review_sources", { decisions: [{ type: "notify", groups: groupIds(input),
+          keys: [], task_id: task.id, text: correction, after_notice: previousId, correction: true }] }, {id: "correction"}), {stopReason: "toolUse"});
+      },
+      input => {
+        if (reachedInbox) { toolText(input, "review_sources"); return fauxAssistantMessage(""); }
+        assert.match(toolText(input, "review_sources", true), /[Cc]orrection.*Inbox/u);
+        return fauxAssistantMessage(fauxToolCall("review_sources", { decisions: [{ type: "dismiss", groups: groupIds(input), keys: [],
+          reason: "The internal attribution was corrected." }] }, {id: "quiet"}), {stopReason: "toolUse"});
+      }, fauxAssistantMessage(""),
+    ]);
+    assert.equal(await reader.review(0, signal), true);
+    assert.equal(observed, delivery);
+    if (!reachedInbox) {
+      await publish(app, task, action, "decision");
+      app.faux.setResponses([input => proposal(input, {type: "notify", task_id: task.id, text: action, after_notice: previousId}), fauxAssistantMessage("")]);
+      assert.equal(await reader.review(0, signal), true);
+    }
+    await pump(async () => (await notices(app)).length === 2);
+    assert.deepEqual((await notices(app)).map(n => n.data.text), [first, reachedInbox ? correction : action]);
+  } finally { await app.close(); await rm(directory, {recursive: true, force: true}); }
+});
 
 test(`Completed entry-bound outcomes publish while the actor continues without feeding its own progress back`, { timeout: 20_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-active-outcome-review-")), app = await openScheduled(directory);

@@ -1,13 +1,12 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Conversation, Cursor, EntryId, Storage } from "@earendil-works/pi-durable";
-import { Owners, Targets, Turns, marker, turnKeyParts } from "./codex-work.js";
+import { Owners, Targets, Turns, marker, nativeInboxTaskId, turnKeyParts } from "./codex-work.js";
 import type { CodexThreadPage } from "./generated/CodexThreadPage.js";
 import type { RetiredPrivateChat } from "./generated/RetiredPrivateChat.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import { type HistoryStore, ImportedItemEntry } from "./history.js";
 import { privatePeerInput, type PeerInput } from "./retired-peer.js";
 import { readPeerContext } from "./task-messages.js";
-import { scheduledTaskId } from "./scheduled.js";
 import { TaskError, type TaskStore } from "./tasks.js";
 
 type Candidate = {
@@ -24,7 +23,7 @@ export async function retirePrivateChats(tasks: TaskStore, storage: Pick<Storage
   for (const chat of chats) {
     const { task_id, host_id, thread_id, turn_ids } = chat;
     if (!host_id.trim() || !thread_id.trim() || !turn_ids.length || turn_ids.some(id => !id.trim()) ||
-        new Set(turn_ids).size !== turn_ids.length || task_id === scheduledTaskId("beep-boop:codex-inbox")) throw new TaskError("Invalid private chat retirement evidence");
+        new Set(turn_ids).size !== turn_ids.length || task_id === nativeInboxTaskId) throw new TaskError("Invalid private chat retirement evidence");
     const peers = chat.peer_turns ?? [];
     if (new Set(peers.map(peer => peer.turn_id)).size !== peers.length || peers.some(peer => !turn_ids.includes(peer.turn_id))) {
       throw new TaskError("Invalid private peer retirement evidence");

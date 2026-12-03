@@ -13,24 +13,21 @@ const CHECK_INTERVAL = 30_000;
 const CRITICAL_TIMEOUT = 120_000;
 const NORMAL_TIMEOUT = 600_000;
 const BATCH = 32;
-const MONITOR_NOTICE = "Workflow status updates are unavailable right now.";
 type Recovery = { kind: "resume" | "wake"; identity: string } | { kind: "continue"; identity: string; input_id: string; content: string; fingerprint: string };
-type Alert = { request_id: string; conversation_id: string; evidence_id: string; text: string };
+type EvidenceRef = { evidence_id: string };
 type Run = {
-  task_id: string; job_id: string; title: string; conversation_id: string; critical: boolean;
-  admitted_at: number; last_progress_at: number; deadline_at: number; index_key: string | null;
+  task_id: string; job_id: string; conversation_id: string; critical: boolean;
+  last_progress_at: number; deadline_at: number; index_key: string | null;
   active: boolean; status: JobProgress["status"]; blocker: string | null; fingerprint: string; state_fingerprint: string;
-  latest_entry: EntryId | null; input_id: string | null; episode: number; alert: Alert | null;
+  latest_entry: EntryId | null; input_id: string | null; episode: number; alert: EvidenceRef | null;
   recovery: { identity: string; task: TaskId<null> } | null;
 };
-type NoticeProgress = Pick<Run, "status" | "admitted_at" | "last_progress_at">;
-type Aggregate = { pending: number; overdue: number; unavailable: number; checked_at: number; last_progress_at: number | null; blocker: string | null;
-  incident?: { episode: number; active: boolean; notice: TaskId<null> | null } };
+type Aggregate = { pending: number; overdue: number; unavailable: number; checked_at: number; last_progress_at: number | null; blocker: string | null };
 const Runs = defineDocFamily<{ run: Run | null }, null>({ kind: "agent.workflow.progress.run", scope: "session", family: true, version: 1,
   initial: () => ({ run: null }), checkpointWhen: () => true });
 const Jobs = defineDocFamily<Aggregate, null>({ kind: "agent.workflow.progress.job", scope: "session", family: true, version: 1,
   initial: () => ({ pending: 0, overdue: 0, unavailable: 0, checked_at: 0, last_progress_at: null, blocker: null }), checkpointWhen: () => true });
-const Control = defineDoc<{ task: TaskId<null> | null; recovery_of: TaskId<null> | null; checked_at: number; unavailable: Alert | null }>({
+const Control = defineDoc<{ task: TaskId<null> | null; recovery_of: TaskId<null> | null; checked_at: number; unavailable: EvidenceRef | null }>({
   kind: "agent.workflow.progress", scope: "session", version: 1,
   initial: () => ({ task: null, recovery_of: null, checked_at: 0, unavailable: null }), checkpointWhen: () => true });
 const Evidence = defineEntry<{ task_id: string | null; job_id: string | null; episode: number; checked_at: number; blocker: string }>("agent.workflow.progress.alert");
@@ -41,9 +38,6 @@ function fingerprint(task: TaskRecord): string { return JSON.stringify([task.sum
 function stateFingerprint(task: TaskRecord): string { return JSON.stringify([task.state, task.agents.map(agent => [agent.id, agent.state])]); }
 function recoveryInput(id: string): boolean { return /^(?:background|scheduled|quota|workflow)-(?:recovery|reconcile|wait):/.test(id); }
 function untimedWait(task: TaskRecord): boolean { return task.state.state === "waiting" && task.state.next_check === null && task.pending.length === 0; }
-function clearIncident(aggregate: Aggregate): void {
-  if (aggregate.overdue === 0 && aggregate.unavailable === 0 && aggregate.incident !== undefined) aggregate.incident.active = false;
-}
 function conversationIdentity(value: unknown): value is ConversationId { return typeof value === "number" && Number.isSafeInteger(value) && value > 0; }
 function nativeConversation(value: string): ConversationId {
   const id: unknown = Number(value);
@@ -51,19 +45,18 @@ function nativeConversation(value: string): ConversationId {
   return id;
 }
 
-function progressNotice(run: NoticeProgress & { title: string }, observedAt: number): string {
-  const title = run.title.trim().replace(/\s+/gu, " ");
-  const name = title.length === 0 ? "This workflow" : title.charAt(0).toLocaleUpperCase() + title.slice(1);
-  if (run.status === "unavailable") return `${name} status is unavailable right now.`;
-  const delayed = `${name} is delayed.`;
-  if (!Number.isFinite(run.last_progress_at) || run.last_progress_at <= 0 || run.last_progress_at > observedAt) {
-    return `${delayed} Its last progress time is unavailable.`;
-  }
-  if (run.last_progress_at <= run.admitted_at) return `${delayed} No progress has been reported yet.`;
-  const minutes = Math.floor((observedAt - run.last_progress_at) / 60_000), hours = Math.floor(minutes / 60);
-  const elapsed = minutes < 1 ? "less than a minute" : hours === 0
-    ? `${minutes} minute${minutes === 1 ? "" : "s"}` : `${hours} hour${hours === 1 ? "" : "s"}`;
-  return `${delayed} Last progress was ${elapsed} ago.`;
+function entryId(value: number): value is EntryId { return Number.isSafeInteger(value) && value > 0; }
+
+/** A previous release could already have queued a monitor entry for the native Inbox. */
+export async function isWorkflowProgressNotice(tx: Tx, noticeEntry: string, text: string): Promise<boolean> {
+  const id = Number(noticeEntry);
+  if (!entryId(id) || id.toString() !== noticeEntry) return false;
+  const notice = await tx.entry(UserNoticeEntry, id);
+  if (notice?.conversationId !== ROOT_CONVERSATION_ID || notice.data.text !== text) return false;
+  const origin = Number(notice.data.source_entry_id);
+  if (!entryId(origin) || origin.toString() !== notice.data.source_entry_id) return false;
+  const evidence = await tx.entry(Evidence, origin);
+  return evidence !== undefined && evidence.conversationId.toString() === notice.data.source_conversation_id;
 }
 
 /** Tracks owned work, rather than the newest run of a job. The ordered index
@@ -72,37 +65,15 @@ export class WorkflowProgress {
   private readonly deadlines = new OrderedIndex<{ id: string }>("agent.workflow.progress.deadline");
   private readonly timer;
   private readonly recovery;
-  private readonly notice;
   private reconciles: ((tx: Tx, taskId: string, conversation: ConversationId, requestId: string) => Promise<boolean>) | undefined;
   private prepareReceipts: ((taskId: string, conversation: ConversationId, requestId: string, signal: AbortSignal) => Promise<void>) | undefined;
   constructor(private readonly session: Harness, registry: Registry, private readonly tasks: TaskStore,
     private readonly now: () => number = Date.now) {
-    this.notice = defineTask<{ job_id: string; episode: number; task_id: string; title: string; alert: Alert; progress?: NoticeProgress }, { phase: "publish"; attempt: number }, null>({
+    // Previously staged publications keep their native task identity across upgrades.
+    const oldNotice = defineTask<{ job_id: string }, { phase: "publish"; attempt: number }, null>({
       name: "agent.workflow_progress_notice", version: 1, initial: () => ({ phase: "publish", attempt: 0 }),
-      phases: { publish: async (task, runtime, context) => {
-        try {
-          const root = await session.root(context);
-          await runtime.commit(async tx => {
-            const job = await tx.doc(Jobs, task.input.job_id, null), input = task.input;
-            const prior = await tx.submissionByRequest(root.id, input.alert.request_id);
-            if (prior !== undefined && prior.type !== "write") throw new Error("Workflow notice identity belongs to another submission type");
-            // Eligibility and native admission share a commit. Clearing the
-            // incident cannot race a stale alert into Main; published history stays.
-            if (prior === undefined && job.incident?.episode === input.episode && job.incident.active && job.overdue + job.unavailable > 0) {
-              await root.submit(tx, { type: "write", requestId: input.alert.request_id, entry: { kind: UserNoticeEntry.kind, data: {
-                task_id: input.task_id, source_conversation_id: input.alert.conversation_id, source_entry_id: input.alert.evidence_id,
-                text: input.progress === undefined ? `${input.title} needs attention.` : progressNotice({ title: input.title, ...input.progress }, runtime.now()),
-                notice_origin: { job_id: input.job_id, title: input.title },
-              } } });
-            }
-            return { status: "terminal", outcome: { status: "completed", result: null } };
-          }, context);
-        } catch (error) {
-          if (runtime.signal.aborted) throw error;
-          const attempt = Math.min(6, task.state.checkpoint.attempt + 1);
-          await runtime.commit(() => ({ status: "sleeping", until: runtime.now() + Math.min(60_000, 1000 * 2 ** attempt),
-            checkpoint: { phase: "publish", attempt } }), context);
-        }
+      phases: { publish: async (_task, runtime, context) => {
+        await runtime.commit(() => ({ status: "terminal", outcome: { status: "completed", result: null } }), context);
       } },
       abort: async (_task, runtime, context) => { await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context); },
     });
@@ -166,7 +137,7 @@ export class WorkflowProgress {
       } },
       abort: async (_task, runtime, context) => { await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context); },
     });
-    registry.install({ name: "workflow-progress", tasks: [this.timer, this.recovery, this.notice] });
+    registry.install({ name: "workflow-progress", tasks: [this.timer, this.recovery, oldNotice] });
     tasks.useMonitor(this);
   }
   useReceipts(reconciles: (tx: Tx, taskId: string, conversation: ConversationId, requestId: string) => Promise<boolean>,
@@ -202,7 +173,7 @@ export class WorkflowProgress {
     if (run.status === "overdue") aggregate.overdue--;
     if (run.status === "unavailable") aggregate.unavailable--;
     aggregate.pending--; run.active = false; run.recovery = null; run.alert = null;
-    clearIncident(aggregate); await this.scheduleIn(tx, run, this.now());
+    await this.scheduleIn(tx, run, this.now());
   }
   /** This hook shares the task's admission/update commit, including its exact
    * original request ID before the native outbox is consumed. */
@@ -211,8 +182,8 @@ export class WorkflowProgress {
     if (work === undefined && !task.sources.some(source => source.provider === "scheduled_jobs" && source.account === "local")) return;
     const state = await tx.doc(Runs, task.id, null), observedAt = this.now(), signature = fingerprint(task), stateSignature = stateFingerprint(task);
     if (work === undefined && state.run === null) return;
-    if (state.run === null && work !== undefined) state.run = { task_id: task.id, job_id: work.job.id, title: work.job.title, conversation_id: task.conversation_id,
-      critical: work.job.priority === "critical", admitted_at: observedAt, last_progress_at: observedAt,
+    if (state.run === null && work !== undefined) state.run = { task_id: task.id, job_id: work.job.id, conversation_id: task.conversation_id,
+      critical: work.job.priority === "critical", last_progress_at: observedAt,
       deadline_at: observedAt + (work.job.priority === "critical" ? CRITICAL_TIMEOUT : NORMAL_TIMEOUT), index_key: null,
       active: true, status: "normal", blocker: null, fingerprint: signature, state_fingerprint: stateSignature, latest_entry: null,
       input_id: null, episode: 0, alert: null, recovery: null };
@@ -234,7 +205,7 @@ export class WorkflowProgress {
     }
     if (!run.active && (work !== undefined && task.state.state === "open" || task.pending.length > 0)) {
       run.active = true; aggregate.pending++; run.status = "normal"; run.blocker = null;
-      run.admitted_at = observedAt; run.last_progress_at = observedAt; run.deadline_at = observedAt + timeout(run);
+      run.last_progress_at = observedAt; run.deadline_at = observedAt + timeout(run);
       run.input_id = task.pending.find(input => !recoveryInput(input.id))?.id ?? null;
       run.recovery = null; run.alert = null; run.episode++;
     }
@@ -243,7 +214,6 @@ export class WorkflowProgress {
       await this.scheduleIn(tx, run, task.state.state === "resolved" ? observedAt + CHECK_INTERVAL
         : Number.isFinite(wait) && wait > observedAt ? wait : run.deadline_at);
     }
-    clearIncident(aggregate);
   }
   async trackScheduledIn(tx: Tx, task: TaskRecord, occurrence: ScheduledOccurrence): Promise<void> {
     if (task.workflow === undefined && !task.sources.some(source => source.provider === "scheduled_jobs" && source.account === "local" && source.thread_id === occurrence.job.id)) {
@@ -280,40 +250,23 @@ export class WorkflowProgress {
   async start(jobs: readonly ScheduledJob[] = []): Promise<void> {
     await this.session.root(BACKGROUND_CONTEXT);
     await this.adoptJobs(jobs);
-    const alert = await this.session.commit(async tx => {
+    await this.session.commit(async tx => {
       const control = await tx.doc(Control), previous = control.task === null ? undefined : await tx.task(control.task);
-      if (previous?.state.status !== "terminal" && control.task !== null) return undefined;
+      if (previous?.state.status !== "terminal" && control.task !== null) return;
       if (previous !== undefined && control.recovery_of !== null) {
         if (control.unavailable === null) {
           const blocker = "Workflow progress monitoring stopped again during recovery; its durable deadlines remain retained";
           const entry = await tx.appendEntry(Evidence, ROOT_CONVERSATION_ID,
             { data: { task_id: null, job_id: null, episode: 0, checked_at: this.now(), blocker } });
-          control.unavailable = { request_id: "workflow-monitor-unavailable:" + control.recovery_of,
-            conversation_id: ROOT_CONVERSATION_ID.toString(), evidence_id: entry.id.toString(), text: MONITOR_NOTICE };
+          control.unavailable = { evidence_id: entry.id.toString() };
         }
-        return { ...control.unavailable, text: MONITOR_NOTICE };
+        return;
       }
       control.recovery_of = control.task;
       control.task = await tx.createTask(this.timer, {}, { ownership: { kind: "conversation" }, conversationId: ROOT_CONVERSATION_ID, background: true });
-      control.unavailable = null; return undefined;
+      control.unavailable = null;
     }, BACKGROUND_CONTEXT);
-    if (alert !== undefined) await this.publish(alert);
     this.session.resume();
-  }
-  private async stageIncidentIn(tx: Tx, aggregate: Aggregate, run: Run, observedAt: number, legacy: boolean, retained: Alert | null): Promise<void> {
-    aggregate.incident ??= { episode: legacy ? 0 : 1, active: true, notice: null };
-    const incident = aggregate.incident;
-    if (!incident.active) { incident.episode++; incident.active = true; incident.notice = null; }
-    // A legacy incident may already have a native publication. Adopt its first
-    // retained request rather than minting another notice for the same outage.
-    if (incident.notice !== null || incident.episode === 0 && retained === null) return;
-    const saved = incident.episode === 0 ? retained : run.alert;
-    if (saved === null) throw new Error("Workflow incident has no retained alert evidence");
-    const alert = { ...saved, text: progressNotice(run, observedAt), request_id: incident.episode === 0 ? saved.request_id
-      : "workflow-job-progress:" + JSON.stringify([run.job_id, incident.episode]) };
-    incident.notice = await tx.createTask(this.notice, { job_id: run.job_id, episode: incident.episode, task_id: run.task_id, title: run.title, alert,
-      progress: { status: run.status, admitted_at: run.admitted_at, last_progress_at: run.last_progress_at } },
-      { ownership: { kind: "conversation" }, conversationId: ROOT_CONVERSATION_ID, background: true });
   }
   private async check(id: string, observedAt: number, signal: AbortSignal): Promise<void> {
     const retained = (await this.session.snapshot(Runs, id, BACKGROUND_CONTEXT))?.run;
@@ -337,7 +290,7 @@ export class WorkflowProgress {
           (completed != null || run.input_id !== null && native?.status === "unanswered" &&
             await this.reconciles?.(tx, id, conversationId, run.input_id) === true)) {
         aggregate.pending--; if (run.status === "overdue") aggregate.overdue--; if (run.status === "unavailable") aggregate.unavailable--;
-        run.active = false; clearIncident(aggregate); await this.scheduleIn(tx, run, observedAt); return;
+        run.active = false; await this.scheduleIn(tx, run, observedAt); return;
       }
       const latest = run.latest_entry;
       const newEntries = entries.items.filter(entry => latest === null || entry.id > latest);
@@ -350,14 +303,12 @@ export class WorkflowProgress {
         run.status = "normal"; run.blocker = null; run.last_progress_at = progressAt; run.deadline_at = progressAt + timeout(run);
         if (run.alert !== null) { run.episode++; run.alert = null; }
         aggregate.last_progress_at = Math.max(aggregate.last_progress_at ?? 0, progressAt);
-        clearIncident(aggregate);
       }
       const wait = task?.state.state === "waiting" && task.state.next_check !== null ? Date.parse(task.state.next_check) : NaN;
       if (task !== undefined && !busy && untimedWait(task) && live.runFailure === undefined && !(native?.type === "input" && native.status === "unanswered")) {
         if (run.status === "overdue") aggregate.overdue--; if (run.status === "unavailable") aggregate.unavailable--;
         run.status = "normal"; run.blocker = null; run.recovery = null;
         if (run.alert !== null) { run.episode++; run.alert = null; }
-        clearIncident(aggregate);
         await this.scheduleIn(tx, run, observedAt + timeout(run)); return;
       }
       let deadline = run.deadline_at;
@@ -370,7 +321,6 @@ export class WorkflowProgress {
         }
       }
       if (observedAt < deadline) { await this.scheduleIn(tx, run, deadline); return; }
-      const legacy = aggregate.overdue + aggregate.unavailable > 0, retained = run.alert;
       const unavailable = task === undefined;
       if (run.status === "overdue") aggregate.overdue--; if (run.status === "unavailable") aggregate.unavailable--;
       run.status = unavailable ? "unavailable" : "overdue";
@@ -390,10 +340,8 @@ export class WorkflowProgress {
       if (run.alert === null) {
         const evidence = await tx.appendEntry(Evidence, conversationId,
           { data: { task_id: id, job_id: run.job_id, episode: run.episode, checked_at: observedAt, blocker: run.blocker } });
-        run.alert = { request_id: `workflow-progress:${id}:${run.episode}`, conversation_id: run.conversation_id, evidence_id: evidence.id.toString(),
-          text: progressNotice(run, observedAt) };
+        run.alert = { evidence_id: evidence.id.toString() };
       }
-      await this.stageIncidentIn(tx, aggregate, run, observedAt, legacy, retained);
       let recovery: Recovery | undefined;
       if (!unavailable && !busy && !failedRecovery) {
         if (originalFailure?.requestId !== undefined && live.runFailure !== undefined &&
@@ -421,7 +369,6 @@ export class WorkflowProgress {
       const run = (await tx.doc(Runs, id, null)).run;
       if (run === null || !run.active) return;
       const aggregate = await tx.doc(Jobs, run.job_id, null);
-      const legacy = aggregate.overdue + aggregate.unavailable > 0, retained = run.alert;
       if (run.status === "overdue") aggregate.overdue--;
       if (run.status !== "unavailable") aggregate.unavailable++;
       run.status = "unavailable";
@@ -430,18 +377,10 @@ export class WorkflowProgress {
       if (run.alert === null) {
         const evidence = await tx.appendEntry(Evidence, ROOT_CONVERSATION_ID,
           { data: { task_id: id, job_id: run.job_id, episode: run.episode, checked_at: observedAt, blocker: run.blocker } });
-        run.alert = { request_id: `workflow-progress:${id}:${run.episode}`, conversation_id: ROOT_CONVERSATION_ID.toString(),
-          evidence_id: evidence.id.toString(), text: progressNotice(run, observedAt) };
+        run.alert = { evidence_id: evidence.id.toString() };
       }
-      await this.stageIncidentIn(tx, aggregate, run, observedAt, legacy, retained);
       await this.scheduleIn(tx, run, observedAt + timeout(run));
     }, BACKGROUND_CONTEXT);
-  }
-  private async publish(alert: Alert): Promise<void> {
-    const root = await this.session.root(BACKGROUND_CONTEXT);
-    await root.submit({ type: "write", requestId: alert.request_id, entry: { kind: UserNoticeEntry.kind, data: {
-      task_id: null, source_conversation_id: alert.conversation_id, source_entry_id: alert.evidence_id, text: alert.text,
-    } } }, BACKGROUND_CONTEXT);
   }
   async status(jobId: string): Promise<JobProgress> {
     const observedAt = this.now(), control = await this.session.snapshot(Control, BACKGROUND_CONTEXT), aggregate = await this.session.snapshot(Jobs, jobId, BACKGROUND_CONTEXT);

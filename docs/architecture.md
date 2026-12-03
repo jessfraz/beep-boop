@@ -96,9 +96,17 @@ Work and its result appear in the owning Codex chat. A finding that needs
 attention without more work goes into **Beep Boop Inbox** on the coordinator’s
 Codex host. Its normal turn quotes the notice and asks Codex to acknowledge it.
 Beep Boop keeps the original notice, a cursor, and the native delivery receipt.
+Source review can correct a prior notice once its exact Inbox turn is confirmed.
+Corrections to internal findings stay in the task. New decisions can still reach
+the Inbox. Source review respects the requested destination and checks whether
+a report already reached its requesting chat before sending another copy.
 The first startup starts at the current journal position. A restart or offline
 host retains subsequent notices for delivery. `beep-boop notices` reads the
 journal directly.
+
+The workflow monitor records overdue work and recovery evidence locally.
+Job progress and blockers are available through job status. A verified
+deadline or decision can still reach the Inbox through source review.
 
 Beep Boop starts and continues Codex turns with full filesystem access and
 approval prompts disabled. This applies to work and inbox turns, including
