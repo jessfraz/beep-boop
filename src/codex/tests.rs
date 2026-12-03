@@ -2,6 +2,58 @@ use super::*;
 use tempfile::TempDir;
 use tokio::{io::AsyncReadExt, net::TcpListener, sync::watch, time::sleep};
 
+#[tokio::test]
+async fn work_recovers_only_an_unreachable_managed_socket() {
+    use crate::{
+        codex_work::{CodexHost, CodexRequest, CodexResponse},
+        protocol::{HostDelivery, HostResult},
+    };
+
+    // Each client process has its own PATH and CODEX_HOME, including the
+    // native starter fixture. No test changes the environment of a sibling.
+    if let Ok(expectation) = std::env::var("BEEP_BOOP_TEST_MANAGED_LIST") {
+        let response = CodexHost::default()
+            .execute(CodexRequest::ListThreads {
+                archived: false,
+                cursor: None,
+            })
+            .await;
+        match (&*expectation, response) {
+            (
+                "connected",
+                HostResult::Codex {
+                    response: CodexResponse::Threads { page },
+                },
+            ) => {
+                assert!(page.threads.is_empty());
+            }
+            (
+                "rejected",
+                HostResult::Failed {
+                    delivery: Some(HostDelivery::NotStarted),
+                    ..
+                },
+            ) => {}
+            (_, response) => panic!("unexpected native work result: {response:?}"),
+        }
+        return;
+    }
+    let runtime = std::env::var_os("AGENT_RUNTIME_PATH")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/dist/src/bridge.js")
+        });
+    let status = Command::new("node")
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/codex-managed-work.cjs"))
+        .arg(runtime)
+        .arg(std::env::current_exe().unwrap())
+        .arg(std::thread::current().name().unwrap())
+        .status()
+        .await
+        .unwrap();
+    assert!(status.success(), "managed Codex socket fixture failed");
+}
+
 /// Run with the installed CLI and the packaged or npm-installed runtime. The
 /// daemon, account home, workspace, and model endpoint are all disposable.
 #[tokio::test]
@@ -78,7 +130,7 @@ stream_max_retries = 0
         let runtime = std::env::var_os("AGENT_RUNTIME_PATH").map(PathBuf::from).unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/dist/src/bridge.js"));
         async fn connect(socket: &Path, runtime: &Path) -> Codex {
             for _ in 0..40 {
-                if socket.exists() && let Ok(client) = Codex::connect_socket(socket, runtime).await { return client; }
+                if socket.exists() && let Ok(client) = Codex::connect_socket(socket, runtime, None).await { return client; }
                 sleep(Duration::from_millis(50)).await;
             }
             panic!("isolated Codex daemon never accepted connections");

@@ -36,9 +36,11 @@ beep-boop serve
 
 `beep-boop nodes` shows which registered machines are online. Use a returned
 host ID with `beep-boop codex-threads --host HOST_ID`. The catalog comes from
-that host's own Codex daemon. A live worker connection and a running,
-authenticated Codex profile are both needed to execute a surfaced native turn. Codex 0.172
-honors the per-chat idle release requested by Beep Boop. With Codex 0.163,
+that host's own Codex daemon. Running a turn requires an online worker and an
+authenticated Codex profile on that machine. If the managed socket is missing
+or refuses the connection, Beep Boop asks Codex to start its daemon and
+retries once in the same profile. Codex 0.172 honors the per-chat idle
+release requested by Beep Boop. With Codex 0.163,
 set `thread_unload_delay_secs` in the host’s Codex configuration to control
 how quickly another app server can take over an idle chat.
 

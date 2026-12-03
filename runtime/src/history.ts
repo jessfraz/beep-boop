@@ -5,6 +5,7 @@ import { isDeepStrictEqual } from "node:util";
 import type { JsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDocFamily, defineEntry, type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type Storage, type Tx } from "@earendil-works/pi-durable";
+import { EnvironmentState } from "./environment-state.js";
 import type { HistoryGap } from "./generated/HistoryGap.js";
 import type { HistoryAssetRef } from "./generated/HistoryAssetRef.js";
 import type { HistoryImportBatch } from "./generated/HistoryImportBatch.js";
@@ -115,8 +116,24 @@ export class HistoryStore {
     return state?.native_id != null;
   }
   async nativeHost(threadId: string): Promise<string | undefined> {
-    const state = await this.session.snapshot(Threads, identity(threadId), BACKGROUND_CONTEXT);
-    return state?.host_id ?? state?.snapshot?.host_id;
+    const key = identity(threadId);
+    const state = await this.session.snapshot(Threads, key, BACKGROUND_CONTEXT);
+    const known = state?.host_id ?? state?.snapshot?.host_id;
+    if (known !== undefined || !state?.record?.thread.version_reliable) return known;
+
+    // Before threads recorded their host, a per-host checkpoint could be the only provenance.
+    const registry = await this.session.snapshot(EnvironmentState, BACKGROUND_CONTEXT);
+    const receipts = await Promise.all((registry?.nodes ?? []).map(async ({ node }) => {
+      const checkpoint = (await this.session.snapshot(Checkpoints, identity(threadId, node.host_id), BACKGROUND_CONTEXT))?.checkpoint;
+      return checkpoint == null ? undefined : { host: node.host_id, checkpoint };
+    }));
+    const [only, duplicate] = receipts.filter(receipt => receipt !== undefined);
+    // An import may have promoted new metadata while the checkpoints were loading.
+    const current = await this.session.snapshot(Threads, key, BACKGROUND_CONTEXT);
+    const thread = current?.record?.thread;
+    const definite = current?.host_id ?? current?.snapshot?.host_id;
+    if (definite !== undefined || !thread?.version_reliable || only === undefined || duplicate !== undefined) return definite;
+    return only.checkpoint.version === thread.version && only.checkpoint.updated_at === thread.updated_at ? only.host : undefined;
   }
   async byConversation(id: string): Promise<ImportedConversation | undefined> {
     const link = await this.session.snapshot(Reverse, id, BACKGROUND_CONTEXT);

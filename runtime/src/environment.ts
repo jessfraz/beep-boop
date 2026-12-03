@@ -1,5 +1,6 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDoc, type Harness } from "@earendil-works/pi-durable";
+import type { Harness } from "@earendil-works/pi-durable";
+import { EnvironmentState as State, type Registry } from "./environment-state.js";
 import { DEFAULT_MODEL } from "./models.js";
 import type { AgentNode } from "./generated/AgentNode.js";
 import type { CoordinatorBootstrap } from "./generated/CoordinatorBootstrap.js";
@@ -10,10 +11,6 @@ import type { RuntimeEventKind } from "./generated/RuntimeEventKind.js";
 import type { WorkerHost } from "./generated/WorkerHost.js";
 import type { HostCall } from "./tasks.js";
 
-type Registry = { settings: CoordinatorSettings | null; coordinator_host_id: string | null;
-  nodes: { node: AgentNode; seen_at: number; telemetry?: boolean }[] };
-const State = defineDoc<Registry>({ kind: "agent.environment", scope: "session", version: 1,
-  initial: () => ({ settings: null, coordinator_host_id: null, nodes: [] }), checkpointWhen: () => true });
 const DEFAULT_SETTINGS: CoordinatorSettings = { model: DEFAULT_MODEL, instructions: "", context_repositories: [], sources: [] };
 export class EnvironmentError extends Error {}
 function name(value: string): string { return value.normalize("NFKC").trim().toLocaleLowerCase(); }

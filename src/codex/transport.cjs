@@ -1,11 +1,36 @@
 // The managed daemon speaks WebSocket over a local Unix socket. Use the runtime's
 // existing WebSocket client, leaving the daemon and its sessions owned by Codex.
 const { createRequire } = require("node:module");
+const { execFile } = require("node:child_process");
+const { once } = require("node:events");
 const net = require("node:net");
 const readline = require("node:readline");
+const { promisify } = require("node:util");
 const WebSocket = createRequire(process.argv[1])("ws");
+async function connectSocket() {
+  const stream = net.connect({ path: process.argv[2] });
+  await once(stream, "connect");
+  return stream;
+}
+async function connectDaemon() {
+  try {
+    return await connectSocket();
+  } catch (error) {
+    const home = process.argv[3];
+    if (!home || (error.code !== "ENOENT" && error.code !== "ECONNREFUSED")) throw error;
+    // Only the Unix connect failed. A live daemon owns its protocol and chats.
+    await promisify(execFile)("codex", ["app-server", "daemon", "start"], {
+      env: { ...process.env, CODEX_HOME: home },
+      // Leave time to initialize the socket within the caller's 30s deadline.
+      timeout: 25000,
+    });
+    return connectSocket();
+  }
+}
 const socket = new WebSocket("ws://localhost/", {
-  createConnection: () => net.connect({ path: process.argv[2] }),
+  createConnection: (_options, callback) => {
+    connectDaemon().then(stream => callback(null, stream), callback);
+  },
   perMessageDeflate: false,
   maxPayload: 64 * 1024 * 1024,
 });

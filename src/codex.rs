@@ -84,7 +84,7 @@ impl Codex {
             .unwrap_or_else(|| {
                 Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime/dist/src/bridge.js")
             });
-        Self::connect_socket(&socket, &runtime)
+        Self::connect_socket(&socket, &runtime, Some(&home))
             .await
             .with_context(|| {
                 format!(
@@ -94,7 +94,11 @@ impl Codex {
             })
     }
 
-    async fn connect_socket(socket: &Path, runtime: &Path) -> Result<Self> {
+    async fn connect_socket(
+        socket: &Path,
+        runtime: &Path,
+        managed_home: Option<&Path>,
+    ) -> Result<Self> {
         let mut child = Command::new("node")
             .args([
                 OsStr::new("-e"),
@@ -102,6 +106,7 @@ impl Codex {
                 runtime.as_os_str(),
                 socket.as_os_str(),
             ])
+            .args(managed_home)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
