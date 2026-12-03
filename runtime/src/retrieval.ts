@@ -44,7 +44,7 @@ export class Retrieval {
   private embed(call: HostCall, signal?: AbortSignal): Embed {
     return async (texts, purpose) => {
       this.assertOpen(); signal?.throwIfAborted();
-      const result = await call({ type: "embed", texts, purpose });
+      const result = await call({ type: "embed", texts, purpose }, signal);
       this.assertOpen(); signal?.throwIfAborted();
       if (result.type === "failed") throw new Error(result.message);
       if (result.type !== "embeddings") throw new Error("Embedding host returned another response type");
@@ -125,10 +125,12 @@ export class Retrieval {
   }
   scrubPrivateHistory(): Promise<void> { return this.privateHistory.check(this.open()); }
 
-  private async published(read: (index: SearchIndex) => Promise<SearchResult>): Promise<SearchResult> {
+  private async published(read: (index: SearchIndex) => Promise<SearchResult>, signal?: AbortSignal): Promise<SearchResult> {
     for (;;) {
+      signal?.throwIfAborted();
       const index = this.open(), version = this.privateHistory.version;
       await this.privateHistory.check(index);
+      signal?.throwIfAborted();
       void this.scope()?.catch(() => {});
       const result = await read(index), candidates = await this.publicCandidates(result);
       if (version === this.privateHistory.version) return { candidates, gaps: result.gaps };
@@ -144,7 +146,7 @@ export class Retrieval {
       return { candidates: [], gaps: [coverage, error instanceof Error ? error.message : "History search is unavailable"] };
     }
   }
-  async search(query: string, sources: string[], limit: number, call: HostCall, importing = false, mode: SearchMode = "semantic"): Promise<SearchResult> {
+  async search(query: string, sources: string[], limit: number, call: HostCall, importing = false, mode: SearchMode = "semantic", signal?: AbortSignal): Promise<SearchResult> {
     const gaps: string[] = [];
     // The durable background lane owns indexing and its host effects. A lookup
     // must not inherit arbitrary document inference or a catch-up queue.
@@ -153,7 +155,7 @@ export class Retrieval {
     else if (this.dirty.size > 0) gaps.push("History changes await indexing; results use the published index");
     else if (!this.ready) gaps.push("History index freshness is unverified; results use the published index");
     try {
-      const result = await this.published(index => index.search(query, this.embed(call), sources, limit, mode));
+      const result = await this.published(index => index.search(query, this.embed(call, signal), sources, limit, mode, signal), signal);
       return { candidates: result.candidates, gaps: [...gaps, ...result.gaps, ...(this.scopeError ? [this.scopeError] : [])] };
     } catch (error) { return { candidates: [], gaps: [...gaps, error instanceof Error ? error.message : "History search is unavailable"] }; }
   }

@@ -27,8 +27,15 @@ beep-boop import codex --host HOST_ID
 beep-boop import codex --host HOST_A --host HOST_B --embedding-host GPU_HOST
 beep-boop import status
 beep-boop history search "fabrication files"
+beep-boop history search "Bristol gantry" --mode literal
 beep-boop history search "ERR_SURFACE_413" --mode keyword
 ```
+
+Use `--mode literal` for a distinctive name, place or wording. It searches the
+published full-text index for every supplied term in the same chunk, in any
+order, and gives exact source references first priority. It needs no embedding
+model. Keyword mode allows partial word coverage and uses vectors for fallback.
+Semantic mode remains the default for related ideas expressed in different words.
 
 The background history job checks registered hosts hourly. A manual import
 can run between checks. Both include archived chats. Each import reads new
@@ -80,6 +87,12 @@ A title copied from a private prompt is omitted from search results.
 The search policy applies to retained originals after a native chat disappears
 from its machine. Private Pi execution stays in the coordinator's local debug
 history.
+
+Background workers use `search_tasks` to find related work and original Codex
+messages. After a restart, a pending lookup waits for its history connection
+to reattach. Its 15-minute limit starts when the original call first ran and
+includes time spent offline. On expiry the worker receives a coverage gap and
+can answer from the current source. Import and other searches continue.
 
 The importer reuses completed item versions, resumes paginated reads, and
 verifies retained checkpoints. If a local image file has disappeared, Codex

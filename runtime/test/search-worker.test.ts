@@ -189,3 +189,23 @@ test("close immediately retires the writable owner while its read worker termina
     assert.equal((await index.search("Automobile", embed)).candidates[0]?.conversation_id, "service");
   } finally { await index.close(); await rm(directory, { recursive: true, force: true }); }
 });
+
+test("an expired lookup skips ranking after its host returns and the same reader serves another lookup", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "search-deadline-"));
+  const index = new SearchIndex(join(directory, "search.sqlite"));
+  try {
+    await index.upsert("service", "one", records(2), embed);
+    let entered = false;
+    let release = () => {};
+    const held = new Promise<void>(resolve => { release = resolve; });
+    const controller = new AbortController();
+    const pending = index.search("Automobile", async (texts, purpose) => {
+      entered = true; await held;
+      return embed(texts, purpose);
+    }, [], 5, "semantic", controller.signal);
+    assert.equal(entered, true);
+    controller.abort(new Error("lookup expired")); release();
+    await assert.rejects(pending, /lookup expired/);
+    assert.equal((await index.search("Automobile", embed)).candidates[0]?.conversation_id, "service");
+  } finally { await index.close(); await rm(directory, { recursive: true, force: true }); }
+});

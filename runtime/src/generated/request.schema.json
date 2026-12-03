@@ -2968,7 +2968,8 @@
       "type": "string",
       "enum": [
         "semantic",
-        "keyword"
+        "keyword",
+        "literal"
       ]
     },
     "SourceAttention": {

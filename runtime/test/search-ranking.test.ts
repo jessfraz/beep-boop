@@ -80,3 +80,26 @@ test("candidate evidence retains distinct original entries instead of overlappin
     assert.deepEqual(result.candidates[0]?.matches.map((match) => match.entry_id), ["long-log", "decision", "verification"]);
   } finally { await index.close(); }
 });
+
+test("literal search requires all terms in one chunk and prioritizes exact sources without embedding", async () => {
+  const index = new SearchIndex(":memory:");
+  let queryEmbeddings = 0;
+  const embed: Embed = async (texts, purpose) => {
+    if (purpose === "query") queryEmbeddings++;
+    return { space, vectors: texts.map(() => [1, 0, 0]) };
+  };
+  const source = "mail:fixture:specification";
+  try {
+    await index.upsert("both", "one", records("decision", "Gantry painted cobalt."), embed);
+    await index.upsert("partial", "one", records("partial", "Cobalt fixture."), embed);
+    await index.upsert("reference", "one", records("reference", "A separate drawing.", [source]), embed);
+    const literal = await index.search("cobalt gantry", embed, [source], 5, "literal");
+    assert.equal(queryEmbeddings, 0);
+    assert.deepEqual(literal.candidates.map(hit => hit.conversation_id), ["reference", "both"]);
+    assert.deepEqual(literal.candidates[1]?.matches.map(hit => hit.entry_id), ["decision"]);
+    assert.deepEqual(literal.gaps, []);
+    const broader = await index.search("cobalt gantry", embed, [], 5, "keyword");
+    assert.equal(queryEmbeddings, 1);
+    assert.ok(broader.candidates.some(hit => hit.conversation_id === "partial"));
+  } finally { await index.close(); }
+});

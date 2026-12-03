@@ -12,7 +12,7 @@ import { CoordinatorEnvironment, EnvironmentError } from "./environment.js";
 import { ConversationModels, ModelError } from "./models.js";
 import { ChatGptAuth } from "./auth.js";
 import { validRequest, validEvent, errorEvent, invalidHostReply, protocolLines } from "./protocol.js";
-import { TaskError, TaskStore, type HostCall } from "./tasks.js";
+import { TaskError, TaskStore, type HostCall, type SearchQuery } from "./tasks.js";
 import { CodexInbox } from "./codex-inbox.js";
 import { HistoryStore, importedSummary } from "./history.js";
 import { CodexImporter } from "./importer.js";
@@ -25,7 +25,6 @@ import { SourceCollectors, discoverSourceCatalogs } from "./source-collectors.js
 import { SourceReviews } from "./source-review.js";
 import { ResourceStore } from "./resources.js";
 import { BrowserStore, createBrowserTools } from "./browser.js";
-import type { SearchMode } from "./generated/SearchMode.js";
 import type { RuntimeCommand } from "./generated/RuntimeCommand.js";
 import { BackgroundScheduler } from "./background.js";
 import { WorkflowProgress } from "./workflow-progress.js";
@@ -85,7 +84,7 @@ function waitForBackground(signal: AbortSignal): Promise<void> {
     if (signal.aborted) aborted();
   });
 }
-function backgroundCall(command: import("./generated/HostCommand.js").HostCommand, signal: AbortSignal) {
+function backgroundCall(command: import("./generated/HostCommand.js").HostCommand, signal?: AbortSignal) {
   if (backgroundOwner === undefined) throw new TaskError("The coordinator background transport is unavailable");
   return hostRequests.call(backgroundOwner, command, signal);
 }
@@ -172,8 +171,7 @@ async function openApplication(): Promise<Application> {
     },
     bind: (conversation, model, signal, settings) => executions.bind(conversation.id.toString(), {
       model, cwd: settings.cwd, hosts: settings.hosts, role: "review",
-      search: (query, refs, limit, mode = "semantic") => retrieval.search(query, refs, limit,
-        operation => backgroundCall(operation, signal), importer.isRunning(), mode),
+      search: historySearch(retrieval, importer, backgroundCall, signal),
       call: operation => backgroundCall(operation, signal),
     }),
   });
@@ -239,8 +237,7 @@ async function openApplication(): Promise<Application> {
         connectedHosts: () => environment.hosts(host.cwd, host.host_id, [host]),
         project: () => backgroundCall(host.host_id === null ? { type: "project_guidance", cwd: host.cwd } :
           { type: "on_node", host_id: host.host_id, command: { type: "project_guidance", cwd: host.cwd } }, signal),
-        search: (query, refs, limit, mode = "semantic") => retrieval.search(query, refs, limit,
-          operation => backgroundCall(operation, signal), importer.isRunning(), mode),
+        search: historySearch(retrieval, importer, backgroundCall, signal),
         call: operation => backgroundCall(environment.route(operation, host), signal),
       }) };
   } });
@@ -288,9 +285,11 @@ async function openApplication(): Promise<Application> {
 }
 let application: ReturnType<typeof openApplication> | undefined;
 function app(): ReturnType<typeof openApplication> { return application ??= openApplication(); }
-function searchFor(application: Awaited<ReturnType<typeof openApplication>>, id: number) {
-  return (query: string, refs: string[], limit: number, mode: SearchMode = "semantic") => application.retrieval.search(query, refs, limit,
-    (command) => hostRequests.call(id, command), application.importer.isRunning(), mode);
+function historySearch(retrieval: Retrieval, importer: CodexImporter, call: HostCall, owner?: AbortSignal): SearchQuery {
+  return (query, refs, limit, mode, signal) => {
+    const active = owner && signal ? AbortSignal.any([owner, signal]) : owner ?? signal;
+    return retrieval.search(query, refs, limit, call, importer.isRunning(), mode, active);
+  };
 }
 type TriageApplication = { sources: SourceJournal; environment: CoordinatorEnvironment; executions: Executions;
   triageTools: readonly import("@earendil-works/pi-durable").Extension[]; retrieval: Retrieval; importer: CodexImporter };
@@ -300,8 +299,7 @@ async function triageSources(application: TriageApplication, id: number, command
   if (!await sources.legacyActive()) return;
   const hosts = await environment.hosts(command.cwd, null, command.hosts);
   const default_host = await environment.defaultHost(hosts);
-  const search = (query: string, refs: string[], limit: number, mode: SearchMode = "semantic") => application.retrieval.search(query, refs, limit,
-    (operation) => hostRequests.call(id, operation, signal), application.importer.isRunning(), mode);
+  const search = historySearch(application.retrieval, application.importer, (operation, active) => hostRequests.call(id, operation, active), signal);
   await sources.triage({ ...command, hosts }, (conversation, model) => executions.bind(conversation.id.toString(), {
     model, cwd: command.cwd, hosts, default_host, connectedHosts: () => environment.hosts(command.cwd, null, command.hosts),
     role: "triage", search, call: (operation) => hostRequests.call(id, environment.route(operation, default_host), signal),
@@ -415,7 +413,8 @@ async function handle(request: RuntimeRequest): Promise<void> {
       case "retry_history_index": emit(id, { type: "job_status", status: await (await app()).background.retryHistoryIndex() }); break;
       case "search_history": {
         const application = await app();
-        const result = await searchFor(application, id)(command.query, [], command.limit, command.mode);
+        const result = await application.retrieval.search(command.query, [], command.limit,
+          (operation, signal) => hostRequests.call(id, operation, signal), application.importer.isRunning(), command.mode);
         const matches = [];
         for (const candidate of result.candidates) {
           const record = await application.histories.byConversation(candidate.conversation_id);

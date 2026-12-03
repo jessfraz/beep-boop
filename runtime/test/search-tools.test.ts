@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
 import { createModels, type ToolCall } from "@earendil-works/pi-ai";
-import { AssistantEntry, createRegistry, Harness, ToolResultEntry, ToolTask, type Conversation } from "@earendil-works/pi-durable";
+import { AssistantEntry, createRegistry, defineExtension, Harness, hook, ToolResultEntry, ToolTask, type Conversation } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import type { EmbeddingSpace } from "../src/generated/EmbeddingSpace.js";
 import type { AgentNode } from "../src/generated/AgentNode.js";
@@ -51,6 +51,95 @@ async function invoke(session: Harness, conversation: Conversation, call: ToolCa
   assert.equal(message.isError, false);
   return JSON.parse(message.content.filter((part) => part.type === "text").map((part) => part.text).join(""));
 }
+
+test("a recovering Pi search waits for its execution client and returns indexed history", { timeout: 10_000 }, async t => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-search-bind-"));
+  const models = createModels(), registry = createRegistry();
+  const storage = await SqliteStorage.open(await openNodeSqliteDatabase(join(directory, "session.sqlite")));
+  const session = await Harness.open(storage, { models, registry, identity: { attribution: null } }, BACKGROUND_CONTEXT);
+  const history = new HistoryStore(session), tasks = new TaskStore(session, new ConversationModels(models));
+  const retrieval = new Retrieval(session, history, tasks, join(directory, "search.sqlite"), storage);
+  const executions = new Executions(), tools = createAppTools(tasks, executions);
+  registry.install(tools.worker);
+  const call: HostCall = async command => {
+    assert.ok(command.type === "embed");
+    return { type: "embeddings", batch: { space, vectors: command.texts.map(() => [1, 0, 0]) } };
+  };
+  try {
+    const saved = await history.import(batch("source", 1, [item("decision", "Connector specification", 1)]));
+    await retrieval.sync(call);
+    const root = await session.root(BACKGROUND_CONTEXT);
+    await root.configure({ extensions: [tools.worker] }, BACKGROUND_CONTEXT);
+    const search = (id: string) => invoke(session, root, { type: "toolCall", name: "search_tasks", id,
+      arguments: { query: "connector", mode: "keyword" } });
+    const id = root.id.toString(), client = { cwd: "/fixture", hosts: [], call };
+    const unbind = executions.bind(id, client);
+    assert.deepEqual(await search("unsupported"), { matches: [], gaps: ["Semantic history search is unavailable"] });
+    unbind();
+
+    executions.expect(id);
+    let arrived = () => {};
+    const lookup = new Promise<void>(resolve => { arrived = resolve; });
+    const resolveSearch = executions.search.bind(executions);
+    t.mock.method(executions, "search", (...args: Parameters<typeof resolveSearch>) => {
+      const result = resolveSearch(...args); arrived(); return result;
+    });
+    const pending = search("recovered");
+    await lookup;
+    const release = executions.bind(id, { ...client,
+      search: (query, refs, limit, mode) => retrieval.search(query, refs, limit, call, false, mode) });
+    try {
+      const found = await pending;
+      assert.ok(found && typeof found === "object" && "gaps" in found && "matches" in found);
+      assert.deepEqual(found.gaps, [], "An attaching history client must not report unavailable coverage");
+      assert.ok(Array.isArray(found.matches) && found.matches.some(match => match.conversation_id === saved.conversation.conversation_id));
+    } finally { release(); }
+  } finally {
+    await retrieval.close(); await session.close(BACKGROUND_CONTEXT);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
+test("Pi uses the remaining lookup budget and cancels in-flight retrieval on expiry", { timeout: 5000 }, async () => {
+  const models = createModels(), registry = createRegistry();
+  const storage = await SqliteStorage.open(await openNodeSqliteDatabase(":memory:"));
+  let now = Date.now();
+  const session = await Harness.open(storage, { models, registry, now: () => now, identity: { attribution: null } }, BACKGROUND_CONTEXT);
+  const tasks = new TaskStore(session, new ConversationModels(models)), executions = new Executions();
+  const tools = createAppTools(tasks, executions);
+  // Move the Harness clock after Pi durably starts the tool and before its handler runs.
+  let elapsedMs = 15 * 60_000 + 1;
+  const elapsed = defineExtension({ name: "elapsed_lookup", hooks: [hook(ToolTask, {
+    beforeTool() { now += elapsedMs; },
+  })] });
+  registry.install(tools.worker); registry.install(elapsed);
+  try {
+    const root = await session.root(BACKGROUND_CONTEXT);
+    await root.configure({ extensions: [tools.worker, elapsed] }, BACKGROUND_CONTEXT);
+    let searches = 0, canceled = false;
+    const release = executions.bind(root.id.toString(), { cwd: "/fixture", hosts: [], call: async () => assert.fail("Unexpected host effect"),
+      async search(query, _refs, _limit, _mode, signal) {
+        searches++;
+        if (query === "late result") now += 100;
+        else if (signal && !signal.aborted) await new Promise<void>(resolve => signal.addEventListener("abort", () => { canceled = true; resolve(); }, { once: true }));
+        return { candidates: [], gaps: [] };
+      } });
+    try {
+      const result = await invoke(session, root, { type: "toolCall", name: "search_tasks", id: "expired-search", arguments: { query: "connector" } });
+      assert.equal(searches, 0, "An expired lookup must not dispatch retrieval");
+      assert.ok(result && typeof result === "object" && "gaps" in result && Array.isArray(result.gaps) && "matches" in result);
+      assert.deepEqual(result.matches, []);
+      assert.ok(result.gaps.some(gap => typeof gap === "string" && /timed out/i.test(gap) && /current source/i.test(gap)));
+      elapsedMs = 15 * 60_000 - 50;
+      const late = await invoke(session, root, { type: "toolCall", name: "search_tasks", id: "in-flight-search", arguments: { query: "connector" } });
+      assert.deepEqual(late, result);
+      assert.equal(searches, 1);
+      assert.equal(canceled, true);
+      const expired = await invoke(session, root, { type: "toolCall", name: "search_tasks", id: "late-completion", arguments: { query: "late result" } });
+      assert.deepEqual(expired, result, "A late result cannot beat the timer by staying in microtasks");
+    } finally { release(); }
+  } finally { await session.close(BACKGROUND_CONTEXT); }
+});
 
 test("search and task reads bound imported coverage while Pi retains every canonical diagnostic", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-import-coverage-"));
