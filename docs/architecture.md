@@ -98,7 +98,8 @@ Codex host. Its normal turn quotes the notice and asks Codex to acknowledge it.
 Beep Boop keeps the original notice, a cursor, and the native delivery receipt.
 Source review can correct a prior notice once its exact Inbox turn is confirmed.
 Corrections to internal findings stay in the task. New decisions can still reach
-the Inbox.
+the Inbox. Source review respects the requested destination and checks whether
+a report already reached its requesting chat before sending another copy.
 The first startup starts at the current journal position. A restart or offline
 host retains subsequent notices for delivery. `beep-boop notices` reads the
 journal directly.
