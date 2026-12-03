@@ -57,6 +57,10 @@ pub enum HistoryAssetKind {
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 pub struct HistoryAssetRef {
     pub path: String,
+    /// Original native local image reference when the bytes are a model-visible rendition.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub source_path: Option<String>,
     pub item_id: String,
     pub version: String,
     pub kind: HistoryAssetKind,

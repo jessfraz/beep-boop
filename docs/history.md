@@ -77,8 +77,13 @@ from its machine. Private Pi execution stays in the coordinator's local debug
 history.
 
 The importer reuses completed item versions, resumes paginated reads, and
-verifies retained checkpoints. A missing attachment is reported separately
-from a missing transcript. A failed or partial scan retains its prior state.
+verifies retained checkpoints. If a local image file has disappeared, Codex
+may still have recorded the image it displayed. Beep Boop retains that
+rendition as inline media when it can match it to the same message or tool
+call in the same turn. The retained rendition has its own digest and links
+back to the file reference in the native message.
+Missing attachments and missing transcripts are reported separately. A failed
+or partial scan retains its prior state.
 
 Search uses exact source references, FTS5 text matches, and local vector
 similarity. An incremental update reuses cached embeddings for unchanged

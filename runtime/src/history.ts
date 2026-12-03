@@ -53,7 +53,12 @@ function sameContext(left: InertItem, right: InertItem): boolean {
     left.order === right.order && left.timestamp_ms === right.timestamp_ms;
 }
 function mergeAssets(left: readonly HistoryAssetRef[], right: readonly HistoryAssetRef[]): HistoryAssetRef[] {
-  return [...new Map([...left, ...right].map((asset) => [JSON.stringify([asset.kind, asset.path]), asset])).values()];
+  const unique = new Map<string, HistoryAssetRef>();
+  for (const asset of [...left, ...right]) {
+    // Two source files can have one content-addressed rendition.
+    unique.set(JSON.stringify([asset.kind, asset.path, asset.source_path]), asset);
+  }
+  return [...unique.values()];
 }
 function json(value: unknown): value is JsonValue {
   return value === null || typeof value === "string" || typeof value === "boolean" ||

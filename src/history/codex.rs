@@ -4,10 +4,13 @@
 mod inventory;
 mod legacy;
 mod projection;
+#[cfg(test)]
+mod rendition_tests;
+mod renditions;
 
 use std::{
     collections::HashMap,
-    os::unix::fs::PermissionsExt,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
     process::Stdio,
     time::{Duration, Instant, SystemTime},
@@ -61,6 +64,7 @@ pub struct CodexHistory {
     connection: Mutex<Option<Connection>>,
     assets: Mutex<HashMap<(String, String), Asset>>,
     legacy: Mutex<legacy::Catalog>,
+    renditions: Mutex<renditions::Catalog>,
     cache: PathBuf,
     codex_home: Option<PathBuf>,
 }
@@ -78,6 +82,7 @@ impl CodexHistory {
             connection: Mutex::new(None),
             assets: Mutex::new(HashMap::new()),
             legacy: Mutex::new(legacy::Catalog::default()),
+            renditions: Mutex::new(renditions::Catalog::default()),
             cache: dirs::cache_dir()
                 .map(|path| path.join("agent/history/codex"))
                 .unwrap_or_default(),
@@ -345,6 +350,10 @@ impl CodexHistory {
                     metadata.thread.id == thread_id,
                     "Codex returned another thread"
                 );
+                self.renditions
+                    .lock()
+                    .await
+                    .observe(&thread_id, metadata.thread.path.as_deref());
                 let version = metadata.thread.metadata(false)?.version;
                 let projection = match self.start_projection(&metadata.thread).await {
                     Ok(checkpoint) => checkpoint,
@@ -903,8 +912,9 @@ impl CodexHistory {
         let mut gaps = Vec::new();
         let mut assets = Vec::new();
         for candidate in media(&data) {
-            let candidate = match candidate {
-                MediaReference::Location(path) => path,
+            let (candidate, native_image) = match candidate {
+                MediaReference::Location(path) => (path, false),
+                MediaReference::NativeLocalImage(path) => (path, true),
                 MediaReference::RemoteFileId => {
                     gaps.push(gap(
                         HistoryGapCode::Unavailable,
@@ -924,10 +934,30 @@ impl CodexHistory {
                 })
                 .and_then(|image| image.get("sha256"))
                 .and_then(Value::as_str);
-            match self
-                .media_asset(thread_id, &header.id, &version, candidate)
-                .await
-            {
+            let asset = self
+                .media_asset(thread_id, &header.id, &version, &candidate)
+                .await;
+            let asset = match asset {
+                Err(error)
+                    if error
+                        .downcast_ref::<std::io::Error>()
+                        .is_some_and(|err| err.kind() == std::io::ErrorKind::NotFound)
+                        && expected_digest.is_none()
+                        && Path::new(&candidate).is_absolute()
+                        && native_image =>
+                {
+                    self.rendition_asset(
+                        thread_id,
+                        &entry.turn_id,
+                        &header.id,
+                        &version,
+                        &candidate,
+                    )
+                    .await
+                }
+                result => result,
+            };
+            match asset {
                 Ok(asset)
                     if expected_digest
                         .is_some_and(|expected| asset.sha256.as_deref() != Some(expected)) =>
@@ -977,6 +1007,15 @@ impl CodexHistory {
             order,
             assets.iter().map(|asset| &asset.sha256).collect::<Vec<_>>(),
         ))?);
+        for asset in &assets {
+            if let Some(source) = &asset.source_path {
+                hash.update(serde_json::to_vec(&(
+                    "native_rendition",
+                    source,
+                    &asset.sha256,
+                ))?);
+            }
+        }
         let version = hex::encode(hash.finalize());
         for asset in &mut assets {
             asset.version = version.clone();
@@ -1048,7 +1087,7 @@ impl CodexHistory {
         thread_id: &str,
         item_id: &str,
         version: &str,
-        candidate: String,
+        candidate: &str,
     ) -> Result<HistoryAssetRef> {
         if let Some(data) = candidate.strip_prefix("data:") {
             let (kind, encoded) = data
@@ -1067,23 +1106,20 @@ impl CodexHistory {
                 )
                 .await;
         }
-        let path = candidate.strip_prefix("file://").unwrap_or(&candidate);
+        let path = candidate.strip_prefix("file://").unwrap_or(candidate);
         ensure!(
             !path.contains("://"),
             "Remote media is not downloaded by history import"
         );
         let path = PathBuf::from(path);
         ensure!(path.is_absolute(), "Native media path is not absolute");
-        let path = fs::canonicalize(path).await?;
-        let name = path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or_default();
         ensure!(
-            !matches!(
-                name,
-                "auth.json" | "config.toml" | "accounts.toml" | "AGENTS.md" | "SKILL.md"
-            ) && !name.starts_with(".env"),
+            media_path_allowed(&path),
+            "Authentication and instruction files are not history assets"
+        );
+        let path = fs::canonicalize(path).await?;
+        ensure!(
+            media_path_allowed(&path),
             "Authentication and instruction files are not history assets"
         );
         self.register(
@@ -1140,6 +1176,7 @@ impl CodexHistory {
         );
         Ok(HistoryAssetRef {
             path: locator,
+            source_path: None,
             item_id: item_id.into(),
             version: version.into(),
             kind,
@@ -1357,6 +1394,29 @@ impl NativeThread {
             archived,
         })
     }
+}
+
+fn open_rollout(home: &Path, path: &Path) -> Result<std::fs::File> {
+    ensure!(
+        path.starts_with(home) && std::fs::canonicalize(path)? == path,
+        "Invalid Codex rollout path"
+    );
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)?;
+    let opened = file.metadata()?;
+    let resolved = std::fs::canonicalize(path)?;
+    ensure!(
+        resolved == path && resolved.starts_with(home),
+        "Rollout escaped Codex home"
+    );
+    let checked = std::fs::metadata(resolved)?;
+    ensure!(
+        opened.is_file() && opened.dev() == checked.dev() && opened.ino() == checked.ino(),
+        "Rollout changed during open"
+    );
+    Ok(file)
 }
 
 /// Codex may expose the canonical plain locator while storing its compressed
@@ -1596,21 +1656,33 @@ fn item_text(value: &Value) -> String {
     text.join("\n")
 }
 enum MediaReference {
+    NativeLocalImage(String),
     Location(String),
     RemoteFileId,
 }
+fn media_path_allowed(path: &Path) -> bool {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or_default();
+    !matches!(
+        name,
+        "auth.json" | "config.toml" | "accounts.toml" | "AGENTS.md" | "SKILL.md"
+    ) && !name.starts_with(".env")
+}
+
 fn media(value: &Value) -> Vec<MediaReference> {
     let mut paths = Vec::new();
-    let kind = value
+    let value_kind = value
         .get("type")
         .and_then(Value::as_str)
         .unwrap_or_default();
-    if kind == "imageView"
+    if value_kind == "imageView"
         && let Some(path) = value.get("path").and_then(Value::as_str)
     {
-        paths.push(MediaReference::Location(path.into()));
+        paths.push(MediaReference::NativeLocalImage(path.into()));
     }
-    if kind == "imageGeneration" {
+    if value_kind == "imageGeneration" {
         if let Some(path) = value.get("savedPath").and_then(Value::as_str) {
             paths.push(MediaReference::Location(path.into()));
         }
@@ -1649,7 +1721,15 @@ fn media(value: &Value) -> Vec<MediaReference> {
                     _ => None,
                 };
                 if let Some(path) = field.and_then(|key| value.get(key)).and_then(Value::as_str) {
-                    paths.push(MediaReference::Location(path.into()));
+                    let location = if kind == "localImage"
+                        && key == "content"
+                        && value_kind == "userMessage"
+                    {
+                        MediaReference::NativeLocalImage(path.into())
+                    } else {
+                        MediaReference::Location(path.into())
+                    };
+                    paths.push(location);
                 } else if value.get("fileId").and_then(Value::as_str).is_some() {
                     paths.push(MediaReference::RemoteFileId);
                 }
@@ -2054,7 +2134,7 @@ mod tests {
         source
     }
 
-    fn fixture(directory: &Path, native: &Value) -> CodexHistory {
+    pub(super) fn fixture(directory: &Path, native: &Value) -> CodexHistory {
         std::fs::write(
             directory.join("native.json"),
             serde_json::to_vec(native).unwrap(),
@@ -2174,7 +2254,7 @@ writeFileSync(join(home,'old-native.json'),JSON.stringify({threads,sqliteHome,ol
         }
     }
 
-    fn provider_fixture(items: Vec<Value>) -> Value {
+    pub(super) fn provider_fixture(items: Vec<Value>) -> Value {
         #[derive(serde::Serialize)]
         struct Turn {
             id: &'static str,
@@ -4017,12 +4097,7 @@ try{
         std::os::unix::fs::symlink(&auth, &alias).unwrap();
         assert!(
             source
-                .media_asset(
-                    "thread-a",
-                    "image-a",
-                    "revision-a",
-                    alias.to_str().unwrap().into()
-                )
+                .media_asset("thread-a", "image-a", "revision-a", alias.to_str().unwrap())
                 .await
                 .is_err()
         );
