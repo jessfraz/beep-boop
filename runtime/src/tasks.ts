@@ -102,6 +102,9 @@ export const LastTaskNotice = defineDocFamily<{ notice: { id: string; text: stri
   kind: "agent.task.last-notice", scope: "session", family: true, version: 1, initial: () => ({ notice: null }), checkpointWhen: () => true,
 });
 export function noticeTextIdentity(text: string): string { return text.normalize("NFKC").trim().replace(/\s+/gu, " "); }
+export function taskNoticeDigest(taskId: string, text: string): string {
+  return createHash("sha256").update(JSON.stringify([taskId, noticeTextIdentity(text)])).digest("hex");
+}
 export type OutcomeSink = {
   prepare?(): Promise<void>;
   recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string): Promise<void>;
@@ -142,13 +145,12 @@ export async function publishMainNotice(session: Harness, conversation: Conversa
     kind: "agent.notice_context", model: [{ role: "user", content: value.text.map(text => ({ type: "text", text })), timestamp: value.at }],
   } });
   if (taskId !== null && !notice.requested && previous === undefined) {
-    const identity = noticeTextIdentity(notice.text);
-    const digest = createHash("sha256").update(JSON.stringify([taskId, identity])).digest("hex");
+    const digest = taskNoticeDigest(taskId, notice.text);
     const taskRequestId = "task-notice:" + digest;
     const admission = await root.commit(async tx => {
       const existing = await tx.submissionByRequest(root.id, taskRequestId);
       if (existing !== undefined) {
-        const pending = (await tx.doc(PendingNoticeProjection, taskRequestId, null)).pending;
+        const pending = notice.inboxOnly ? null : (await tx.doc(PendingNoticeProjection, taskRequestId, null)).pending;
         return { id: existing.id, reused: true,
           projection: pending === null ? null : { requestId: pending.requestId, text: [...pending.text], at: pending.at } };
       }
@@ -159,7 +161,7 @@ export async function publishMainNotice(session: Harness, conversation: Conversa
       const last = await tx.doc(LastTaskNotice, taskId, null);
       // Review reserves its notice before delivery. A delayed effect or a worker
       // publishing the same text must preserve the reviewer's comparison token.
-      if (last.notice === null || !notice.reviewAdmission && noticeTextIdentity(last.notice.text) !== identity) {
+      if (last.notice === null || !notice.reviewAdmission && noticeTextIdentity(last.notice.text) !== noticeTextIdentity(notice.text)) {
         last.notice = { id: digest, text: notice.text };
       }
       return { id, reused: false, projection };

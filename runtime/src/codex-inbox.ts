@@ -1,11 +1,11 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDoc, ROOT_CONVERSATION_ID, type EntryId } from "@earendil-works/pi-durable";
+import { defineDoc, InboxDoc, ROOT_CONVERSATION_ID, type Cursor as ScanCursor, type EntryId, type Storage } from "@earendil-works/pi-durable";
 import type { TaskInput } from "./generated/TaskInput.js";
 import { scheduledTaskId } from "./scheduled.js";
-import { TaskError, type TaskStore } from "./tasks.js";
+import { LastTaskNotice, taskNoticeDigest, TaskError, type TaskStore } from "./tasks.js";
 import { UserNoticeEntry } from "./transcript.js";
 
-const Cursor = defineDoc<{ ready: boolean; last: EntryId | null }>({ kind: "agent.codex.inbox", scope: "session",
+const Cursor = defineDoc<{ ready: boolean; last: EntryId | null; receiptCursor?: ScanCursor | null }>({ kind: "agent.codex.inbox", scope: "session",
   version: 1, initial: () => ({ ready: false, last: null }), checkpointWhen: () => true });
 const owner = scheduledTaskId("beep-boop:codex-inbox");
 
@@ -13,15 +13,43 @@ export class CodexInbox {
   constructor(private readonly tasks: TaskStore) {}
 
   /** Start at the cutover boundary so old journal entries stay quiet. */
-  async prepare(): Promise<void> {
+  async prepare(storage: Pick<Storage, "scanSubmissions">): Promise<void> {
     await this.tasks.session.root(BACKGROUND_CONTEXT);
-    await this.tasks.session.commit(async tx => {
+    let complete = await this.tasks.session.commit(async tx => {
       const cursor = await tx.doc(Cursor);
-      if (cursor.ready) return;
+      if (cursor.ready) return cursor.receiptCursor === null;
       const latest = await tx.scanEntries({ conversationId: ROOT_CONVERSATION_ID, order: "descending" }, 1);
       cursor.last = latest.items[0]?.id ?? null;
       cursor.ready = true;
+      cursor.receiptCursor = null;
+      return true;
     }, BACKGROUND_CONTEXT);
+    // Older inbox-only publications lack the comparison receipt. Visit native
+    // admissions newest first so each missing task gets its latest proactive
+    // notice. An existing reservation may belong to an undelivered review.
+    while (!complete) {
+      complete = await this.tasks.session.commit(async tx => {
+        const cursor = await tx.doc(Cursor);
+        if (cursor.receiptCursor === null) return true;
+        const page = await storage.scanSubmissions({ conversationId: ROOT_CONVERSATION_ID, order: "descending" },
+          128, cursor.receiptCursor, BACKGROUND_CONTEXT);
+        for (const receipt of page.items) {
+          if (receipt.type !== "write" || !receipt.requestId?.startsWith("task-notice:")) continue;
+          const pending = receipt.status === "queued"
+            ? (await tx.doc(InboxDoc, ROOT_CONVERSATION_ID)).items.find(item => item.id === receipt.id) : undefined;
+          const entry = receipt.status === "done" ? await tx.entry(receipt.entry) : pending?.mode === "write" ? pending.entry : undefined;
+          const data = entry?.data;
+          if (entry?.kind !== UserNoticeEntry.kind || !data || typeof data !== "object" || Array.isArray(data) ||
+              typeof data.task_id !== "string" || typeof data.text !== "string") continue;
+          const id = taskNoticeDigest(data.task_id, data.text);
+          if (receipt.requestId !== "task-notice:" + id) continue;
+          const last = await tx.doc(LastTaskNotice, data.task_id, null);
+          last.notice ??= { id, text: data.text };
+        }
+        cursor.receiptCursor = page.next ?? null;
+        return cursor.receiptCursor === null;
+      }, BACKGROUND_CONTEXT);
+    }
   }
 
   async deliver(signal: AbortSignal): Promise<void> {

@@ -1,11 +1,14 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { defineDoc, defineDocFamily, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
 import { CodexInbox } from "../src/codex-inbox.js";
+import { LastTaskNotice, publishMainNotice } from "../src/tasks.js";
 import { UserNoticeEntry } from "../src/transcript.js";
 import type { CodexTransport } from "../src/codex-work.js";
 import { admittedPullRequest, uniqueNativeOwner } from "../src/source-work.js";
@@ -275,13 +278,86 @@ test("the native inbox delivers new journal notices once across offline recovery
   try {
     app.tasks.useCodex(transport);
     await app.session.root(BACKGROUND_CONTEXT);
-    await publish("Historical notice"); await inbox.prepare(); await publish("First new notice");
+    await publish("Historical notice"); await inbox.prepare(app.storage); await publish("First new notice");
     await assert.rejects(inbox.deliver(signal), /unavailable/);
     await app.close(); app = await openScheduled(directory); app.tasks.useCodex(transport); inbox = new CodexInbox(app.tasks);
-    await inbox.prepare(); online = true;
+    await inbox.prepare(app.storage); online = true;
     await publish("Second new notice"); await inbox.deliver(signal); await inbox.deliver(signal);
     assert.deepEqual(posted, ["First new notice", "Second new notice"]); assert.equal(creates, 1);
     const outcomes = await app.sources.events({ provider: "task_outcomes", thread_id: scheduledTaskId("beep-boop:codex-inbox") });
     assert.deepEqual(outcomes, []);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("an upgraded inbox restores the latest proactive notice without delivering historical admissions", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-inbox-upgrade-"));
+  let app = await openScheduled(directory);
+  const prior = defineDoc<{ ready: boolean; last: null }>({ kind: "agent.codex.inbox", scope: "session", version: 1,
+    initial: () => ({ ready: false, last: null }), checkpointWhen: () => true });
+  const digest = (id: string, text: string) => createHash("sha256").update(JSON.stringify([id, text])).digest("hex");
+  try {
+    const root = await app.session.root(BACKGROUND_CONTEXT);
+    const publish = async (id: string, text: string, requestId = "task-notice:" + digest(id, text)) => {
+      await root.submit({ type: "write", requestId, entry: { kind: UserNoticeEntry.kind,
+        data: { task_id: id, text, source_conversation_id: "fixture", source_entry_id: "fixture" } } }, BACKGROUND_CONTEXT);
+    };
+    await publish("restored", "First");
+    await publish("reserved", "Earlier display");
+    await publish("restored", "Latest");
+    await publish("restored", "Requested report", "requested-report");
+    await publish("requested", "Requested report", "other-requested-report");
+    await app.session.commit(async tx => {
+      (await tx.doc(prior)).ready = true;
+      (await tx.doc(LastTaskNotice, "reserved", null)).notice = { id: "newer-reservation", text: "Pending review decision" };
+    }, BACKGROUND_CONTEXT);
+    await app.close(); app = await openScheduled(directory);
+    let pages = 0;
+    await assert.rejects(new CodexInbox(app.tasks).prepare({ scanSubmissions(query, _limit, cursor, context) {
+      if (++pages === 2) throw new Error("Interrupted between receipt pages");
+      return app.storage.scanSubmissions(query, 2, cursor, context);
+    } }), /Interrupted between receipt pages/u);
+    await app.close(); app = await openScheduled(directory);
+    const inbox = new CodexInbox(app.tasks);
+    await inbox.prepare({ scanSubmissions(query, limit, cursor, context) {
+      assert.ok(cursor, "Resume at the committed receipt cursor");
+      return app.storage.scanSubmissions(query, limit, cursor, context);
+    } });
+    assert.deepEqual((await app.session.snapshot(LastTaskNotice, "restored", BACKGROUND_CONTEXT))?.notice,
+      { id: digest("restored", "Latest"), text: "Latest" });
+    assert.equal((await app.session.snapshot(LastTaskNotice, "reserved", BACKGROUND_CONTEXT))?.notice?.id, "newer-reservation");
+    assert.equal((await app.session.snapshot(LastTaskNotice, "requested", BACKGROUND_CONTEXT))?.notice ?? null, null);
+    await inbox.prepare({ scanSubmissions: () => assert.fail("Completed repair must not rescan admissions") });
+    assert.equal((await app.tasks.listNotices(null)).notices.length, 5);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("an inbox-only retry leaves an older pending Pi projection for its original consumer", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-inbox-pending-context-"));
+  const app = await openScheduled(directory);
+  try {
+    const root = await app.session.root(BACKGROUND_CONTEXT);
+    const owner = await app.tasks.create({ title: "Cache decision", outcome: "Choose a storage plan" });
+    const conversation = await app.tasks.conversation(owner.conversation_id);
+    const text = "Choose a storage plan.";
+    const entry = await conversation.commit(tx => tx.appendEntry(conversation.id, {
+      kind: "pi.assistant", model: [fauxAssistantMessage(text)] }), BACKGROUND_CONTEXT);
+    const requestId = "task-notice:" + createHash("sha256").update(JSON.stringify([owner.id, text])).digest("hex");
+    const pending = defineDocFamily<{ pending: { requestId: string; text: string[]; at: number } | null }, null>({
+      kind: "agent.notice.projection", scope: "session", family: true, version: 1, initial: () => ({ pending: null }), checkpointWhen: () => true });
+    await root.commit(async tx => {
+      await root.submit(tx, { type: "write", requestId, entry: { kind: UserNoticeEntry.kind, data: {
+        task_id: owner.id, source_conversation_id: owner.conversation_id, source_entry_id: entry.id.toString(), text } } });
+      (await tx.doc(pending, requestId, null)).pending = { requestId: "legacy-context", text: [text], at: 1 };
+    }, BACKGROUND_CONTEXT);
+    const retry = (inboxOnly: boolean) => publishMainNotice(app.session, conversation, entry, owner.id, [],
+      { key: "legacy", text, events: [], inboxOnly });
+    const contexts = async () => {
+      await root.waitForIdle(BACKGROUND_CONTEXT);
+      return (await root.entries({}, 20, undefined, BACKGROUND_CONTEXT)).items.filter(entry => entry.kind === "agent.notice_context");
+    };
+    await retry(true);
+    assert.equal((await contexts()).length, 0);
+    await retry(false); await retry(false);
+    assert.equal((await contexts()).length, 1);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
