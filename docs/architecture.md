@@ -78,6 +78,10 @@ scheduler uses the task state and due checks independently of those pins.
 
 ## Delivery
 
+Beep Boop names a newly created Codex work chat from the task title before
+sending its first turn. Continuing or binding an existing chat preserves its
+native name, including any rename from another Codex client.
+
 Work and its result appear in the owning Codex chat. A finding that needs
 attention without more work goes into **Beep Boop Inbox** on the coordinator’s
 Codex host. Its normal turn quotes the notice and asks Codex to acknowledge it.

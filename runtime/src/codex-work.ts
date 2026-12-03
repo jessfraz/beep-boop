@@ -112,7 +112,9 @@ export class CodexWork {
     // A lost create response can leave an empty chat. No prompt may be sent
     // until the returned thread ID is committed, so recovery can create anew
     // on this same host without repeating a turn or any external work.
-    const response = await this.call(target.host_id, { type: task.pending[0]?.notice_entry === undefined ? "create_thread" : "create_inbox", cwd: target.cwd }, signal);
+    const response = await this.call(target.host_id, task.pending[0]?.notice_entry === undefined
+      ? { type: "create_thread", cwd: target.cwd, title: task.title }
+      : { type: "create_inbox", cwd: target.cwd }, signal);
     if (response.type !== "thread") throw new TaskError("The host did not confirm native thread creation");
     const bound = { ...target, thread_id: response.thread_id, unused: true };
     await session.commit(tx => this.bindIn(tx, task.id, bound), BACKGROUND_CONTEXT);

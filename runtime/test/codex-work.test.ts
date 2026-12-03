@@ -134,6 +134,7 @@ test("recovery recreates an unconfirmed empty chat on the original machine and p
       assert.equal(host, "original-host");
       switch (request.type) {
         case "create_thread":
+          assert.deepEqual(request, { type: "create_thread", cwd: "/work", title: "Review" });
           if (++creates === 1) throw new Error("lost create response");
           return { type: "codex", response: { type: "thread", thread_id: creates === 2 ? "lost-empty-thread" : "surviving-thread" } };
         case "start_turn":

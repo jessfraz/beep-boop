@@ -37,6 +37,9 @@ pub enum CodexRequest {
     },
     CreateThread {
         cwd: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        title: Option<String>,
     },
     StartTurn {
         thread_id: String,
@@ -153,8 +156,8 @@ impl CodexHost {
                 .post_notice(&thread_id, &input_id, &text)
                 .await
                 .map(CodexResponse::from),
-            CodexRequest::CreateThread { cwd } => client
-                .create_thread(Path::new(&cwd))
+            CodexRequest::CreateThread { cwd, title } => client
+                .create_thread(Path::new(&cwd), title.as_deref())
                 .await
                 .map(|thread_id| CodexResponse::Thread { thread_id }),
             CodexRequest::StartTurn {
