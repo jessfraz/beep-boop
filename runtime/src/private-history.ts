@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import type { Cursor, EntryRecord, Storage } from "@earendil-works/pi-durable";
+import type { CommitPublication, Cursor, EntryRecord, Storage } from "@earendil-works/pi-durable";
 import { Owners, Targets, Turns, marker, nativeInboxTaskId as inbox, turnKeyParts } from "./codex-work.js";
 import { type HistoryStore, ImportedItemEntry, ImportedThreadEntry } from "./history.js";
 import type { SearchIndex } from "./search.js";
@@ -32,7 +32,22 @@ export class PrivateHistory {
     if (rule.receipts.some(receipt => receipt.turn === item.turn_id || receipt.marker === client ||
       (receipt.turn === null && data === null))) this.invalidate();
   }
-  invalidate(): void { this.version++; this.rules = undefined; this.checked = undefined; }
+  observeReceipts(publication: CommitPublication): void {
+    const changed = publication.changes.some(change => {
+      if (change.type !== "document") return false;
+      const { kind, key, createdAt } = change.record;
+      if (kind === Turns.definition.kind) {
+        // Native turn keys are JSON-encoded [taskId, inputId]. The Inbox has no private turns.
+        if (key?.startsWith(`["${inbox}",`)) return false;
+        // Checking whether Codex owns a fresh Pi input creates an empty document.
+        // Clearing a previously populated receipt still changes eligibility.
+        return change.kind !== "change" || createdAt !== publication.seq || change.value.turn !== null;
+      }
+      return kind === Owners.definition.kind || (kind === Targets.definition.kind && key !== inbox);
+    });
+    if (changed) this.invalidate();
+  }
+  private invalidate(): void { this.version++; this.rules = undefined; this.checked = undefined; }
 
   private async load(): Promise<Map<string, Rule>> {
     const session = this.tasks.session, receipts = new Map<string, Receipt[]>();

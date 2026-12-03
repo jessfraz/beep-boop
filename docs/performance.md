@@ -164,6 +164,10 @@ CLI searches took 11–18 seconds end to end; their query embeddings took
 under ongoing background work, not CI thresholds.
 
 Explicit keyword mode still runs dense retrieval for tie-breaking and fallback.
+Scheduled Pi admissions can check native ownership while a search is in flight.
+Creating an empty receipt or updating an Inbox turn leaves that snapshot
+eligible. A change to private-turn eligibility makes the reader recheck
+visibility before returning results.
 
 Large projections now scan compact binary vectors for 4,096 candidates and
 rerank their original float vectors. The compact table is derived in bounded
