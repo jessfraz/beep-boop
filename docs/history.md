@@ -3,7 +3,10 @@
 Codex owns the original sessions on each registered machine. Beep Boop keeps
 a searchable copy of native evidence and the per-host checkpoints required to
 catch up. Search results carry the original Codex thread ID. Beep Boop pairs
-that ID with the registered host ID when it binds a chat to a task.
+that ID with the registered host ID when it binds a chat to a task. An older
+record can lack a host ID. In that case, Beep Boop uses the host if exactly
+one registered machine has a checkpoint for that chat and its native version
+and timestamp match. A chat with ambiguous ownership needs an explicit binding.
 
 ```text
 native hosts        importer                  coordinator
