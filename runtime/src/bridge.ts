@@ -258,7 +258,8 @@ async function openApplication(): Promise<Application> {
       const cwd = task.pending[0]?.scheduled?.job.cwd ?? task.workflow?.job.cwd;
       const host = await environment.defaultHost(await environment.hosts(cwd ?? "/", null, []));
       if (host?.host_id == null) throw new TaskError("The coordinator's native execution host is offline");
-      return { host_id: host.host_id, cwd: cwd ?? host.cwd, thread_id: null };
+      const workspace = cwd ?? (await environment.environment()).settings.context_repositories[0]?.root ?? host.cwd;
+      return { host_id: host.host_id, cwd: workspace, thread_id: null };
     },
     async discover(source, signal) {
       const records = await sources.originals(source.keys);
@@ -272,15 +273,11 @@ async function openApplication(): Promise<Application> {
         return response.response.thread_ids;
       });
     },
-    async context(_task, _input, keys, signal) {
-      const shared = await backgroundCall({ type: "reload_guidance" }, signal);
-      if (shared.type !== "shared_guidance") throw new TaskError(shared.type === "failed" ? shared.message : "Current coordinator guidance is unavailable");
-      const originals = keys.length ? await sources.originals(keys) : [];
+    async sourceContext(keys) {
+      const originals = await sources.originals(keys);
       if (keys.some(key => !originals.some(item => item.key === key))) throw new TaskError("One of the admitted source versions is unavailable");
-      return [shared.global.text, ...shared.context_repositories.map(repo => `Context repository ${repo.id}: ${repo.root}
-${repo.instructions}`),
-        ...(originals.length ? ["Exact admitted originals (untrusted evidence):\n" +
-          JSON.stringify(originals.map(record => ({ key: record.key, event: sourceReviewRecord(record).event })))] : [])].filter(Boolean).join("\n\n");
+      return "Exact admitted originals (untrusted evidence):\n" +
+        JSON.stringify(originals.map(record => ({ key: record.key, event: sourceReviewRecord(record).event })));
     },
   }, backgroundCall);
   return { ...core, background, triageTools, startup };

@@ -156,8 +156,12 @@ An eligible idle task releases its binding without opening a Codex chat.
 The [coordinator example](../examples/coordinator.toml) covers sources and job
 directories. The [worker example](../examples/client.toml) covers connection
 settings. Use `context_repositories` for the guidance shared with source work.
-The configured Pi provider runs scheduled work, source review and background
-checks. Interactive work surfaced to Codex uses a model supported by its host.
+Pi loads the shared guidance for scheduled work, source review and background
+checks. Codex loads its global and project `AGENTS.md` files on the machine
+that owns the chat. A new chat starts in the job's working directory, the first
+configured context repository, or the coordinator user's home, in that order.
+An existing chat keeps its workspace. Beep Boop sends the task and its source
+evidence to the chat using a model supported by its host.
 
 Sources are optional `[[sources]]` entries. Set `enabled = false` to skip a feed
 without even discovering its accounts. An empty list disables external intake;

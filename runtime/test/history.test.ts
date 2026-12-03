@@ -568,7 +568,7 @@ test("private native reviews leave published search and remain private after rei
   };
   try {
     await app.session.root(BACKGROUND_CONTEXT);
-    app.tasks.useCodex({ available: () => true, target: async () => assert.fail("existing binding"), context: async () => "",
+    app.tasks.useCodex({ available: () => true, target: async () => assert.fail("existing binding"), sourceContext: async () => "",
       call: async () => assert.fail("reading search must never start a turn") });
     const cases = [source("private", privatePrompt, false, "v1"), source("mixed", "Personal notebook", true, "v1"),
       source("human", privatePrompt, false, "v1"), source("inbox", "Inbox", false, "v1"),
@@ -659,7 +659,7 @@ test("private history updates from " + evidence + " during " + lane + " retrieva
   try {
     await app.session.root(BACKGROUND_CONTEXT);
     const task = await app.tasks.create({ title: "Private review", outcome: "Review", execution: "coordinator" });
-    app.tasks.useCodex({ available: () => true, target: async () => assert.fail(), context: async () => "", call: async () => assert.fail() });
+    app.tasks.useCodex({ available: () => true, target: async () => assert.fail(), sourceContext: async () => "", call: async () => assert.fail() });
     const source = batch([item("item2", "orchidprivacy result", "assistant")]);
     await app.tasks.codex!.bind(task.id, source.host_id, source.thread.id);
     const key = JSON.stringify([task.id, "source-review:fixture"]);

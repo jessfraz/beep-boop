@@ -1336,7 +1336,7 @@ test("a provider signal needing a user decision publishes once without manufactu
   let proposals: SourceReviewDecision[] = [], conversation = "";
   try {
     app.tasks.useCodex({ available: () => true, target: async () => assert.fail("a notice cannot allocate a native chat"),
-      context: async () => assert.fail("a notice cannot generate"), call: async () => assert.fail("a notice cannot dispatch") });
+      sourceContext: async () => assert.fail("a notice cannot generate"), call: async () => assert.fail("a notice cannot dispatch") });
     await admit(app.sources, [event("needed-decision", "approval-thread", "Can the proposed review proceed?")]);
     app.faux.setResponses([
       input => { proposals = [{ type: "notify", groups: groups(input).map(group => group.id), keys: [], task_id: null, text }];

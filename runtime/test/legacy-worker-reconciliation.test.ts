@@ -26,7 +26,7 @@ const absent: HostCall = async command => {
 };
 function native(starts: string[], prompts: string[] = []): CodexTransport {
   return { available: () => true, target: async () => ({ host_id: binding.host_id, cwd: "/fixture", thread_id: null }),
-    context: async () => "Reviewed fixture", async call(_host, request) {
+    sourceContext: async () => "Reviewed fixture", async call(_host, request) {
       switch (request.type) {
         case "create_thread": return { type: "codex", response: { type: "thread", thread_id: "fixture-thread" } };
         case "start_turn": starts.push(request.input_id); prompts.push(request.prompt); return { type: "codex", response: { type: "accepted", turn_id: "fixture-turn" } };

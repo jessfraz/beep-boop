@@ -20,14 +20,14 @@ test("scheduled native work reconciles a lost start response after reopening and
   const transport: CodexTransport = {
     available: () => true,
     target: async task => ({ host_id: "machine-a", cwd: task.pending[0]?.scheduled?.job.cwd ?? "/", thread_id: null }),
-    context: async () => "Current standing instructions.",
+    sourceContext: async () => "",
     async call(host, request) {
       assert.equal(host, "machine-a");
       switch (request.type) {
         case "create_thread": creates++; return { type: "codex", response: { type: "thread", thread_id: "native-thread" } };
         case "start_turn":
           assert.equal(request.thread_id, "native-thread"); assert.match(request.prompt, /Check the current reading/);
-          assert.match(request.prompt, /Current standing instructions/); starts++; marker = request.input_id;
+          starts++; marker = request.input_id;
           throw new Error("connection ended after write");
         case "find_turn":
           assert.equal(request.input_id, marker); return { type: "codex", response: { type: "found", turn_id: "native-turn" } };
@@ -65,7 +65,7 @@ test("a foreign writer defers a known turn across restart without sending its in
   const transport: CodexTransport = {
     available: () => true,
     target: async () => ({ host_id: "machine", cwd: "/", thread_id: null }),
-    context: async () => "",
+    sourceContext: async () => "",
     async call(_host, request) {
       if (request.type === "create_thread") return { type: "codex", response: { type: "thread", thread_id: "chat" } };
       if (request.type === "start_turn") {
@@ -99,7 +99,7 @@ test("source work stays on its bound native host and an absent uncertain marker 
   const transport: CodexTransport = {
     available: () => true,
     target: () => { throw new Error("must retain the selected host"); },
-    context: async (_task, _input, keys) => { assert.deepEqual(keys, ["event-version-2"]); return "Original source version 2"; },
+    sourceContext: async keys => { assert.deepEqual(keys, ["event-version-2"]); return "Original source version 2"; },
     async call(host, request) {
       assert.equal(host, "machine-b"); assert.ok("thread_id" in request && request.thread_id === "thread-b");
       switch (request.type) {
@@ -133,7 +133,7 @@ test("recovery recreates an unconfirmed empty chat on the original machine and p
   const transport: CodexTransport = {
     available: () => true,
     target: async () => { assert.equal(++placements, 1); return { host_id: "original-host", cwd: "/work", thread_id: null }; },
-    context: async () => "",
+    sourceContext: async () => "",
     async call(host, request) {
       assert.equal(host, "original-host");
       switch (request.type) {
@@ -173,7 +173,7 @@ test("stopping native work interrupts only its owning turn and withdraws queued 
   const observing = new Promise<void>(resolve => { observe = resolve; });
   let starts = 0, stopped = false;
   app.tasks.useCodex({
-    available: () => true, context: async () => "", target: async () => ({ host_id: "owner", thread_id: "chat", cwd: "/project" }),
+    available: () => true, sourceContext: async () => "", target: async () => ({ host_id: "owner", thread_id: "chat", cwd: "/project" }),
     async call(_host, request, signal) {
       switch (request.type) {
         case "start_turn": starts++; return { type: "codex", response: { type: "accepted", turn_id: "first" } };
@@ -225,7 +225,7 @@ test("only a unique unclaimed pull request chat with complete machine coverage r
       await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, content: "Review this PR", surface_reason: "The user needs to review the change", input_id: marker,
         sender_conversation_id: task.conversation_id, work_class: "review", keys: ["exact-version"], work_url: "https://github.com/acme/example/pull/7" }), BACKGROUND_CONTEXT);
       app.tasks.useCodex({
-        available: () => true, context: async () => "", target: async () => ({ host_id: "coordinator", thread_id: null, cwd: "/w" }),
+        available: () => true, sourceContext: async () => "", target: async () => ({ host_id: "coordinator", thread_id: null, cwd: "/w" }),
         async discover(source) {
           assert.deepEqual(admittedPullRequest([github], source.work_url), { owner: "acme", repo: "example", number: 7 });
           return uniqueNativeOwner(["machine-a", "machine-b"], variant === "offline" ? ["machine-b"] : ["machine-a", "machine-b"], async host => {
@@ -256,7 +256,7 @@ test("the native inbox delivers new journal notices once across offline recovery
   const ids = new Set<string>();
   const transport: CodexTransport = {
     available: () => online, target: async () => ({ host_id: "primary", cwd: "/workspace", thread_id: null }),
-    context: async () => assert.fail("FYI delivery must not load task context"),
+    sourceContext: async () => assert.fail("FYI delivery must not load task context"),
     async call(host, request) {
       assert.equal(host, "primary");
       switch (request.type) {
