@@ -23,6 +23,7 @@ import type { InputMode } from "./generated/InputMode.js";
 import type { TaskMessageSender } from "./generated/TaskMessageSender.js";
 import { TaskError, TaskStore, type HostCall, type SearchQuery } from "./tasks.js";
 import { importedSummary } from "./history.js";
+import { withHistoryLookup } from "./history-lookup.js";
 import type { BackgroundScheduler } from "./background.js";
 
 export type Execution = { model?: ModelSelection; cwd: string; hosts: WorkerHost[]; default_host?: WorkerHost | null; call: HostCall; role?: "worker" | "triage" | "review";
@@ -76,6 +77,11 @@ export class Executions {
     return execution.hosts;
   }
   search(id: string): SearchQuery | undefined { return this.attached.get(id)?.search; }
+  async searchWhenReady(id: string, context: Context): Promise<SearchQuery | undefined> {
+    const search = this.search(id);
+    if (search || !this.recovering.has(id)) return search;
+    return (await this.ready(id, context)).search;
+  }
   role(id: string): Execution["role"] { return this.attached.get(id)?.role; }
   model(id: string): ModelSelection | undefined { return this.attached.get(id)?.model; }
   setModel(id: string, model: ModelSelection): void {
@@ -351,10 +357,15 @@ export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: 
       return output({ id: recorded.id, conversation_id: recorded.conversation_id, state: recorded.state,
         updated_at: recorded.updated_at } satisfies Pick<TaskRecord, "id" | "conversation_id" | "state" | "updated_at">);
     } });
-  const searchModes = { semantic: "semantic", keyword: "keyword" } satisfies Record<SearchMode, SearchMode>;
-  const searchTask = defineTool({ name: "search_tasks", description: "Find related tasks and imported conversations before starting new work. Semantic search is the default; use keyword for literal identifiers, paths or errors. Read matching originals before continuing them.",
+  const searchModes = { semantic: "semantic", keyword: "keyword", literal: "literal" } satisfies Record<SearchMode, SearchMode>;
+  const searchTask = defineTool({ name: "search_tasks", description: "Read-only search for related tasks and imported conversations. For a distinctive place, name, identifier or wording from a source, try literal mode first. It matches all terms without waiting for embeddings. Use semantic for related meaning or keyword for broader word matches. Semantic is the default. Read matching originals for evidence. Gaps indicate partial coverage.",
       replay: "safe", parameters: Type.Object({ query: Type.String(), sources: Type.Optional(Type.Array(source)), mode: Type.Optional(Type.Enum(searchModes)) }),
-      async execute(args, api) { return output(await tasks.find(args.query, args.sources ?? [], 8, executions.search(api.conversationId.toString()), args.mode)); } });
+      async execute(args, api, context) {
+        return output(await withHistoryLookup(api, context, async lookupContext => {
+          const search = await executions.searchWhenReady(api.conversationId.toString(), lookupContext);
+          return tasks.find(args.query, args.sources ?? [], 8, search, args.mode, lookupContext.abortSignal);
+        }));
+      } });
   const readTaskParameters = Type.Object({ task_id: Type.Optional(Type.String()), conversation_id: Type.Optional(Type.String()), agent_id: Type.Optional(Type.String()),
     include_history: Type.Boolean({ description: "False for task or conversation status; true to include history or exact entry evidence." }),
     entry_ids: Type.Optional(Type.Array(Type.String(), { minItems: 1, maxItems: 16 })), offset: Type.Optional(Type.Integer({ minimum: 0 })) });

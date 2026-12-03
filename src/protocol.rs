@@ -1424,6 +1424,7 @@ pub enum SearchMode {
     #[default]
     Semantic,
     Keyword,
+    Literal,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -1800,6 +1801,17 @@ mod tests {
             command,
             RuntimeCommand::SearchHistory {
                 mode: SearchMode::Keyword,
+                ..
+            }
+        ));
+        let literal: RuntimeCommand = serde_json::from_str(
+            r#"{"type":"search_history","query":"distinct name","limit":8,"mode":"literal"}"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            literal,
+            RuntimeCommand::SearchHistory {
+                mode: SearchMode::Literal,
                 ..
             }
         ));

@@ -35,7 +35,7 @@ import { HistoryStore, ImportedItemEntry, ImportedThreadEntry, importedSummary, 
 import { REVISION_AMBIGUOUS, REVISION_PENDING, revisionStatus, type RevisionView } from "./history-revisions.js";
 import type { SavedMatch } from "./generated/SavedMatch.js";
 import type { ImportedConversation } from "./generated/ImportedConversation.js";
-import type { SearchRecord, SearchResult } from "./search.js";
+import { searchTerms, type SearchRecord, type SearchResult } from "./search.js";
 import type { SearchMode } from "./generated/SearchMode.js";
 import type { InputMode } from "./generated/InputMode.js";
 import type { AllocationOperation } from "./generated/AllocationOperation.js";
@@ -52,8 +52,8 @@ import { WorkflowCapacity } from "./workflow-capacity.js";
 import type { WorkflowProgress } from "./workflow-progress.js";
 import type { JobProgress } from "./generated/JobProgress.js";
 
-export type HostCall = (command: HostCommand) => Promise<HostResult>;
-export type SearchQuery = (query: string, sourceRefs: string[], limit: number, mode?: SearchMode) => Promise<SearchResult>;
+export type HostCall = (command: HostCommand, signal?: AbortSignal) => Promise<HostResult>;
+export type SearchQuery = (query: string, sourceRefs: string[], limit: number, mode?: SearchMode, signal?: AbortSignal) => Promise<SearchResult>;
 export function sourceReference(source: SourceRef): string { return JSON.stringify([source.provider, source.account, source.thread_id]); }
 type TaskIndex = { tasks: TaskRecord[] };
 type TaskCreate = { id?: string; title: string; outcome: string; sources?: SourceRef[]; model?: ModelSelection; scheduled_run?: JobRunReceipt; execution?: TaskExecution; workflow?: TaskWorkflow };
@@ -662,10 +662,17 @@ export class TaskStore {
     return { task, agent };
   }
 
-  async list(): Promise<TaskRecord[]> {
+  async list(signal?: AbortSignal): Promise<TaskRecord[]> {
+    signal?.throwIfAborted();
     await this.prepare();
     const tasks: TaskRecord[] = [];
-    for await (const task of this.recordsStore.values(this.session)) tasks.push(this.savedTask(task));
+    for await (const task of this.recordsStore.values(this.session)) {
+      // Warm SQLite reads can resolve in microtasks. Give the search deadline
+      // an event-loop turn during a long catalog read.
+      if (signal && tasks.length > 0 && tasks.length % 64 === 0) await setImmediate();
+      signal?.throwIfAborted();
+      tasks.push(this.savedTask(task));
+    }
     return tasks
       .sort((a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id));
   }
@@ -762,10 +769,11 @@ export class TaskStore {
   }
   /** Native SQLite reads can resolve entirely in microtasks. Give pipes and
    * timers a turn before each bounded page, including across short histories. */
-  private async *historyPages(conversation: Conversation, query: Parameters<Conversation["entries"]>[0], limit = 100): AsyncGenerator<readonly EntryRecord[]> {
+  private async *historyPages(conversation: Conversation, query: Parameters<Conversation["entries"]>[0], limit = 100, signal?: AbortSignal): AsyncGenerator<readonly EntryRecord[]> {
     let cursor: Cursor | undefined;
     do {
       await setImmediate();
+      signal?.throwIfAborted();
       const page = await conversation.entries(query, limit, cursor, BACKGROUND_CONTEXT);
       yield page.items;
       cursor = page.next;
@@ -808,13 +816,15 @@ export class TaskStore {
     }
     return originals;
   }
-  private async historyScore(conversationId: string, tokens: readonly string[]): Promise<number> {
+  private async historyScore(conversationId: string, tokens: readonly string[], signal?: AbortSignal): Promise<number> {
+    signal?.throwIfAborted();
     const conversation = await this.conversation(conversationId);
     const matched = new Set<string>();
     const visible = await this.searchVisibility?.(conversationId);
     const revisions = new Map<string, RevisionView>();
-    for await (const entries of this.historyPages(conversation, { order: "descending" })) {
+    for await (const entries of this.historyPages(conversation, { order: "descending" }, 100, signal)) {
       for (const entry of entries) {
+        signal?.throwIfAborted();
         if (visible && !visible(entry)) continue;
         const status = await this.revision(entry, revisions);
         if (status === "superseded" || status === "outside_snapshot") continue;
@@ -826,33 +836,40 @@ export class TaskStore {
     return matched.size;
   }
   async search(query: string, sources: readonly SourceRef[] = [], limit = 8): Promise<TaskRecord[]> {
-    return this.rank(query, sources, limit, true);
+    return this.rank(await this.list(), query, sources, limit, true);
   }
-  private async rank(query: string, sources: readonly SourceRef[], limit: number, originals: boolean): Promise<TaskRecord[]> {
+  private async rank(tasks: readonly TaskRecord[], query: string, sources: readonly SourceRef[], limit: number, originals: boolean, signal?: AbortSignal, mode: SearchMode = "semantic"): Promise<TaskRecord[]> {
     const stop = ["the", "and", "for", "you", "our", "this", "that", "with", "please", "can", "have", "from"];
-    const tokens = (key(query).match(/[\p{L}\p{N}]+/gu) ?? []).filter((token) => token.length > 1 && !stop.includes(token));
+    const tokens = mode === "literal" ? searchTerms(key(query)) : (key(query).match(/[\p{L}\p{N}]+/gu) ?? []).filter((token) => token.length > 1 && !stop.includes(token));
     const scored: { task: TaskRecord; score: number }[] = [];
-    for (const task of await this.list()) {
+    for (const [index, task] of tasks.entries()) {
+      if (signal && index > 0 && index % 64 === 0) await setImmediate();
+      signal?.throwIfAborted();
       const sourceMatch = sources.some((source) =>
         (source.provider === "task_outcomes" && source.account === "local" && source.thread_id === task.id) ||
         task.sources.some((saved) => related(saved, source)));
       const title = key([task.title, task.outcome, ...task.agents.flatMap((agent) => [agent.title, agent.outcome])].join(" "));
       const summary = key([task.summary, ...task.agents.map((agent) => agent.summary)].join(" "));
+      if (mode === "literal" && !sourceMatch) {
+        const words = new Set(searchTerms(title + " " + summary));
+        if (tokens.length === 0 || !tokens.every(token => words.has(token))) continue;
+      }
       let score = sourceMatch ? 1000 : 0;
       for (const token of tokens) score += title.includes(token) ? 4 : summary.includes(token) ? 2 : 0;
       if (originals && !this.isBackgroundTask(task) && !sourceMatch && tokens.length > 0) {
-        score += await this.historyScore(task.conversation_id, tokens);
-        for (const agent of task.agents) score += await this.historyScore(agent.conversation_id, tokens);
+        score += await this.historyScore(task.conversation_id, tokens, signal);
+        for (const agent of task.agents) score += await this.historyScore(agent.conversation_id, tokens, signal);
       }
       if (sourceMatch || (tokens.length === 0 && sources.length === 0) || (tokens.length > 0 && score > 0)) scored.push({ task, score });
     }
     return scored.sort((a, b) => b.score - a.score || b.task.updated_at - a.task.updated_at)
       .slice(0, Math.min(20, Math.max(1, limit))).map((item) => item.task);
   }
-  async find(query: string, sources: readonly SourceRef[] = [], limit = 8, search?: SearchQuery, mode: SearchMode = "semantic"): Promise<{ matches: SavedMatch[]; gaps: string[] }> {
+  async find(query: string, sources: readonly SourceRef[] = [], limit = 8, search?: SearchQuery, mode: SearchMode = "semantic", signal?: AbortSignal): Promise<{ matches: SavedMatch[]; gaps: string[] }> {
+    signal?.throwIfAborted();
     const indexed = search === undefined ? { candidates: [], gaps: this.histories === undefined ? [] : ["Semantic history search is unavailable"] }
-      : await search(query, sources.map(sourceReference), limit, mode);
-    const tasks = await this.list(); const matches = new Map<string, SavedMatch>(); const exact = new Set<string>();
+      : await search(query, sources.map(sourceReference), limit, mode, signal);
+    const tasks = await this.list(signal); const matches = new Map<string, SavedMatch>(); const exact = new Set<string>();
     const refs = new Set([...sources.map(sourceReference), query.trim()]);
     // Fuse the independent rankings so current task metadata stays discoverable
     // while a large history import has not yet indexed those conversations.
@@ -861,6 +878,7 @@ export class TaskStore {
       saved.score += 1 / (60 + rank + 1); matches.set(saved.conversation_id, saved);
     };
     for (const [rank, candidate] of indexed.candidates.entries()) {
+      signal?.throwIfAborted();
       const task = tasks.find((task) => task.conversation_id === candidate.conversation_id || task.agents.some((agent) => agent.conversation_id === candidate.conversation_id));
       const imported = await this.histories?.byConversation(candidate.conversation_id) ?? null;
       if (imported && candidate.title) imported.thread.title = candidate.title;
@@ -876,12 +894,16 @@ export class TaskStore {
         exact.add(candidate.conversation_id);
       }
     }
-    for (const [rank, task] of (await this.rank(query, sources, limit, search === undefined)).entries()) add({
+    // A missing native search connection leaves current task metadata available.
+    // Only a legacy store owns full-history lookup through local task transcripts.
+    const scanOriginals = mode !== "literal" && search === undefined && this.histories === undefined;
+    for (const [rank, task] of (await this.rank(tasks, query, sources, limit, scanOriginals, signal, mode)).entries()) add({
       conversation_id: task.conversation_id, title: task.title, excerpt: task.summary || task.outcome, entry_ids: [], score: 1, task_id: task.id, imported: null,
     }, rank);
     for (const task of tasks) if (sources.some((source) =>
       (source.provider === "task_outcomes" && source.account === "local" && source.thread_id === task.id) ||
       task.sources.some((saved) => related(saved, source)))) exact.add(task.conversation_id);
+    signal?.throwIfAborted();
     return { matches: [...matches.values()].sort((left, right) => Number(exact.has(right.conversation_id)) - Number(exact.has(left.conversation_id)) || right.score - left.score)
       .slice(0, Math.min(20, Math.max(1, limit))), gaps: indexed.gaps };
   }

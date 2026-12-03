@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { awaitWithContext, BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import { chmodSync, mkdirSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { Worker } from "node:worker_threads";
@@ -82,7 +83,7 @@ function validate(batch: EmbeddingBatch, count: number): void {
 }
 
 export type PublishedSearch = { query: string; vector: Uint8Array | null; space: EmbeddingSpace | null;
-  source_refs: string[]; limit: number; mode: SearchMode; gaps: string[] };
+  source_refs: string[]; limit: number; mode: SearchMode; gaps: string[]; cancellation?: Int32Array };
 export type SearchWork<Input> = { id: number; input: Input };
 export type SearchReply<Result> = { id: number; type: "result"; result: Result } | { id: number; type: "failed"; message: string };
 export type SearchReadRequest = SearchWork<PublishedSearch>;
@@ -413,25 +414,28 @@ export class SearchIndex {
     await this.mutate(async () => { await this.publish({ type: "reset" }); this.space = undefined; });
     await this.reconcile(inventory, records, embed);
   }
-  async search(query: string, embed: Embed | undefined, source_refs: string[] = [], limit = 8, mode: SearchMode = "semantic"): Promise<SearchResult> {
+  async search(query: string, embed: Embed | undefined, source_refs: string[] = [], limit = 8, mode: SearchMode = "semantic", signal?: AbortSignal): Promise<SearchResult> {
+    signal?.throwIfAborted();
     if (!Number.isSafeInteger(limit) || limit < 1 || limit > 50) throw new Error("Search limit must be 1 to 50");
     if (this.closed) throw new Error("Search index is closed");
     if (this.needsScopeCheck()) return { candidates: [], gaps: ["Verifying the Codex-only search index"] };
     let vector: Uint8Array | null = null, selected: EmbeddingSpace | null = null;
     const gaps: string[] = [];
-    if (query.trim().length > 0 && embed !== undefined) {
+    if (mode !== "literal" && query.trim().length > 0 && embed !== undefined) {
       try {
         // Query embedding retains its caller's host ownership and cancellation.
-        const batch = await embed([query], "query"); validate(batch, 1);
+        const batch = await embed([query], "query"); signal?.throwIfAborted(); validate(batch, 1);
         if (this.closed) throw new Error("Search index is closed");
         await this.setSpace(batch.space); selected = batch.space;
         vector = new Uint8Array(new Float32Array(batch.vectors[0]!).buffer);
       } catch (error) {
+        signal?.throwIfAborted();
         if (this.closed) throw new Error("Search index is closed");
         gaps.push(error instanceof Error ? error.message : "Semantic retrieval is unavailable");
       }
     }
     if (this.closed) throw new Error("Search index is closed");
+    signal?.throwIfAborted();
     const input: PublishedSearch = { query, vector, space: selected, source_refs, limit, mode, gaps };
     if (this.source === undefined) return readPublished(this.db, input);
     // Automatic keyword context cannot queue behind whole-corpus vector scans.
@@ -442,13 +446,27 @@ export class SearchIndex {
       reader = new IndexWorker("./search-worker.js", this.source, "Published history reader");
       this.readers.set(lane, reader);
     }
-    return reader.request(input);
+    if (!signal) return reader.request(input);
+    // The reader can be in SQLite when another lookup expires. Skip canceled
+    // requests at dequeue and between SQL statements without disturbing peers.
+    const cancellation = new Int32Array(new SharedArrayBuffer(Int32Array.BYTES_PER_ELEMENT));
+    const cancel = () => Atomics.store(cancellation, 0, 1);
+    signal.addEventListener("abort", cancel, { once: true });
+    try {
+      return await awaitWithContext(reader.request({ ...input, cancellation }), withAbortSignal(signal, BACKGROUND_CONTEXT));
+    } finally { signal.removeEventListener("abort", cancel); }
   }
 }
 
+export function searchTerms(text: string): string[] { return text.match(/[\p{L}\p{N}_]+/gu) ?? []; }
+
 /** Shared by private in-memory indexes and the file-backed read-only worker. */
 export function readPublished(db: DatabaseSync, input: PublishedSearch): SearchResult {
-  const { query, source_refs, limit, mode } = input;
+  const { query, source_refs, limit, mode, cancellation } = input;
+  const check = () => {
+    if (cancellation && Atomics.load(cancellation, 0)) throw new Error("History lookup was canceled");
+  };
+  check();
   db.exec("BEGIN");
   try {
     if (db.prepare("SELECT 1 FROM metadata WHERE key='codex_scope_pending'").get()) return { candidates: [], gaps: ["Verifying the Codex-only search index"] };
@@ -473,6 +491,7 @@ export function readPublished(db: DatabaseSync, input: PublishedSearch): SearchR
     } catch (error) { gaps.push(error instanceof Error ? error.message : "Semantic retrieval is unavailable"); }
     // One snapshot owns ranks, coverage, and rowids through hydration, including
     // while the writable owner publishes a replacement on another thread.
+    check();
     const exact = [...new Set([...source_refs, query.trim()])].filter((ref) => ref.length > 0 && ref.length <= 2048).slice(0, 64);
     if (exact.length > 0) {
       const parameters = exact.map(() => "?").join(",");
@@ -484,9 +503,12 @@ export function readPublished(db: DatabaseSync, input: PublishedSearch): SearchR
         : `SELECT DISTINCT id FROM (${current}) LIMIT ?`).all(...exact, ...(legacy ? exact : []), take).map((row) => number(row, "id"));
       for (const id of matches) exactIds.add(id);
     }
-    const tokens = query.match(/[\p{L}\p{N}_]+/gu)?.slice(0, 32) ?? [];
+    check();
+    const terms = searchTerms(query);
+    const tokens = mode === "literal" ? terms : terms.slice(0, 32);
     if (tokens.length > 0) lexical = db.prepare("SELECT rowid AS id,rank AS value FROM chunks_fts WHERE chunks_fts MATCH ? ORDER BY rank LIMIT ?")
-      .all(tokens.map((token) => `"${token.replaceAll('"', '""')}"`).join(" OR "), take).map((row) => ({ id: number(row, "id"), value: number(row, "value") }));
+      .all(tokens.map((token) => `"${token.replaceAll('"', '""')}"`).join(mode === "literal" ? " AND " : " OR "), take).map((row) => ({ id: number(row, "id"), value: number(row, "value") }));
+    check();
     const scores = new Map<number, number>();
     const rank = (ids: number[], tier: 1 | 2 | 3) => ids.forEach((id, index) => scores.set(id, tier + 1 / (60 + index + 1)));
     // Incidental word overlap must not displace a semantic match. The other
