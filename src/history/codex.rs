@@ -3663,10 +3663,11 @@ const embed=async command=>{
 };
 async function open(){
  const models=createModels();
- const session=await Harness.open(await SqliteStorage.open(await openNodeSqliteDatabase(join(evidence.directory,'session.sqlite'))),
+ const storage=await SqliteStorage.open(await openNodeSqliteDatabase(join(evidence.directory,'session.sqlite')));
+ const session=await Harness.open(storage,
   {models,registry:createRegistry(),identity:{attribution:null}},BACKGROUND_CONTEXT);
  const store=new HistoryStore(session),tasks=new TaskStore(session,new ConversationModels(models));tasks.useHistory(store);
- const retrieval=new Retrieval(session,store,tasks,join(evidence.directory,'search.sqlite'));
+ const retrieval=new Retrieval(session,store,tasks,join(evidence.directory,'search.sqlite'),storage);
  return {session,store,retrieval,importer:new CodexImporter(session,store,join(evidence.directory,'assets'))};
 }
 let app=await open(),reads=0;
