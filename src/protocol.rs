@@ -414,9 +414,22 @@ pub struct RuntimeRequest {
     pub command: RuntimeCommand,
 }
 
+/// The complete native turns verified as private before this chat was deleted.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct RetiredPrivateChat {
+    pub task_id: TaskId,
+    pub host_id: String,
+    pub thread_id: String,
+    pub turn_ids: Vec<String>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum RuntimeCommand {
+    RetirePrivateCodexChats {
+        chats: Vec<RetiredPrivateChat>,
+    },
     ReconcileLegacyWorker {
         task_id: TaskId,
     },

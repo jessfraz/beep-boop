@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import type { Cursor, EntryRecord, Storage } from "@earendil-works/pi-durable";
-import { Owners, Targets, Turns, marker } from "./codex-work.js";
+import { Owners, Targets, Turns, marker, turnKeyParts } from "./codex-work.js";
 import { type HistoryStore, ImportedItemEntry, ImportedThreadEntry } from "./history.js";
 import type { SearchIndex } from "./search.js";
 import { scheduledTaskId } from "./scheduled.js";
@@ -11,14 +11,6 @@ type Receipt = { marker: string; turn: string | null };
 type Visibility = { entry: (entry: EntryRecord) => boolean; title: (title: string) => boolean };
 type Rule = { receipts: Receipt[]; version: string; visibility?: Promise<Visibility> };
 const inbox = scheduledTaskId("beep-boop:codex-inbox");
-
-function keyParts(key: string): [string, string] {
-  const parts: unknown = JSON.parse(key);
-  if (!Array.isArray(parts) || parts.length !== 2 || typeof parts[0] !== "string" || typeof parts[1] !== "string") {
-    throw new Error("Invalid native turn receipt key");
-  }
-  return [parts[0], parts[1]];
-}
 
 /** Native turn IDs and submission markers are scoped to the chat that received the
  * work. The import ledger folds copies from other machines into that same chat. */
@@ -51,11 +43,11 @@ export class PrivateHistory {
       const page = await this.storage.scanDocuments({ scope: { kind: "session" }, kind: Turns.definition.kind, at: "current" }, 128, cursor, BACKGROUND_CONTEXT);
       for (const document of page.items) {
         if (!document.key) throw new Error("A native turn receipt is missing its key");
-        const [id, inputId] = keyParts(document.key);
+        const [id, inputId] = turnKeyParts(document.key);
         if (id === inbox) continue;
-        const turn = (await session.snapshot(Turns, document.key, BACKGROUND_CONTEXT))?.turn;
+        const receipt = await session.snapshot(Turns, document.key, BACKGROUND_CONTEXT), turn = receipt?.turn;
         if (!turn || (turn.status !== "reserved" && turn.turn_id === null)) continue;
-        const target = (await session.snapshot(Targets, id, BACKGROUND_CONTEXT))?.target;
+        const target = receipt.retired_target ?? (await session.snapshot(Targets, id, BACKGROUND_CONTEXT))?.target;
         if (!target?.thread_id) continue;
         const owner = await session.snapshot(Owners, JSON.stringify([target.host_id, target.thread_id]), BACKGROUND_CONTEXT);
         if (owner?.task_id !== id || !await this.tasks.privateNativeInput(await this.tasks.get(id), inputId)) continue;

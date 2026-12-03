@@ -14,11 +14,11 @@ type Response = Extract<HostResult, { type: "codex" }>["response"];
 type Target = { host_id: string; cwd: string; thread_id: string | null; unused?: boolean };
 export const Targets = defineDocFamily<{ target: Target | null }, null>({ kind: "agent.codex.target", scope: "session", family: true, version: 1,
   initial: () => ({ target: null }), checkpointWhen: () => true });
-export const Owners = defineDocFamily<{ task_id: string | null }, null>({ kind: "agent.codex.owner", scope: "session", family: true, version: 1,
+export const Owners = defineDocFamily<{ task_id: string | null; retired?: string }, null>({ kind: "agent.codex.owner", scope: "session", family: true, version: 1,
   initial: () => ({ task_id: null }), checkpointWhen: () => true });
 type Turn = { status: "reserved" } | { status: "running"; turn_id: string; waiting_for_owner?: true } |
   { status: "completed" | "failed" | "interrupted"; turn_id: string | null; summary: string };
-export const Turns = defineDocFamily<{ turn: Turn | null }, null>({ kind: "agent.codex.turn", scope: "session", family: true, version: 1,
+export const Turns = defineDocFamily<{ turn: Turn | null; retired_target?: { host_id: string; thread_id: string } }, null>({ kind: "agent.codex.turn", scope: "session", family: true, version: 1,
   initial: () => ({ turn: null }), checkpointWhen: () => true });
 const Result = defineEntry<{ host_id: string; thread_id: string; turn_id: string | null; input_id: string; status: string; summary: string }>("agent.codex.result");
 export type CodexTransport = {
@@ -28,6 +28,14 @@ export type CodexTransport = {
   discover?(source: { keys: string[]; work_url?: string }, signal: AbortSignal): Promise<{ host_id: string; thread_id: string } | undefined>;
   sourceContext(keys: readonly string[]): Promise<string>;
 };
+
+export function turnKeyParts(key: string): [string, string] {
+  const parts: unknown = JSON.parse(key);
+  if (!Array.isArray(parts) || parts.length !== 2 || typeof parts[0] !== "string" || typeof parts[1] !== "string") {
+    throw new Error("Invalid native turn receipt key");
+  }
+  return [parts[0], parts[1]];
+}
 
 class BeforeDispatch extends Error {}
 export function marker(key: string): string { return createHash("sha256").update(key).digest("hex"); }
@@ -69,6 +77,7 @@ export class CodexWork {
   async bindIn(tx: Tx, id: string, target: Target): Promise<void> {
     if (target.thread_id === null) throw new TaskError("A native thread ID is required");
     const current = await tx.doc(Targets, id, null), owner = await tx.doc(Owners, JSON.stringify([target.host_id, target.thread_id]), null);
+    if (owner.retired) throw new TaskError("This private Codex chat was retired");
     if (owner.task_id !== null && owner.task_id !== id) throw new TaskError("Another task already owns that native chat");
     if (current.target !== null && (current.target.host_id !== target.host_id ||
         current.target.thread_id !== null && current.target.thread_id !== target.thread_id)) throw new TaskError("The task already has a different native chat");

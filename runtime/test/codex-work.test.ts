@@ -7,6 +7,9 @@ import { test } from "node:test";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, defineDocFamily, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { retirePrivateChats } from "../src/retired-codex.js";
+import { HistoryStore } from "../src/history.js";
+import { Turns } from "../src/codex-work.js";
 import { CodexInbox } from "../src/codex-inbox.js";
 import { LastTaskNotice, publishMainNotice } from "../src/tasks.js";
 import { UserNoticeEntry } from "../src/transcript.js";
@@ -167,6 +170,64 @@ test("recovery recreates an unconfirmed empty chat on the original machine and p
     await app.tasks.enqueueNative(explicit.id, { content: "Check this", id: "external-input" });
     await assert.rejects(app.tasks.runBackground(explicit.id), /could not find/);
     assert.equal(creates, 3); assert.equal((await app.tasks.get(explicit.id)).pending.length, 1);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("verified retirement lets a resolved source task reopen in a new chat and survives a repeated manifest", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-retired-"));
+  let app = await openScheduled(directory), created = 0;
+  const starts: string[] = [];
+  const transport: CodexTransport = {
+    available: () => true, target: async () => ({ host_id: "machine", thread_id: null, cwd: "/project" }), sourceContext: async () => "",
+    async call(_host, request) {
+      switch (request.type) {
+        case "create_thread": return { type: "codex", response: { type: "thread", thread_id: ++created === 1 ? "old" : "new" } };
+        case "start_turn": starts.push(request.thread_id); return { type: "codex", response: { type: "accepted", turn_id: "turn-" + request.thread_id } };
+        case "turn_state": return { type: "codex", response: { type: "completed", text: '{"summary":"Verified","state":{"state":"resolved","evidence":"Checked the source"}}' } };
+        default: assert.fail("unexpected native work");
+      }
+    },
+  };
+  try {
+    const task = await app.tasks.create({ title: "Review source", outcome: "Find the answer", execution: "coordinator" });
+    const admit = (id: string, surface_reason?: string) => app.session.commit(tx => app.tasks.enqueueReviewIn(tx, {
+      task_id: task.id, input_id: "source-review:" + id, content: id, sender_conversation_id: task.conversation_id,
+      work_class: "cron", ...(surface_reason ? { surface_reason } : {}) }), BACKGROUND_CONTEXT);
+    app.tasks.useCodex(transport);
+    await admit("old"); await app.tasks.codex!.run(task.id); // Before the Pi cutover this was a native private turn.
+    assert.equal((await app.tasks.get(task.id)).state.state, "resolved");
+    const receipt = { task_id: task.id, host_id: "machine", thread_id: "old", turn_ids: ["turn-old"] };
+    const inventory = async () => ({ threads: [], next_cursor: null });
+    const retire = (rows = [receipt], list: Parameters<typeof retirePrivateChats>[4] = inventory) =>
+      retirePrivateChats(app.tasks, app.storage, new HistoryStore(app.session), rows, list);
+    await assert.rejects(retire([{ ...receipt, host_id: "other" }]), /another task or host/);
+    await assert.rejects(retire([{ ...receipt, turn_ids: ["foreign-turn"] }]), /unverified native turn/);
+    await assert.rejects(retire([receipt], async (_host, archived) => ({
+      threads: archived ? [{ id: "old", title: "Archive", cwd: "/" }] : [], next_cursor: null })), /remains in its native catalog/);
+    const privateKey = JSON.stringify([task.id, "source-review:old"]);
+    const original = (await app.session.snapshot(Turns, privateKey, BACKGROUND_CONTEXT))?.turn;
+    assert.ok(original?.status === "completed");
+    await app.session.commit(async tx => { (await tx.doc(Turns, privateKey, null)).turn = { status: "reserved" }; }, BACKGROUND_CONTEXT);
+    await assert.rejects(retire(), /uncertain/);
+    await app.session.commit(async tx => { (await tx.doc(Turns, privateKey, null)).turn = original; }, BACKGROUND_CONTEXT);
+    await assert.rejects(retire([receipt], async (_host, archived) => {
+      if (!archived) await admit("pending", "A decision is needed");
+      return inventory();
+    }), /task is active/);
+    assert.equal((await app.tasks.get(task.id)).pending.length, 1);
+    assert.equal(await app.tasks.interruptBackground(task.conversation_id), true);
+    await retire();
+    assert.deepEqual((await app.tasks.get(task.id)).sources, []);
+    const saved = await app.session.snapshot(Turns, privateKey, BACKGROUND_CONTEXT);
+    assert.deepEqual(saved?.retired_target, { host_id: "machine", thread_id: "old" });
+    await app.close(); app = await openScheduled(directory); app.tasks.useCodex(transport);
+    await assert.rejects(app.tasks.codex!.bind(task.id, "machine", "old"), /was retired/);
+    await admit("new", "The user needs to decide"); await app.tasks.runBackground(task.id);
+    await retire([receipt], async () => assert.fail("A completed retirement is already durable"));
+    await assert.rejects(retire([{ ...receipt, turn_ids: ["changed"] }]), /Conflicting/);
+    await assert.rejects(retire([{ ...receipt, thread_id: "new", turn_ids: ["turn-new"] }]), /personal/);
+    assert.deepEqual(starts, ["old", "new"]);
+    assert.deepEqual((await app.tasks.get(task.id)).sources, [{ provider: "codex", account: "machine", thread_id: "new" }]);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 

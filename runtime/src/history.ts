@@ -480,6 +480,13 @@ export class HistoryStore {
     const state = await this.session.snapshot(Threads, identity(threadId), BACKGROUND_CONTEXT);
     return state?.native_id != null && state.record ? this.inventoryOwner(state) : undefined;
   }
+  async canRetirePrivateIn(tx: Tx, storage: Pick<Storage, "findDocument">, threadId: string, watermark: string | undefined): Promise<boolean> {
+    const key = identity(threadId);
+    // A never-imported chat has no ledger. Keep this comparison read-only for that case.
+    if (watermark === undefined && !await storage.findDocument({ scope: { kind: "session" }, kind: Threads.definition.kind, key }, "current", BACKGROUND_CONTEXT)) return true;
+    const thread = await tx.doc(Threads, key, null);
+    return thread.record?.adopted_task_id == null && thread.watermark?.toString() === watermark;
+  }
   async *inventory(): AsyncIterable<{ conversation_id: string; thread_id: string; watermark: string }> {
     let cursor: Cursor | undefined;
     do {

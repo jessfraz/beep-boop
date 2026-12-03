@@ -338,6 +338,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
                 | RuntimeCommand::ListNotices { .. }
                 | RuntimeCommand::CodexThreads { .. }
                 | RuntimeCommand::BindCodexThread { .. }
+                | RuntimeCommand::RetirePrivateCodexChats { .. }
                 | RuntimeCommand::Environment { .. }
                 | RuntimeCommand::SyncJobs { .. }
                 | RuntimeCommand::JobStatus

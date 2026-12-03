@@ -2153,8 +2153,55 @@
         }
       ]
     },
+    "RetiredPrivateChat": {
+      "description": "The complete native turns verified as private before this chat was deleted.",
+      "type": "object",
+      "properties": {
+        "host_id": {
+          "type": "string"
+        },
+        "task_id": {
+          "$ref": "#/$defs/TaskId"
+        },
+        "thread_id": {
+          "type": "string"
+        },
+        "turn_ids": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "task_id",
+        "host_id",
+        "thread_id",
+        "turn_ids"
+      ]
+    },
     "RuntimeCommand": {
       "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "chats": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/RetiredPrivateChat"
+              }
+            },
+            "type": {
+              "type": "string",
+              "const": "retire_private_codex_chats"
+            }
+          },
+          "required": [
+            "type",
+            "chats"
+          ]
+        },
         {
           "type": "object",
           "properties": {

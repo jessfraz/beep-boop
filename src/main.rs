@@ -159,6 +159,10 @@ enum Action {
 
 #[derive(Subcommand)]
 enum TasksAction {
+    /// Release verified deleted private chats from their tasks using an audited JSON manifest.
+    RetirePrivateCodex {
+        manifest: PathBuf,
+    },
     /// Release a departed Rex worker after verifying its queued source work was never placed.
     ReconcileLegacy {
         task_id: TaskId,
@@ -639,6 +643,15 @@ async fn main() -> Result<()> {
             },
         },
         Action::Tasks { command } => match command {
+            TasksAction::RetirePrivateCodex { manifest } => {
+                RuntimeCommand::RetirePrivateCodexChats {
+                    chats: serde_json::from_reader(
+                        std::fs::File::open(&manifest)
+                            .context("Open the private chat retirement manifest")?,
+                    )
+                    .context("Read the private chat retirement manifest")?,
+                }
+            }
             TasksAction::Stop { task_id } => RuntimeCommand::StopTask { task_id },
             TasksAction::ReconcileLegacy { task_id } => {
                 RuntimeCommand::ReconcileLegacyWorker { task_id }
@@ -1149,7 +1162,7 @@ async fn request(
             match decode_coordinator_event(&frame)? {
                 RuntimeEventKind::Done => {
                     ensure!(
-                        received || matches!(command, RuntimeCommand::BindCodexThread { .. } | RuntimeCommand::StopTask { .. }),
+                        received || matches!(command, RuntimeCommand::BindCodexThread { .. } | RuntimeCommand::StopTask { .. } | RuntimeCommand::RetirePrivateCodexChats { .. }),
                         "Coordinator completed without a result"
                     );
                     return Ok(());

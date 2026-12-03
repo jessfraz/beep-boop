@@ -113,3 +113,16 @@ in that chat. The source workflow defines which actions have been authorized.
 attaches an existing native chat to a task. Source issues and incomplete
 coverage are available in `beep-boop sources --diagnostics`. Scheduled run
 receipts are available through `beep-boop jobs get JOB_ID`.
+
+
+After confirming permanent deletion of private background chats, run
+`beep-boop tasks retire-private-codex MANIFEST.json`. Supply a JSON array with
+`task_id`, `host_id`, `thread_id` and the complete `turn_ids` for each chat.
+The manifest comes from a pre-deletion audit of native turns and input:
+every turn must be Beep Boop work, with no human messages or steering.
+
+The coordinator checks both native catalogs on each named host, saved private
+admissions and available imported user messages. It releases each idle binding
+in one transaction and retains the original chat identity on its private turn
+receipts. The same manifest can be retried after interruption. When new source
+work needs the user, the task can then find or create its next Codex chat.

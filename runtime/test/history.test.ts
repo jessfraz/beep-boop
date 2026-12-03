@@ -7,6 +7,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { DatabaseSync } from "node:sqlite";
 import { scheduledTaskId } from "../src/scheduled.js";
+import { Owners } from "../src/codex-work.js";
+import { retirePrivateChats } from "../src/retired-codex.js";
 import { Retrieval } from "../src/retrieval.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { openNodeSqliteDatabase } from "@earendil-works/chord/sqlite/node";
@@ -584,6 +586,56 @@ const privateTestHost: HostCall = async command => {
   if (command.type !== "embed") throw new Error("Unexpected command");
   return { type: "embeddings", batch: await privateTestEmbed(command.texts, command.purpose) };
 };
+
+test("retired private turns stay on their original chat after a new chat takes over the same task", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "retired-native-history-")), app = await open(directory);
+  const retrieval = new Retrieval(app.session, app.imported, app.tasks, join(directory, "search.sqlite"), app.storage);
+  try {
+    const task = await app.tasks.create({ title: "Check a source", outcome: "Resolve the finding" });
+    const input = "source-review:retired", host_id = "host-one";
+    const receipts = defineDocFamily<{ turn: { status: "completed"; turn_id: string; summary: string } | null;
+      retired_target?: { host_id: string; thread_id: string } }, null>({ kind: "agent.codex.turn", scope: "session", family: true,
+      version: 1, initial: () => ({ turn: null }), checkpointWhen: () => true });
+    await app.session.commit(async tx => {
+      await app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: input, content: "Routine review",
+        sender_conversation_id: task.conversation_id, work_class: "cron" });
+      const receipt = await tx.doc(receipts, JSON.stringify([task.id, input]), null);
+      receipt.turn = { status: "completed", turn_id: "turn-one", summary: "Reviewed" };
+      receipt.retired_target = { host_id, thread_id: "retired" };
+      (await tx.doc(Owners, JSON.stringify([host_id, "retired"]), null)).task_id = task.id;
+    }, BACKGROUND_CONTEXT);
+    app.tasks.useCodex({ available: () => true, target: async () => assert.fail(), sourceContext: async () => "", call: async () => assert.fail() });
+    await app.tasks.codex!.bind(task.id, host_id, "replacement");
+    for (const [id, word] of [["retired", "privatecitrine"], ["replacement", "personalquartz"]] as const) {
+      await app.imported.import(batch([item("item1", word)], { thread: { ...batch([]).thread, id, title: word } }));
+    }
+    await retrieval.sync(privateTestHost, true);
+    assert.equal((await retrieval.snapshot("privatecitrine", [], 8)).candidates.length, 0, "the retired chat must stay private");
+    assert.equal((await retrieval.snapshot("personalquartz", [], 8)).candidates.length, 1, "the replacement chat must stay searchable");
+  } finally { await retrieval.close(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("private retirement preserves a chat containing a human steering message", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "steered-native-retirement-")), app = await open(directory);
+  try {
+    const task = await app.tasks.create({ title: "Check source", outcome: "Review the update" });
+    const native = batch([item("item1", "Routine check"), item("item2", "Please do this too")]);
+    app.tasks.useCodex({ available: () => true, target: async () => assert.fail(), sourceContext: async () => "",
+      async call(_host, request) {
+        if (request.type === "start_turn") return { type: "codex", response: { type: "accepted", turn_id: "turn-one" } };
+        if (request.type === "turn_state") return { type: "codex", response: { type: "completed", text: "Checked" } };
+        return assert.fail("unexpected dispatch");
+      } });
+    await app.tasks.codex!.bind(task.id, native.host_id, native.thread.id);
+    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: task.id, input_id: "source-review:private",
+      content: "Routine check", sender_conversation_id: task.conversation_id, work_class: "cron" }), BACKGROUND_CONTEXT);
+    await app.tasks.codex!.run(task.id);
+    await app.imported.import(native);
+    const manifest = [{ task_id: task.id, host_id: native.host_id, thread_id: native.thread.id, turn_ids: ["turn-one"] }];
+    await assert.rejects(retirePrivateChats(app.tasks, app.storage, app.imported, manifest, async () => ({ threads: [], next_cursor: null })), /additional user input/);
+    assert.deepEqual((await app.tasks.get(task.id)).sources, [{ provider: "codex", account: native.host_id, thread_id: native.thread.id }]);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
 
 test("private native reviews leave published search and remain private after reimport, while personal turns and titles survive", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-private-history-"));
