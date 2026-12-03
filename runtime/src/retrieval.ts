@@ -3,7 +3,6 @@ import type { HostCall, TaskStore } from "./tasks.js";
 import { isHistoryEntry, type HistoryStore } from "./history.js";
 import { SearchIndex, SearchScopeChanged, type Embed, type SearchResult } from "./search.js";
 import { PrivateHistory } from "./private-history.js";
-import { Owners, Targets, Turns } from "./codex-work.js";
 import type { SearchMode } from "./generated/SearchMode.js";
 
 /** Commit notifications enqueue work; indexing never reenters the Pi commit. */
@@ -22,7 +21,7 @@ export class Retrieval {
     this.privateHistory = new PrivateHistory(storage, tasks, histories);
     tasks.useHistory(histories, async id => (await this.privateHistory.projection(id)).visible);
     const observation = session.observeCommits({ advance: (publication) => {
-      if (publication.changes.some(change => change.type === "document" && [Turns.definition.kind, Targets.definition.kind, Owners.definition.kind].includes(change.record.kind))) this.privateHistory.invalidate();
+      this.privateHistory.observeReceipts(publication);
       for (const change of publication.changes) if (change.type === "entry" && (isHistoryEntry(change.value) || change.value.kind === "agent.source_links")) {
         this.privateHistory.imported(change.value);
         this.dirty.set(change.value.conversationId.toString(), change.value.id.toString());
