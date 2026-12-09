@@ -81,11 +81,11 @@ export class PiWork {
         if (previous) {
           // The original durable request is still queued. Pi's continue places
           // that same request and preserves its submission id and content.
-          await conversation.submit(tx, { type: "continue", requestId: "resume-background-input:" + previous.id });
+          await conversation.admit(tx, { type: "continue", requestId: "resume-background-input:" + previous.id });
           owned.receipt = { submission: previous.id };
           return previous.id;
         }
-        const id = await conversation.submit(tx, { type: "input", content: expected,
+        const id = await conversation.admit(tx, { type: "input", content: expected,
           entry: { kind: "agent.input", data: { text: input.content, ...(input.sender ? { sender: input.sender } : {}),
             ...(job ? { notice_origin: { job_id: job.id, title: job.title } } : {}) } },
           requestId: input.id, whenBusy: "followUp" });

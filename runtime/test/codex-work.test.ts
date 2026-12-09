@@ -410,7 +410,7 @@ test("an inbox-only retry leaves an older pending Pi projection for its original
     const pending = defineDocFamily<{ pending: { requestId: string; text: string[]; at: number } | null }, null>({
       kind: "agent.notice.projection", scope: "session", family: true, version: 1, initial: () => ({ pending: null }), checkpointWhen: () => true });
     await root.commit(async tx => {
-      await root.submit(tx, { type: "write", requestId, entry: { kind: UserNoticeEntry.kind, data: {
+      await root.admit(tx, { type: "write", requestId, entry: { kind: UserNoticeEntry.kind, data: {
         task_id: owner.id, source_conversation_id: owner.conversation_id, source_entry_id: entry.id.toString(), text } } });
       (await tx.doc(pending, requestId, null)).pending = { requestId: "legacy-context", text: [text], at: 1 };
     }, BACKGROUND_CONTEXT);
