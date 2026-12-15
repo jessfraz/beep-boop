@@ -5,7 +5,7 @@ import { dirname, join } from "node:path";
 const require = createRequire(import.meta.url);
 const packagePath = require.resolve("playwright-core/package.json");
 const metadata = JSON.parse(await readFile(packagePath, "utf8"));
-if (metadata.version !== "1.65.1") {
+if (metadata.version !== "1.66.0") {
   throw new Error("Review the native CDP initialization patch for this Playwright version");
 }
 
@@ -20,8 +20,8 @@ const patches = [
     patched: "\n        try {\n          if (options.noDefaults)\n            await browser._defaultContext.exposePlaywrightBindingIfNeeded();\n          await Promise.all([\n            session.send(\"Target.setAutoAttach\", { autoAttach: true, waitForDebuggerOnStart: true, flatten: true })",
   },
   {
-    original: "\n          await browser._waitForAllPagesToBeInitialized();\n",
-    patched: "\n          if (!options.noDefaults)\n            await browser._waitForAllPagesToBeInitialized();\n",
+    original: "\n          await browser._waitForAllPagesToBeInitialized(options.maxPageAttachTime);\n",
+    patched: "\n          if (!options.noDefaults)\n            await browser._waitForAllPagesToBeInitialized(options.maxPageAttachTime);\n",
   },
   {
     // CDP broadcasts binding calls to every subscribed client. An external
