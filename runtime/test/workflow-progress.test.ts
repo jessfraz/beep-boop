@@ -7,6 +7,7 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { defineDocFamily, defineTask, type TaskId } from "@earendil-works/pi-durable";
 import { CodexInbox } from "../src/codex-inbox.js";
+import { AuthError } from "../src/auth.js";
 import { marker, Turns } from "../src/codex-work.js";
 import { scheduledTaskId } from "../src/scheduled.js";
 import type { ScheduledJob } from "../src/generated/ScheduledJob.js";
@@ -154,6 +155,35 @@ test("an admitted workflow without a native input reports a dispatch blocker", a
     assert.deepEqual(await notices(app), []);
     assert.deepEqual((await app.tasks.get(task.id)).pending, []);
     assert.equal(app.native.starts.length, 0);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("an expired plan reports the sign-in blocker and resumes only its admitted input once", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-progress-login-")), clock = new FakeClock(), app = await open(directory, clock);
+  try {
+    const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob;
+    const task = await work(app, job, "needs-login");
+    const input = (await app.tasks.get(task.id)).pending[0];
+    assert.ok(input);
+    app.native.beforePrepare = async () => { throw new AuthError("needs_sign_in", "private provider detail"); };
+    await assert.rejects(app.tasks.runBackground(task.id), AuthError);
+    await app.progress.start(); clock.advance(120_001);
+    await pump(async () => (await app.progress.status(job.id)).status === "overdue" && !app.tasks.isRunning(task.id));
+    const blocker = (await app.progress.status(job.id)).blocker ?? "";
+    assert.match(blocker, /beep-boop login/);
+    assert.doesNotMatch(blocker, /private provider detail/);
+    assert.equal(app.native.starts.length, 0);
+    const other = await work(app, job, "unrelated");
+    app.native.beforePrepare = async () => { throw new Error("host offline"); };
+    await assert.rejects(app.tasks.runBackground(other.id), /host offline/);
+    app.native.beforePrepare = async () => {};
+    app.native.answer = () => JSON.stringify({ summary: "Verified.", state: { state: "resolved", evidence: "Readback matched" } });
+    app.tasks.pi?.resumeAfterLogin();
+    app.tasks.pi?.resumeAfterLogin();
+    await pump(async () => (await app.tasks.get(task.id)).state.state === "resolved" && !app.tasks.isRunning(task.id));
+    assert.deepEqual(app.native.starts.map(turn => turn.input_id), [input.id]);
+    assert.equal((await app.tasks.get(other.id)).pending.length, 1);
+    assert.deepEqual(await notices(app), []);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 

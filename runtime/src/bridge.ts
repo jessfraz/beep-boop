@@ -387,6 +387,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
             activeLoginRequestId = id;
             emit(id, { type: "authorization_url", url });
           }, AbortSignal.timeout(180_000)) });
+          if (backgroundAvailable) (await app()).tasks.pi?.resumeAfterLogin();
         } finally { if (activeLoginRequestId === id) activeLoginRequestId = undefined; }
         break;
       }

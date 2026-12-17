@@ -3,6 +3,7 @@ import { defineDocFamily, InboxDoc, LiveDoc, type Conversation, type Extension, 
 import type { ModelSelection } from "./generated/ModelSelection.js";
 import type { TaskInput } from "./generated/TaskInput.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
+import { AuthError } from "./auth.js";
 import { modelFailureMessage } from "./models.js";
 import { peerContext } from "./task-messages.js";
 import { StoppedTask, TaskError, type TaskStore } from "./tasks.js";
@@ -21,8 +22,19 @@ export type PiEnvironment = {
  * outcome is committed. A restart reattaches to that submission and its tools. */
 export class PiWork {
   private readonly active = new Map<string, { input: string; controller: AbortController; effects: AbortController; done: Promise<void> }>();
+  // A hint for this process only. The durable outbox owns retries across restarts.
+  private readonly waitingForLogin = new Map<string, string>();
   constructor(private readonly tasks: TaskStore, private readonly environment: PiEnvironment) {}
   running(id: string): boolean { return this.active.has(id); }
+  needsLogin(id: string, input: string): boolean { return this.waitingForLogin.get(id) === input; }
+  resumeAfterLogin(): void {
+    for (const [id, input] of this.waitingForLogin) {
+      this.waitingForLogin.delete(id);
+      void this.tasks.get(id).then(task => {
+        if (task.pending[0]?.id === input && task.worker.state === "unassigned") return this.tasks.runBackground(id);
+      }).catch(() => {}); // The normal durable retry remains armed.
+    }
+  }
   async receiptIn(tx: Tx, id: string, inputId: string): Promise<Receipt | null> {
     const receipt = (await tx.doc(Inputs, JSON.stringify([id,inputId]), null)).receipt;
     return receipt === null ? null : { ...receipt };
@@ -81,7 +93,13 @@ export class PiWork {
       await this.settle(task, input, conversation, previous);
       return;
     }
-    const settings = await this.environment.prepare(task, input, effects);
+    const settings = await this.environment.prepare(task, input, effects).catch(error => {
+      if (error instanceof AuthError && error.code === "needs_sign_in" && !effects.aborted) {
+        this.waitingForLogin.set(task.id, input.id);
+      } else this.waitingForLogin.delete(task.id);
+      throw error;
+    });
+    this.waitingForLogin.delete(task.id);
     signal.throwIfAborted();
     const release = settings.bind(conversation);
     try {

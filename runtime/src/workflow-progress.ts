@@ -354,6 +354,8 @@ export class WorkflowProgress {
       const failedRecovery = failureInputs.some(input => input?.requestId !== undefined && recoveryInput(input.requestId)) ||
         !busy && run.recovery !== null && task?.pending.some(input => recoveryInput(input.id)) === true;
       run.blocker = unavailable ? "The owned task is unavailable; coverage is incomplete"
+        : task.pending[0] && this.tasks.pi?.needsLogin(id, task.pending[0].id)
+          ? "ChatGPT sign-in expired. Run beep-boop login to resume this queued input."
         : failedRecovery ? "The retained recovery stopped without verified resolution; another recovery was not cloned"
         : live.runFailure !== undefined ? `Its native input is unanswered (${live.runFailure.reason})` +
           (live.runFailure.detail === undefined ? "" : ": " + live.runFailure.detail.slice(0, 320))
