@@ -159,7 +159,7 @@ async fn serve_with_transport(
                 owner.close().await?;
                 return result.map(|_| ());
             }
-            result = crate::broker::initialize(&owner, bootstrap) => result,
+            result = crate::broker::initialize(&owner, bootstrap, state) => result,
         };
         if let Err(error) = initialized {
             owner.close().await?;

@@ -29,6 +29,7 @@ import { BrowserStore, createBrowserTools } from "./browser.js";
 import type { RuntimeCommand } from "./generated/RuntimeCommand.js";
 import { BackgroundScheduler } from "./background.js";
 import { WorkflowProgress } from "./workflow-progress.js";
+import type { ScheduledJob } from "./generated/ScheduledJob.js";
 import { openJobActor, runScheduled } from "./scheduled.js";
 import { retirePushDispatcher } from "./notifications.js";
 import { DiagnosticsTelemetry } from "./telemetry.js";
@@ -91,6 +92,7 @@ let backgroundOwner: number | undefined;
 let backgroundSources = false;
 let backgroundIntervalSeconds = 60;
 let backgroundAvailable = false;
+let localMailJobs: readonly ScheduledJob[] = [];
 let stopBackground: (() => void) | undefined;
 const backgroundWaiters = new Set<() => void>();
 /** Notification recovery resumes Pi before Rust attaches. Keep background
@@ -248,6 +250,10 @@ async function openApplication(): Promise<Application> {
   const privateTools = [guidance, tools.host, tools.worker, sourceTools.worker, browserTools];
   tasks.usePi({ async prepare(task, input, signal) {
     await waitForBackground(signal);
+    if (localMailJobs.length) {
+      // An unavailable optional step cannot prevent the ordinary job from running.
+      await reviews.prepareMail(task, input, localMailJobs, backgroundCall, signal).catch(() => signal.throwIfAborted());
+    }
     const job = input.scheduled?.job ?? task.workflow?.job;
     const model = job?.model ?? await environment.model(task.model);
     await inference.preflight(model);
@@ -343,6 +349,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
       case "run_background": {
         if (backgroundOwner !== undefined) throw new TaskError("The coordinator already owns background execution");
         backgroundOwner = id;
+        localMailJobs = command.settings.jobs?.filter(job => job.mail_routes?.some(route => route.preflight?.length)) ?? [];
         backgroundAvailable = true;
         backgroundSources = command.settings.sources;
         backgroundIntervalSeconds = command.settings.poll_interval_seconds;
@@ -357,6 +364,7 @@ async function handle(request: RuntimeRequest): Promise<void> {
           await stopped;
         } finally {
           backgroundAvailable = false;
+          localMailJobs = [];
           void (await app()).tasks.detachBackground();
           backgroundOwner = undefined; stopBackground = undefined;
         }

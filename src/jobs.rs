@@ -187,6 +187,10 @@ impl JobPriority {
 pub struct MailRoute {
     pub account: String,
     pub all_of: Vec<String>,
+    /// Optional idempotent argv from the coordinator's local job catalog.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub preflight: Option<Vec<String>>,
 }
 
 /// For each group, at least one whole phrase must occur in the notice.
@@ -453,6 +457,13 @@ pub fn load(directories: &[PathBuf]) -> Result<Vec<ScheduledJob>> {
             "A scheduled job needs at least one schedule"
         );
         for route in raw.mail_routes.iter().flatten() {
+            if let Some(args) = &route.preflight {
+                ensure!(
+                    args.first().is_some_and(|arg| !arg.trim().is_empty())
+                        && args.iter().all(|arg| !arg.contains('\0')),
+                    "A mail preflight needs a nonempty program and valid arguments"
+                );
+            }
             ensure!(
                 !route.account.trim().is_empty()
                     && !route.all_of.is_empty()
@@ -744,6 +755,27 @@ mod tests {
         for empty in ["[]", "[[]]", r#"[["   "]]"#, r#"[["---"]]"#] {
             assert!(read(&format!("inbox_exclusions = [{{ all_of = {empty} }}]")).is_err());
         }
+    }
+
+    #[test]
+    fn mail_preflight_is_opt_in_and_requires_a_program() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("intake.toml");
+        let contents = definition(
+            &recurrence("20261102T090000", "Europe/London", "FREQ=DAILY"),
+            "Europe/London",
+        );
+        let load_route = |args: &str| {
+            fs::write(
+                &path,
+                format!("mail_routes = [{{ account = \"example\", all_of = [\"receipt\"], preflight = {args} }}]\n{contents}"),
+            )
+            .unwrap();
+            load(&[directory.path().to_owned()])
+        };
+        assert!(load_route("[]").is_err());
+        assert!(load_route(r#"[" "]"#).is_err());
+        assert!(load_route(r#"["verify", "--local"]"#).is_ok());
     }
 
     #[test]

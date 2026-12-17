@@ -1701,6 +1701,16 @@
           "items": {
             "type": "string"
           }
+        },
+        "preflight": {
+          "description": "Optional idempotent argv from the coordinator's local job catalog.",
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "type": "string"
+          }
         }
       },
       "additionalProperties": false,

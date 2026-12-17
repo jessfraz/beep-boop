@@ -432,8 +432,41 @@ fn target(command: &HostCommand) -> Option<&str> {
 }
 
 /// Durable migrations run before the first coordinator request can complete.
-/// Startup owns one bounded budget; connected-node metadata keeps its deadline.
-pub(crate) async fn initialize(runtime: &Runtime, bootstrap: CoordinatorBootstrap) -> Result<()> {
+/// Let an exclusive writer finish an atomic upgrade. Restarting it after a
+/// fixed wall-clock limit rolls back the very pages that made progress.
+async fn with_startup_progress<F: Future>(
+    state: &Path,
+    budget: Duration,
+    work: F,
+) -> Result<F::Output> {
+    let progress = || {
+        ["session.sqlite", "session.sqlite-wal"].map(|name| {
+            std::fs::metadata(state.join(name))
+                .ok()
+                .map(|file| (file.len(), file.modified().ok()))
+        })
+    };
+    let mut previous = progress();
+    tokio::pin!(work);
+    loop {
+        match timeout(budget, work.as_mut()).await {
+            Ok(result) => return Ok(result),
+            Err(error) => {
+                let current = progress();
+                if current == previous {
+                    return Err(error).context("Coordinator control request timed out");
+                }
+                previous = current;
+            }
+        }
+    }
+}
+
+pub(crate) async fn initialize(
+    runtime: &Runtime,
+    bootstrap: CoordinatorBootstrap,
+    state: &Path,
+) -> Result<()> {
     let deadline = Instant::now() + Duration::from_secs(10 * 60);
     let host_ids = bootstrap
         .node
@@ -445,33 +478,36 @@ pub(crate) async fn initialize(runtime: &Runtime, bootstrap: CoordinatorBootstra
         runtime,
         RuntimeCommand::ConfigureCoordinator { bootstrap },
         deadline,
+        Some(state),
     )
     .await
     .context("Coordinator initialization failed")?;
-    control_until(
-        runtime,
-        RuntimeCommand::SetConnectedNodes { host_ids },
-        deadline,
-    )
-    .await
-    .context("Coordinator initialization failed")
+    control(runtime, RuntimeCommand::SetConnectedNodes { host_ids })
+        .await
+        .context("Coordinator initialization failed")
 }
 
 pub async fn control(runtime: &Runtime, command: RuntimeCommand) -> Result<()> {
-    control_until(runtime, command, Instant::now() + Duration::from_secs(15))
-        .await
-        .context("Coordinator metadata update failed")
+    control_until(
+        runtime,
+        command,
+        Instant::now() + Duration::from_secs(15),
+        None,
+    )
+    .await
+    .context("Coordinator metadata update failed")
 }
 
 async fn control_until(
     runtime: &Runtime,
     command: RuntimeCommand,
     deadline: Instant,
+    startup: Option<&Path>,
 ) -> Result<()> {
     let mut call = timeout_at(deadline, runtime.request(command))
         .await
         .context("Coordinator control admission timed out")??;
-    let result = timeout_at(deadline, async {
+    let reply = async {
         loop {
             match call
                 .events
@@ -487,9 +523,19 @@ async fn control_until(
                 _ => {}
             }
         }
-    })
-    .await
-    .context("Coordinator control request timed out");
+    };
+    let result = if let Some(state) = startup {
+        with_startup_progress(
+            state,
+            deadline.saturating_duration_since(Instant::now()),
+            reply,
+        )
+        .await
+    } else {
+        timeout_at(deadline, reply)
+            .await
+            .context("Coordinator control request timed out")
+    };
     runtime.detach(call.request_id).await;
     result?
 }
@@ -525,6 +571,26 @@ mod tests {
         time::timeout,
     };
     use uuid::Uuid;
+
+    #[tokio::test]
+    async fn startup_keeps_a_progressing_storage_upgrade_but_times_out_a_stall() {
+        let directory = tempfile::tempdir().unwrap();
+        let wal = directory.path().join("session.sqlite-wal");
+        let budget = Duration::from_millis(100);
+        let upgrade = async {
+            for size in 1..=6 {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+                std::fs::write(&wal, vec![0; size]).unwrap();
+            }
+            "ready"
+        };
+        let ready = super::with_startup_progress(directory.path(), budget, upgrade).await;
+        assert_eq!(ready.unwrap(), "ready");
+        let stalled =
+            super::with_startup_progress(directory.path(), budget, std::future::pending::<()>())
+                .await;
+        assert!(stalled.is_err());
+    }
 
     #[tokio::test]
     async fn usage_stays_on_the_coordinator_and_rejects_an_unverified_account() {

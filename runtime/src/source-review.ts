@@ -13,13 +13,15 @@ import type { SourceEvent } from "./generated/SourceEvent.js";
 import type { SourceBatch } from "./generated/SourceBatch.js";
 import type { SourceKey } from "./generated/SourceKey.js";
 import type { ScheduledJobStatus } from "./generated/ScheduledJobStatus.js";
+import type { TaskInput } from "./generated/TaskInput.js";
+import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { WorkerHost } from "./generated/WorkerHost.js";
 import { SourceJournal, validateSourceRun, sourceReviewRecord, type StoredEvent } from "./sources.js";
 import { SOURCE_FRESH_WINDOW_MS, sourceEntityId } from "./source-index.js";
 import { SourceMetrics, SourceStatistics, emptySourceMetrics, emptyReviewStatistics } from "./source-metrics.js";
 import { SourceNoisePolicy, sourceStatisticsKey } from "./source-policy.js";
 import { Executions, reviewSourceReferences, reviewTaskState, reviewTaskStatus } from "./tools.js";
-import { LastTaskNotice, noticeTextIdentity, publishMainNotice, sourceReference, TaskError, TaskStore } from "./tasks.js";
+import { LastTaskNotice, noticeTextIdentity, publishMainNotice, sourceReference, TaskError, TaskStore, type HostCall } from "./tasks.js";
 import { scheduledTaskId } from "./scheduled.js";
 import { sourceWorkResource, sourceWorkResources } from "./source-work.js";
 import { AttachmentError, validateInput } from "./attachments.js";
@@ -83,6 +85,9 @@ function workflowPackets(records: StoredEvent[], batch = false): { records: Stor
 const FollowupEffects = defineDocFamily<{ task_id: string; native: TaskId | null; completed: boolean }, null>({
   kind: "agent.source.followup-effect", scope: "session", family: true, version: 1,
   initial: () => ({ task_id: "", native: null, completed: false }), checkpointWhen: () => true });
+const MailSteps = defineDocFamily<{ outcome: "created" | "existing" | "skip" | null }, null>({
+  kind: "agent.source.mail-step", scope: "session", family: true, version: 1,
+  initial: () => ({ outcome: null }), checkpointWhen: () => true });
 
 export type SourceReviewCallbacks = {
   extensions?: readonly Extension[];
@@ -672,6 +677,56 @@ export class SourceReviews {
     await this.tasks.createIn(tx, { id, title: job.title, outcome: job.prompt, model: job.model, sources: [source], execution: "coordinator" });
     owner.task_id = id;
     return id;
+  }
+
+  /** An optional local, idempotent first step belongs to the original Pi input.
+   * Never execute argv from mail, a retained prompt or a remote catalog sync. */
+  async prepareMail(task: TaskRecord, input: TaskInput, local: readonly ScheduledJobStatus["job"][], call: HostCall, signal: AbortSignal): Promise<void> {
+    const workflow = task.workflow;
+    if (!workflow?.work_key.startsWith("source:") || input.sender?.type !== "coordinator" ||
+        input.sender.conversation_id !== ROOT_CONVERSATION_ID.toString() || task.state.state !== "open") return;
+    const job = local.find(item => item.id === workflow.job.id && item.cwd === workflow.job.cwd);
+    if (!job?.mail_routes?.some(route => route.preflight?.length)) return;
+    const { keys } = await this.tasks.sourceInput(task.id, input);
+    const key = keys[0];
+    if (keys.length !== 1 || !key || input.id !== "source-review:" + digest([task.id, keys])) return;
+    const conversation = await this.tasks.conversation(task.conversation_id);
+    const record = await this.session.commit(async tx => {
+      const owned = await this.tasks.findIn(tx, task.id);
+      if (owned?.pending[0]?.id !== input.id || owned.worker.state !== "unassigned" ||
+          !await this.tasks.verifiedBackgroundInputIn(tx, owned, input) ||
+          await tx.submissionByRequest(conversation.id, input.id) ||
+          (await tx.doc(MailSteps, input.id, null)).outcome !== null) return;
+      const stored = await this.journal.sourceRecordIn(tx, key);
+      if (stored?.decision?.type === "task" && stored.decision.task_id === task.id) {
+        const { id, title, text, source } = stored.event;
+        return { id, title, text, source: { ...source } };
+      }
+    }, BACKGROUND_CONTEXT);
+    if (!record || record.source.provider !== "google" || record.id !== record.source.thread_id ||
+        !/^[a-f0-9]{10,32}$/u.test(record.id) || !/^[a-z0-9][a-z0-9._-]*$/iu.test(record.source.account) ||
+        workflow.work_key !== "source:" + sourceReference(record.source)) return;
+    const text = matchMailText(record.title + "\n" + record.text);
+    const commands = job.mail_routes.filter(route => route.account === record.source.account &&
+      route.preflight?.length && route.all_of.length && route.all_of.every(term => matchMailText(term) && text.includes(matchMailText(term))));
+    const [program, ...args] = commands[0]?.preflight ?? [];
+    if (!program || commands.length !== 1) return;
+    signal.throwIfAborted();
+    const response = await call({ type: "exec", program, args: [...args, record.source.account, record.id],
+      cwd: job.cwd, sender_conversation_id: task.conversation_id, timeout_seconds: 120 }, signal);
+    if (response.type !== "process" || response.exit_code !== 0 || response.truncated) return;
+    const outcome = response.stdout.trim();
+    if (outcome !== "created" && outcome !== "existing" && outcome !== "skip") return;
+    await this.session.commit(async tx => {
+      const step = await tx.doc(MailSteps, input.id, null);
+      if (step.outcome !== null) return;
+      step.outcome = outcome;
+      if (outcome !== "skip") await this.tasks.updateIn(tx, task.id, async saved => {
+        if (saved.pending[0]?.id === input.id && !saved.summary) saved.summary = outcome === "created"
+          ? "The local mail step verified a new save. Check the provider readback and report it once; do not repeat the write."
+          : "The local mail step verified an existing match. Do not repeat the write or the original notice.";
+      });
+    }, BACKGROUND_CONTEXT);
   }
 
   private async enqueueWorkflowPacketIn(tx: Tx, packet: WorkflowPacket, content: string,

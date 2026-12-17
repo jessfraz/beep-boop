@@ -120,6 +120,15 @@ account = "google.example"
 all_of = ["sample catalog", "for sale"]
 ```
 
+A direct route can set `preflight = ["program", "argument"]` for a
+deterministic first step before model authentication. Only the local
+coordinator startup catalog supplies commands. Restart after changing one.
+The coordinator appends the mailbox namespace and Gmail message ID as
+separate arguments, never the message text. The program must verify the
+original, enforce its own authorization and be idempotent across crashes.
+Print only `created`, `existing` or `skip` after verification. The receipt
+belongs to the original task. A failed step leaves normal review in charge.
+
 Enabled jobs can contribute Inbox-wide exclusions for proactive notices.
 Each group needs at least one matching whole phrase. Case, whitespace and
 punctuation differences are ignored. The current catalog applies even to
