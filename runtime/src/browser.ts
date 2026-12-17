@@ -5,8 +5,10 @@ import { Type } from "typebox";
 import type { BrowserAction } from "./generated/BrowserAction.js";
 import type { BrowserBinding } from "./generated/BrowserBinding.js";
 import type { BrowserResponse } from "./generated/BrowserResponse.js";
+import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { WorkerHost } from "./generated/WorkerHost.js";
-import { TaskError, type HostCall } from "./tasks.js";
+import { stoppedByUser, TaskError, type HostCall } from "./tasks.js";
+import { BrowserTraffic, type BrowserAccess } from "./browser-traffic.js";
 import { Executions } from "./tools.js";
 
 const Browsers = defineDoc<{ bindings: BrowserBinding[] }>({
@@ -17,19 +19,39 @@ const Browsers = defineDoc<{ bindings: BrowserBinding[] }>({
 /** Pi retains intent; only the named host can establish current native state. */
 export class BrowserStore {
   private readonly active = new Set<string>();
-  constructor(private readonly session: Harness) {}
+  private readonly traffic: BrowserTraffic;
+  constructor(private readonly session: Harness, private readonly access: (owner: string) => BrowserAccess = () => "normal") {
+    this.traffic = new BrowserTraffic(session);
+  }
 
   async binding(owner: string): Promise<BrowserBinding | undefined> {
     return (await this.session.snapshot(Browsers, BACKGROUND_CONTEXT))?.bindings.find((entry) => entry.owner_id === owner);
   }
 
-  async perform(owner: string, action: BrowserAction, operationId: string, call: HostCall, hostId?: string): Promise<BrowserBinding> {
+  /** A cancelled generation skips onYield. Only release a stopped, idle
+   * owner's confirmed connection, never replay an action or touch other tabs. */
+  async releaseStopped(task: Pick<TaskRecord, "conversation_id" | "state" | "pending">, call: HostCall): Promise<boolean> {
+    if (!stoppedByUser(task)) return false;
+    const owner = task.conversation_id, saved = await this.binding(owner);
+    if (saved?.state !== "connected" || saved.pending_operation !== null) return false;
+    const released = await this.perform(owner, { type: "release" }, randomUUID(), call, saved.host_id, saved.session_id);
+    if (released.response?.type !== "closed" || released.response.tabs.length) throw new TaskError("The task stopped, but browser cleanup was not confirmed");
+    return true;
+  }
+
+  async perform(owner: string, action: BrowserAction, operationId: string, call: HostCall, hostId?: string, expectedSession?: string): Promise<BrowserBinding> {
     if (this.active.has(owner)) throw new TaskError("This conversation already has a browser operation in progress");
     this.active.add(owner);
+    let leave: (() => void) | undefined;
     try {
+      const permit = await this.traffic.enter(action, await this.binding(owner), action.type === "release" ? "normal" : this.access(owner));
+      leave = permit.release;
       const binding = await this.session.commit(async (tx) => {
         const state = await tx.doc(Browsers);
         let saved = state.bindings.find((entry) => entry.owner_id === owner);
+        if (expectedSession !== undefined && (saved?.session_id !== expectedSession || saved.pending_operation !== null)) {
+          throw new TaskError("The stopped browser session changed before cleanup");
+        }
         const starts = action.type === "open" || action.type === "list_user_tabs" && (saved === undefined || saved.state === "released" || saved.state === "disconnected");
         if (starts) {
           if (hostId === undefined) throw new TaskError("A browser connection needs a native execution host");
@@ -49,6 +71,7 @@ export class BrowserStore {
           if (saved.pending_operation !== null && action.type !== "release") throw new TaskError("A browser operation has no receipt. Inspect browser_status before continuing; do not repeat the interrupted action blindly.");
           saved.pending_operation = operationId;
         }
+        await this.traffic.admit(tx, owner, permit);
         return { ...saved };
       }, BACKGROUND_CONTEXT);
       let response: BrowserResponse;
@@ -68,7 +91,7 @@ export class BrowserStore {
         response = { ...response, output: `An interrupted browser operation (${previousOperation}) was not replayed. Inspect its page or provider outcome before repeating it.\n${response.output}` };
       }
       const observed = response;
-      return this.session.commit(async (tx) => {
+      return await this.session.commit(async (tx) => {
         const saved = (await tx.doc(Browsers)).bindings.find((entry) => entry.owner_id === owner);
         if (saved === undefined || saved.session_id !== binding.session_id) throw new TaskError("Browser connection ownership changed during the operation");
         // Pi's tool entry already owns the page content. Keep only the latest
@@ -83,9 +106,10 @@ export class BrowserStore {
           case "failed": if (saved.state === "opening") saved.state = "disconnected"; break;
         }
         if (observed.type !== "uncertain") saved.pending_operation = null;
+        await this.traffic.observe(tx, action, observed, permit);
         return { ...saved, response: observed };
       }, BACKGROUND_CONTEXT);
-    } finally { this.active.delete(owner); }
+    } finally { leave?.(); this.active.delete(owner); }
   }
 }
 

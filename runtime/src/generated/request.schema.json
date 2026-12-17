@@ -1569,6 +1569,25 @@
         }
       ]
     },
+    "InboxExclusion": {
+      "description": "For each group, at least one whole phrase must occur in the notice.",
+      "type": "object",
+      "properties": {
+        "all_of": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "all_of"
+      ]
+    },
     "JobId": {
       "type": "string"
     },
@@ -2689,6 +2708,12 @@
         {
           "type": "object",
           "properties": {
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "type": {
               "type": "string",
               "const": "list_tasks"
@@ -2910,6 +2935,15 @@
         },
         "id": {
           "$ref": "#/$defs/JobId"
+        },
+        "inbox_exclusions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/InboxExclusion"
+          }
         },
         "mail_routes": {
           "type": [

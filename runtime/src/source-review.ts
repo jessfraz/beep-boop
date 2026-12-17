@@ -236,7 +236,7 @@ export class SourceReviews {
       abort: async (_task, runtime, context) => { await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context); },
     });
     registry.install({ name: "source-review", tasks: [this.workerTask, this.effectTask, this.dueTask, this.policyTask] });
-    if (callbacks.routingWorkflows !== undefined) journal.routeMailWith((tx, batch) => this.prepareMailRouter(tx, batch));
+    if (callbacks.routingWorkflows !== undefined) journal.routeMailWith((tx, batch, last) => this.prepareMailRouter(tx, batch, last));
     this.tools = defineExtension({ name: "source-review-tools", tools: [
       defineTool({ name: "read_source_events", replay: "safe", description: "Read only this review's captured original versions in bounded pages. Filters and cursors stay within the admitted claim; exact keys must belong to it. Follow cursor while complete is false, including empty pages. Delegate historical or other-thread research to a worker. Task-outcome views retain exact entry provenance and source-count completeness.",
         parameters: Type.Object({ keys: Type.Optional(Type.Array(Type.String(), { maxItems: 100 })), provider: Type.Optional(Type.String()), account: Type.Optional(Type.String()), thread_id: Type.Optional(Type.String()),
@@ -620,7 +620,7 @@ export class SourceReviews {
     return [...selected];
   }
 
-  private async prepareMailRouter(tx: Tx, batch: SourceBatch) {
+  private async prepareMailRouter(tx: Tx, batch: SourceBatch, lastCompletedAt?: number) {
     if (!this.callbacks.enabled()) return;
     const workflows = await this.callbacks.routingWorkflows?.(tx) ?? [];
     const routes = workflows.flatMap(workflow => (workflow.job.mail_routes ?? [])
@@ -633,12 +633,16 @@ export class SourceReviews {
     return async (record: StoredEvent): Promise<string | undefined> => {
       const event = record.event, time = event.occurred_at;
       const thread = event.source.thread_id;
-      if (event.id !== thread || threads.get(thread) !== 1 || time === undefined || time > now || time < now - SOURCE_FRESH_WINDOW_MS ||
+      if (event.id !== thread || threads.get(thread) !== 1 || time === undefined || time > now ||
         /^(?:re|fw|fwd)\s*:/iu.test(event.title.trimStart()) || sourceWorkResources(event).length > 0) return;
       const content = matchMailText(event.title + "\n" + event.text);
       const matches = new Map(routes.filter(({ terms }) => terms.length > 0 && terms.every(term => term.length > 0 && content.includes(term)))
         .map(({ workflow }) => [workflow.job.id, workflow]));
       const workflow = matches.size === 1 ? matches.values().next().value : undefined;
+      // A failed poll can outlast the fresh window. Only a critical, exact
+      // match since the last completed scan qualifies, never initial backfill.
+      if (time < now - SOURCE_FRESH_WINDOW_MS &&
+        (workflow?.job.priority !== "critical" || lastCompletedAt === undefined || time < lastCompletedAt)) return;
       if (workflow === undefined || await this.journal.index.entityIn(tx, sourceEntityId(record)) !== undefined ||
         (await this.tasks.sourceLinksIn(tx, [event.source], 1)).length > 0) return;
       let packet: ReturnType<typeof workflowPackets>[number] | undefined;

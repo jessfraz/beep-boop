@@ -525,7 +525,11 @@ pub enum RuntimeCommand {
     SearchTasks {
         query: String,
     },
-    ListTasks,
+    ListTasks {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cursor: Option<String>,
+    },
     ListResources,
     CollectResources {
         host_id: String,
@@ -1128,6 +1132,9 @@ pub enum RuntimeEventKind {
     },
     Tasks {
         tasks: Vec<TaskRecord>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        cursor: Option<String>,
     },
     Task {
         task: Box<TaskRecord>,

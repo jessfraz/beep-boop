@@ -348,7 +348,7 @@ async fn handle<S: AsyncRead + AsyncWrite + Unpin>(
                 | RuntimeCommand::RunJob { .. }
                 | RuntimeCommand::ListResources
                 | RuntimeCommand::CollectResources { .. }
-                | RuntimeCommand::ListTasks
+                | RuntimeCommand::ListTasks { .. }
                 | RuntimeCommand::SearchTasks { .. }
                 | RuntimeCommand::ReadTask { .. }
                 | RuntimeCommand::StopTask { .. }
@@ -872,7 +872,7 @@ mod tests {
     async fn child_exit_closes_the_listener_and_preserves_saved_state() {
         let service = Running::start().await;
         let mut client = service.client().await;
-        write_frame(&mut client, &RuntimeCommand::ListTasks)
+        write_frame(&mut client, &RuntimeCommand::ListTasks { cursor: None })
             .await
             .unwrap();
         let mut reader = FrameReader::new(BufReader::new(client));

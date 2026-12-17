@@ -111,10 +111,11 @@ export function nativeJobs(app: Awaited<ReturnType<typeof openScheduled>>) {
 type PiRequest = { prompt: string; model: string; conversation_id: string; input_id: string };
 export function piJobs(app: Awaited<ReturnType<typeof openScheduled>>) {
   const starts: PiRequest[] = [], inputs = new Map<string, { conversation_id: string; input_id: string }>();
-  const backend = { starts, online: true,
+  const backend = { starts, online: true, beforePrepare: async (_inputId: string): Promise<void> => {},
     answer: (_input: PiRequest): string | Error | Promise<string | Error> => new Error("Unexpected Pi input") };
   app.tasks.usePi({ async prepare(task, input) {
     if (!backend.online) throw new Error("The Pi fixture host is offline");
+    await backend.beforePrepare(input.id);
     const model = input.scheduled?.job.model ?? task.workflow?.job.model ?? task.model ?? fixtureModel;
     const conversation = await app.tasks.conversation(task.conversation_id);
     const provider = await app.session.commit(tx => tx.doc(ProviderDoc,conversation.id).then(doc => doc.sessionId), BACKGROUND_CONTEXT);

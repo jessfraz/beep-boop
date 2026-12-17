@@ -182,7 +182,7 @@ enum TasksAction {
     Read {
         task_id: TaskId,
     },
-    /// Stop the running background task and its current tool call.
+    /// Stop current background work or cancel an idle workflow's follow-up.
     Stop {
         task_id: TaskId,
     },
@@ -665,7 +665,7 @@ async fn main() -> Result<()> {
                 host_id,
                 thread_id,
             },
-            TasksAction::List => RuntimeCommand::ListTasks,
+            TasksAction::List => return list_tasks(client, arguments.json).await,
             TasksAction::Search { query } => RuntimeCommand::SearchTasks { query },
             TasksAction::Read { task_id } => RuntimeCommand::ReadTask { task_id },
             TasksAction::Recover {
@@ -718,6 +718,51 @@ struct ClientContext<'a> {
     coordinator: Option<&'a str>,
     script: &'a Path,
     directory: &'a Path,
+}
+
+async fn list_tasks(client: ClientContext<'_>, json: bool) -> Result<()> {
+    let mut cursor = String::new();
+    let mut tasks = Vec::new();
+    loop {
+        let mut page = None;
+        request(
+            client,
+            &RuntimeCommand::ListTasks {
+                cursor: Some(cursor.clone()),
+            },
+            |event| {
+                let RuntimeEventKind::Tasks { tasks, cursor } = event else {
+                    bail!("Unexpected task inventory response");
+                };
+                ensure!(
+                    page.replace((tasks, cursor)).is_none(),
+                    "Unexpected extra task inventory page"
+                );
+                Ok(())
+            },
+        )
+        .await?;
+        let (records, next) =
+            page.context("Coordinator completed without a task inventory page")?;
+        tasks.extend(records);
+        let Some(next) = next else { break };
+        ensure!(next != cursor, "Task inventory cursor did not advance");
+        cursor = next;
+    }
+    // The coordinator reads immutable admission slots in bounded pages. Keep
+    // the CLI's single result and last-updated order for all existing callers.
+    tasks.sort_by(|left, right| {
+        right.updated_at.cmp(&left.updated_at).then_with(|| {
+            uuid::Uuid::from(left.id.clone()).cmp(&uuid::Uuid::from(right.id.clone()))
+        })
+    });
+    display(
+        &RuntimeEventKind::Tasks {
+            tasks,
+            cursor: None,
+        },
+        json,
+    )
 }
 
 async fn environment(client: ClientContext<'_>) -> Result<CoordinatorSettings> {
@@ -1262,7 +1307,7 @@ fn display(event: &RuntimeEventKind, json: bool) -> Result<()> {
         RuntimeEventKind::Usage { usage } => {
             print!("{}", usage::format_status(usage, SystemTime::now()))
         }
-        RuntimeEventKind::Tasks { tasks } => {
+        RuntimeEventKind::Tasks { tasks, .. } => {
             for task in tasks {
                 println!("{}  {}", task.id, task.title);
             }

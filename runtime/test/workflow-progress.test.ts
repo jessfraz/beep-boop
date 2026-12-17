@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { fauxAssistantMessage } from "@earendil-works/pi-ai";
 import { defineDocFamily, defineTask, type TaskId } from "@earendil-works/pi-durable";
 import { CodexInbox } from "../src/codex-inbox.js";
 import { marker, Turns } from "../src/codex-work.js";
@@ -312,6 +313,120 @@ test("an older overdue workflow survives restart and a newer success without dup
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("a failed legacy progress recovery cannot block newer source inputs or be readmitted", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-retained-recovery-input-")), clock = new FakeClock(), app = await open(directory, clock);
+  try {
+    const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob;
+    const task = await work(app, job, "original");
+    app.native.answer = () => "The original turn left the task open.";
+    await app.tasks.runBackground(task.id);
+    const conversation = await app.tasks.conversation(task.conversation_id);
+    const submission = (id: string) => app.session.commit(tx => tx.submissionByRequest(conversation.id, id), BACKGROUND_CONTEXT);
+    const original = await submission("source-review:original");
+    assert.equal(original?.status, "done");
+    const id = `workflow-reconcile:${task.id}:completed:${original?.id}`;
+    // The older executor submitted the monitor's former prompt without a managed Pi receipt.
+    const legacyText = "This owned workflow reached its recorded progress deadline without verified resolution. " +
+      "Inspect its exact retained input, completed tool receipts and current provider evidence. Continue only unfinished authorized work; never repeat uncertain effects. " +
+      "Preserve user decisions and future waiting checks. Use record_task with verified evidence and the actual resolved or waiting state before finishing.";
+    await app.tasks.inference.configure(conversation, job.model, {});
+    app.faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "Fixture provider stream ended" }),
+      fauxAssistantMessage("An independent follow-up finished.")]);
+    const legacy = await conversation.submit({ type: "input", requestId: id, content: legacyText,
+      entry: { kind: "agent.input", data: { text: legacyText } } }, BACKGROUND_CONTEXT);
+    const failed = await legacy.wait(BACKGROUND_CONTEXT);
+    assert.equal(failed.status, "unanswered");
+    // A later turn clears Pi's transient failure projection, not the receipt.
+    const followup = await conversation.submit({ type: "input", content: "Independent follow-up" }, BACKGROUND_CONTEXT);
+    assert.equal((await followup.wait(BACKGROUND_CONTEXT)).status, "done");
+
+    const native = piJobs(app);
+    await app.progress.start();
+    clock.advance(120_001);
+    let recoveryId: TaskId<null> | undefined;
+    await pump(async () => {
+      recoveryId = (await app.session.snapshot(RetainedRun, task.id, BACKGROUND_CONTEXT))?.run?.recovery?.task;
+      return recoveryId !== undefined && (await app.session.getTask(recoveryId, BACKGROUND_CONTEXT))?.state.status === "terminal";
+    });
+    assert.deepEqual((await app.tasks.get(task.id)).pending, [], "A terminal recovery must not acquire another outbox entry");
+    assert.ok(recoveryId);
+    const dispatch = (await app.session.getTask(recoveryId, BACKGROUND_CONTEXT))?.input;
+    assert.ok(dispatch && typeof dispatch === "object" && !Array.isArray(dispatch));
+    const recovery = dispatch.recovery;
+    assert.ok(recovery && typeof recovery === "object" && !Array.isArray(recovery) && typeof recovery.content === "string");
+    assert.notEqual(recovery.content, legacyText);
+    // Opening an already-affected store retains an envelope from before this guard.
+    await app.tasks.enqueueWorkflowRecovery(task.id, recovery.content, id, async () => true);
+    await sourceReview(app, task.id, "new-evidence", "Check the new source packet.");
+    await assert.rejects(app.tasks.runBackground(task.id), /Fixture provider stream ended/);
+    assert.deepEqual((await app.tasks.get(task.id)).pending.map(input => input.id), ["source-review:new-evidence"]);
+    native.answer = () => "The new packet was checked.";
+    await app.tasks.runBackground(task.id);
+    assert.deepEqual(native.starts.map(input => input.input_id), ["source-review:new-evidence"]);
+    assert.deepEqual(await submission(id), failed, "The original terminal receipt must remain unchanged");
+    assert.equal((await submission("source-review:new-evidence"))?.status, "done");
+    assert.deepEqual(await notices(app), []);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+for (const result of ["failed", "completed", "mismatched"]) test(`a private progress recovery with a ${result} receipt preserves its ownership after the monitor moves on`, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-recovery-after-progress-")), app = await open(directory, new FakeClock());
+  try {
+    const job = exampleJob(), task = await work(app, job, "original");
+    app.native.answer = () => "Original source checked.";
+    await app.tasks.runBackground(task.id);
+    const conversation = await app.tasks.conversation(task.conversation_id);
+    const submission = (id: string) => app.session.commit(tx => tx.submissionByRequest(conversation.id, id), BACKGROUND_CONTEXT);
+    const original = await submission("source-review:original");
+    assert.ok(original?.status === "done");
+    const id = `workflow-reconcile:${task.id}:completed:${original.id}`;
+    const context = "This owned workflow reached its recorded progress deadline without verified resolution. " +
+      "Inspect its exact retained input, completed tool receipts and current provider evidence. Continue only unfinished authorized work; never repeat uncertain effects. " +
+      "Preserve user decisions and future waiting checks. ";
+    const legacyText = context + "Use record_task with verified evidence and the actual resolved or waiting state before finishing.";
+    const currentText = context + "Conclude with the verified evidence and actual state in the requested structured outcome.";
+    await app.tasks.inference.configure(conversation, job.model, {});
+    app.faux.setResponses([result === "failed"
+      ? fauxAssistantMessage("", { stopReason: "error", errorMessage: "Fixture provider stream ended" })
+      : fauxAssistantMessage("The old recovery already finished.")]);
+    const savedText = result === "mismatched" ? "An unrelated earlier request." : legacyText;
+    const legacy = await conversation.submit({ type: "input", requestId: id, content: savedText,
+      entry: { kind: "agent.input", data: { text: savedText } } }, BACKGROUND_CONTEXT);
+    const retained = await legacy.wait(BACKGROUND_CONTEXT);
+    assert.equal(retained.status, result === "failed" ? "unanswered" : "done");
+    assert.equal((await app.session.snapshot(RetainedRun, task.id, BACKGROUND_CONTEXT))?.run?.recovery, null);
+    await app.tasks.enqueueWorkflowRecovery(task.id, currentText, id, async () => true);
+    await sourceReview(app, task.id, "new-evidence", "Check the new source packet.");
+
+    const native = piJobs(app);
+    const latestSummary = (await app.tasks.get(task.id)).summary;
+    native.answer = async () => {
+      if (result === "completed") {
+        assert.equal((await app.tasks.get(task.id)).summary, latestSummary, "Consuming the stale envelope must not republish its old answer");
+      }
+      return "The new packet was checked.";
+    };
+    if (result === "mismatched") {
+      await assert.rejects(app.tasks.runBackground(task.id), /placed or terminal receipt/);
+      assert.deepEqual((await app.tasks.get(task.id)).pending.map(input => input.id), [id, "source-review:new-evidence"]);
+      assert.deepEqual(native.starts, []);
+      assert.deepEqual(await submission(id), retained);
+      return;
+    }
+    if (result === "failed") {
+      await assert.rejects(app.tasks.runBackground(task.id), /Fixture provider stream ended/);
+      assert.deepEqual((await app.tasks.get(task.id)).pending.map(input => input.id), ["source-review:new-evidence"]);
+    }
+    await app.tasks.runBackground(task.id);
+    await app.tasks.runBackground(task.id);
+    assert.deepEqual(native.starts.map(input => input.input_id), ["source-review:new-evidence"]);
+    assert.deepEqual((await app.tasks.get(task.id)).pending, []);
+    assert.deepEqual(await submission(id), retained);
+    assert.equal((await submission("source-review:new-evidence"))?.status, "done");
+    assert.deepEqual(await notices(app), []);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("future expected waits stay quiet while independent critical workflows meet stricter deadlines", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-workflow-waits-")), clock = new FakeClock(), app = await open(directory, clock);
   try {
@@ -406,4 +521,24 @@ test("stopping a source workflow retires its deadline while later source work re
     await sourceReview(app,task.id,"new-after-stop","Check a newly admitted version.");
     assert.equal((await app.progress.status(job.id)).pending_work,1);
   } finally { await app.close(); await rm(directory,{recursive:true,force:true}); }
+});
+
+test("stopping a retained follow-up retires the original watchdog and still admits fresh evidence", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "stopped-followup-")), clock = new FakeClock(), app = await open(directory, clock);
+  try {
+    const job = { ...exampleJob(), priority: "critical" } satisfies ScheduledJob, task = await work(app, job, "original");
+    app.native.answer = () => JSON.stringify({ summary: "Waiting for the provider.",
+      state: { state: "waiting", actor: "provider", next_check: new Date(clock.now() + 60_000).toISOString() } });
+    await app.tasks.runBackground(task.id);
+    await sourceReview(app, task.id, "due:later", "Check current evidence.");
+    assert.ok(await app.tasks.interruptBackground(task.conversation_id));
+    assert.equal((await app.progress.status(job.id)).pending_work, 0);
+    await app.progress.start(); clock.advance(600_001);
+    assert.equal((await app.session.snapshot(RetainedRun, task.id, BACKGROUND_CONTEXT))?.run?.active, false);
+    assert.equal(app.native.starts.length, 1);
+    await sourceReview(app, task.id, "genuinely-new", "New evidence was received.");
+    assert.equal((await app.progress.status(job.id)).pending_work, 1);
+    await app.tasks.runBackground(task.id);
+    assert.equal(app.native.starts.length, 2);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });

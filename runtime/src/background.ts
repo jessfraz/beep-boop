@@ -21,7 +21,8 @@ import type { JobExecution } from "./generated/JobExecution.js";
 import type { JobExecutionState } from "./generated/JobExecutionState.js";
 import type { RuntimeCommand } from "./generated/RuntimeCommand.js";
 import { StoppedTask, TaskError, TaskStore } from "./tasks.js";
-import { occurrencePrompt, scheduledTaskId } from "./scheduled.js";
+import { syncInboxPolicy } from "./inbox-policy.js";
+import { occurrencePrompt, recordedOccurrenceSummary, ScheduledReconciliationRequired, scheduledTaskId } from "./scheduled.js";
 import { validateInput } from "./attachments.js";
 import { validRequest } from "./protocol.js";
 import type { JsonValue } from "@earendil-works/pi-ai";
@@ -34,7 +35,7 @@ type JobPreparation = { type: "replay"; receipt: JobRunReceipt } | { type: "admi
 type RunReference = { task: NativeTaskId<null>; request_id: string; schedule_id: string; scheduled_at: number; revision: string; actor_task_id?: string; recovery_of?: NativeTaskId };
 // Recovery identity outlives its active slot without replacing a newer last run.
 type Lane = { id: string; active: NativeTaskId<null> | null; pending: QueuedWork[]; actor_task_id: string | null;
-  active_runs?: NativeTaskId<null>[]; last_run?: RunReference; recoveries?: RunReference[] };
+  active_runs?: NativeTaskId<null>[]; last_run?: RunReference; recoveries?: RunReference[]; parked_runs?: RunReference[] };
 type State = { triggers: Trigger[]; lanes: Lane[]; jobs: ScheduledJob[] };
 const State = defineDoc<State>({ kind: "agent.background", scope: "session", version: 1,
   initial: () => ({ triggers: [], lanes: [], jobs: [] }), checkpointWhen: () => true });
@@ -51,7 +52,7 @@ export type BackgroundCallbacks = {
   deliverNotices?(signal: AbortSignal): Promise<void>;
   indexHistory(signal: AbortSignal): Promise<void>;
   jobActor?(job: ScheduledJob): Promise<string | undefined>;
-  runJob(occurrence: ScheduledOccurrence, signal: AbortSignal, actorId: string): Promise<void>;
+  runJob(occurrence: ScheduledOccurrence, signal: AbortSignal, actorId: string, explicitRetry: boolean): Promise<void>;
 };
 
 function key(value: BackgroundTriggerKey): string {
@@ -63,7 +64,8 @@ function laneId(value: BackgroundTriggerKey): string {
 }
 function same(left: BackgroundTriggerKey, right: BackgroundTriggerKey): boolean { return key(left) === key(right); }
 function runReference(lane: Lane | undefined, task: NativeTaskId): RunReference | undefined {
-  return lane?.last_run?.task === task ? lane.last_run : lane?.recoveries?.find(reference => reference.task === task);
+  return lane?.last_run?.task === task ? lane.last_run : lane?.recoveries?.find(reference => reference.task === task) ??
+    lane?.parked_runs?.find(reference => reference.task === task);
 }
 function terminal(): NextTaskState<BackgroundCheckpoint, null> {
   return { status: "terminal", outcome: { status: "completed", result: null } };
@@ -119,10 +121,17 @@ function selectedSchedule(job: ScheduledJob, request: Extract<RuntimeCommand, { 
   return schedule;
 }
 
+// Explicit opt-in by schedule identity, not merchant names or text in a prompt.
+const sweepSchedule = "queue-sweep";
+function hasSweep(job: ScheduledJob): boolean {
+  return job.schedules.some(schedule => schedule.id === sweepSchedule);
+}
+
 /** Sources and jobs share this single native Pi state machine and its durable timer. */
 export class BackgroundScheduler {
   private readonly task: NativeTask;
   constructor(private readonly session: Harness, registry: Registry, private readonly tasks: TaskStore, private readonly callbacks: BackgroundCallbacks) {
+    tasks.useSweepPolicy(async (tx, id) => (await tx.doc(State)).jobs.some(job => job.id === id && hasSweep(job)));
     this.task = defineTask<BackgroundTaskInput, BackgroundCheckpoint, null>({
       name: "agent.background", version: 1,
       initial: (input) => input.type === "trigger" ? { phase: "tick", cursor: null } : { phase: "execute", attempt: 0 },
@@ -176,9 +185,11 @@ export class BackgroundScheduler {
           await callbacks.ready?.(runtime.signal);
           runtime.signal.throwIfAborted();
           const input = task.input;
+          const work = input.work;
           let stopped = false;
+          let reconciliation: ScheduledReconciliationRequired | undefined;
           try {
-            switch (input.work.type) {
+            switch (work.type) {
               case "sources": await callbacks.refreshSources(runtime.signal); break;
               case "source_triage": await callbacks.triageSources(runtime.signal); break;
               case "resources": await callbacks.collectResources(runtime.signal); break;
@@ -186,7 +197,7 @@ export class BackgroundScheduler {
               case "history": await callbacks.indexHistory(runtime.signal); break;
               case "job":
               case "manual_job": {
-                const occurrence = input.work.occurrence;
+                const occurrence = work.occurrence;
                 let actorId = await runtime.memo<string>("job_actor_task_id", context);
                 if (actorId === undefined) {
                   // Work admitted before actor reuse still owns its original task.
@@ -208,13 +219,18 @@ export class BackgroundScheduler {
                   if (created.native !== undefined) this.tasks.rememberConversation(created.native);
                   actorId = await runtime.memo("job_actor_task_id", created.id, context);
                 }
-                await callbacks.runJob(occurrence, runtime.signal, actorId);
+                const explicitRetry = await this.session.commit(async tx => {
+                  const lane = (await tx.doc(State)).lanes.find(item => item.id === laneId(input.key));
+                  return runReference(lane, runtime.taskId)?.recovery_of !== undefined;
+                }, context);
+                await callbacks.runJob(occurrence, runtime.signal, actorId, explicitRetry);
                 break;
               }
             }
           } catch (error) {
             if (runtime.signal.aborted) throw error;
             if (error instanceof StoppedTask) stopped = true;
+            else if (error instanceof ScheduledReconciliationRequired && (work.type === "job" || work.type === "manual_job")) reconciliation = error;
             else {
               await runtime.commit(async (tx) => {
                 const state = await tx.doc(State), saved = state.triggers.find((trigger) => same(trigger.key, input.key));
@@ -228,6 +244,15 @@ export class BackgroundScheduler {
           }
           await runtime.commit(async (tx) => {
             const state = await tx.doc(State), lane = state.lanes.find((item) => item.id === laneId(input.key));
+            if (reconciliation !== undefined && lane !== undefined && (work.type === "job" || work.type === "manual_job")) {
+              // Keep the exact admission available for operator recovery, but
+              // release its execution slot so a newer occurrence can run.
+              const occurrence = work.occurrence;
+              const reference = runReference(lane, runtime.taskId);
+              lane.parked_runs ??= [];
+              lane.parked_runs.push(reference === undefined ? { task: runtime.taskId, request_id: occurrence.id,
+                schedule_id: occurrence.schedule_id, scheduled_at: occurrence.scheduled_at, revision: occurrence.job.revision } : { ...reference });
+            }
             // Polling and model judgment have separate durable lanes. Admit
             // judgment after a poll without holding the next source read open.
             if (input.work.type === "sources") await this.enqueueIn(tx, state, {
@@ -241,6 +266,7 @@ export class BackgroundScheduler {
             if (lane?.active_runs !== undefined) lane.active_runs = lane.active_runs.filter(id => id !== runtime.taskId);
             const saved = state.triggers.find((trigger) => same(trigger.key, input.key));
             if (saved?.error_scope === "work") { saved.error = null; saved.error_scope = null; }
+            if (reconciliation !== undefined) return { status: "terminal", outcome: { status: "failed", error: { message: reconciliation.message } } };
             return stopped ? { status: "terminal", outcome: { status: "aborted" } } : terminal();
           }, context);
         },
@@ -448,12 +474,21 @@ export class BackgroundScheduler {
         if (replaced !== null) old.push(replaced);
       }
       state.jobs = jobs;
+      await syncInboxPolicy(tx, jobs);
       return { old, report };
     }, BACKGROUND_CONTEXT);
     // The generation commit fences old invocations before their asynchronous abort handlers run.
     for (const id of result.old) await this.session.abortTask(id, BACKGROUND_CONTEXT);
+    if (jobs.some(hasSweep)) await this.tasks.reconcileSweepChecks();
     await this.tasks.monitorJobs(jobs);
     return result.report;
+  }
+  async browserAccess(job: ScheduledJob | undefined, occurrence: ScheduledOccurrence | undefined, ownerId?: string): Promise<"normal" | "sweep" | "none"> {
+    const id = job?.id ?? ownerId;
+    if (!id) return "normal";
+    const active = (await this.session.snapshot(State, BACKGROUND_CONTEXT))?.jobs.find(item => item.id === id);
+    if (!(job && hasSweep(job)) && !(active && hasSweep(active))) return "normal";
+    return occurrence?.job.id === id && occurrence.schedule_id === sweepSchedule && active && hasSweep(active) ? "sweep" : "none";
   }
   async status(): Promise<BackgroundStatus> {
     const state = await this.session.snapshot(State, BACKGROUND_CONTEXT);
@@ -477,7 +512,8 @@ export class BackgroundScheduler {
     }
     const candidates = new Set<NativeTaskId>([
       ...(state?.triggers.flatMap(trigger => trigger.task === null ? [] : [trigger.task]) ?? []),
-      ...(state?.lanes.flatMap(lane => [...(lane.active === null ? [] : [lane.active]), ...(lane.active_runs ?? [])]) ?? []),
+      ...(state?.lanes.flatMap(lane => [...(lane.active === null ? [] : [lane.active]), ...(lane.active_runs ?? []),
+        ...(lane.parked_runs ?? []).map(reference => reference.task)]) ?? []),
     ]);
     const failures = await this.session.commit(async tx => {
       const entries = await Promise.all([...candidates].map(async id => ({ id, error: terminalFailure(await tx.task(id)) })));
@@ -500,6 +536,11 @@ export class BackgroundScheduler {
       const failedWork = [lane?.active, ...(lane?.active_runs ?? [])].find(id => id != null && failures.has(id));
       const terminal = failedWork == null ? trigger.task === null ? undefined : failures.get(trigger.task) : failures.get(failedWork);
       if (terminal !== undefined) message = terminal;
+      if (message == null && trigger.key.type === "job") {
+        const scheduleId = trigger.key.schedule_id;
+        const parked = lane?.parked_runs?.findLast(reference => reference.schedule_id === scheduleId);
+        if (parked !== undefined) message = failures.get(parked.task) ?? null;
+      }
       if (paused !== undefined) {
         message = `Background work is blocked by its native task definition (${paused.reason})`;
       }
@@ -589,7 +630,7 @@ export class BackgroundScheduler {
     else if (live?.state.kind === "blocked") execution = { status: "blocked", message: live.state.reason };
     else if (live?.state.kind === "pending" || record.state.status === "pending") execution = { status: "queued" };
     else switch (record.state.status) {
-      case "running": execution = { status: "running" }; break;
+      case "running": execution = { status: reference.actor_task_id !== undefined && this.tasks.isWorkflowQueued(reference.actor_task_id) ? "queued" : "running" }; break;
       case "waiting":
       case "completing": execution = { status: "waiting" }; break;
       case "sleeping": execution = record.state.until === undefined ? { status: "waiting" } : { status: "retrying", at: record.state.until,
@@ -607,16 +648,21 @@ export class BackgroundScheduler {
     let output: string | null = null;
     if (actor !== undefined) {
       const conversation = await this.tasks.conversation(actor.conversation_id);
-      output = await this.session.commit(async tx => {
+      const reply = await this.session.commit(async tx => {
         const turn = await this.tasks.codex?.turnIn(tx, actor.id, reference.request_id);
-        if (turn?.status === "completed") return turn.summary;
+        if (turn?.status === "completed") return { text: turn.summary };
         const submission = await tx.submissionByRequest(conversation.id, reference.request_id);
         if (submission?.type !== "input" || submission.status !== "done") return null;
         const answer = await tx.entry(submission.answer);
-        return answer?.model?.flatMap(message => message.role !== "assistant" ? [] :
+        const text = answer?.model?.flatMap(message => message.role !== "assistant" ? [] :
           typeof message.content === "string" ? [message.content] :
             message.content.flatMap(part => part.type === "text" ? [part.text] : [])).join("\n") ?? null;
+        return { text, bounds: { first: submission.entry, last: submission.answer } };
       }, BACKGROUND_CONTEXT);
+      output = reply?.text ?? null;
+      if (execution.status === "completed" && reply?.bounds !== undefined && !output?.trim()) {
+        output = await recordedOccurrenceSummary(conversation, actor.id, reply.bounds) ?? null;
+      }
     }
     const characters = output === null ? [] : Array.from(output);
     const last_run: JobExecution = { schedule_id: reference.schedule_id, scheduled_at: reference.scheduled_at,
@@ -669,7 +715,7 @@ export class BackgroundScheduler {
     if (!state?.jobs.some(job => job.id === id)) throw new TaskError("Unknown scheduled job");
     let recovered = await this.retryTimers(trigger => trigger.key.type === "job" && trigger.key.job_id === id);
     const lane = state.lanes.find(item => item.id === JSON.stringify(["job", id]));
-    const candidates = new Set([lane?.last_run?.task, lane?.active, ...(lane?.active_runs ?? [])]);
+    const candidates = new Set([lane?.last_run?.task, lane?.active, ...(lane?.active_runs ?? []), ...(lane?.parked_runs ?? []).map(reference => reference.task)]);
     recovered ||= (lane?.recoveries?.length ?? 0) > 0;
     for (const native of candidates) {
       if (native == null) continue;
@@ -716,31 +762,26 @@ export class BackgroundScheduler {
         if (actor.workflow?.job.id !== id && !actor.sources.some(source => source.provider === "scheduled_jobs" && source.account === "local" && source.thread_id === id)) {
           throw new TaskError("The interrupted input is not owned by this job");
         }
-        if (interrupted && conversation !== undefined) {
-          const recoveryId = "scheduled-recovery:" + original.id;
-          const recovery = await this.session.commit(tx => tx.submissionByRequest(conversation.id, recoveryId), BACKGROUND_CONTEXT);
-          if (recovery === undefined && !actor.pending.some(input => input.id === recoveryId)) await this.tasks.enqueueNative(actor.id, { id: recoveryId, content:
-            `Continue the unanswered scheduled input ${JSON.stringify(reference.request_id)} after an explicit retry. ` +
-            "Its original input and completed tool results remain in this conversation. Inspect prior outcomes and effects before continuing unfinished work; never repeat an uncertain effect. " +
-            "Before finishing, use record_task with " + `reconciles_input=${JSON.stringify(reference.request_id)}, a verified summary, and the actual task state.`,
-            mode: "follow_up" });
-        }
         const retired = await this.session.commit(async tx => {
           const current = await tx.doc(State), target = current.lanes.find(item => item.id === JSON.stringify(["job", id]));
           const recoveryOf = reference.recovery_of ?? reference.task;
           const admitted = target?.recoveries?.find(reference => reference.recovery_of === recoveryOf);
           if (admitted !== undefined && admitted.task !== reference.task) return undefined;
           const latest = target?.last_run?.task === reference.task;
-          if (!latest && target?.active !== reference.task && !target?.active_runs?.includes(reference.task)) {
+          const parked = target?.parked_runs?.some(item => item.task === reference.task) === true;
+          if (!latest && !parked && target?.active !== reference.task && !target?.active_runs?.includes(reference.task)) {
             if (target?.last_run?.recovery_of === recoveryOf) return undefined;
             throw new TaskError("The interrupted job changed before recovery admission");
           }
           if (target === undefined) throw new TaskError("The interrupted job lane is unavailable");
-          const independent = target.active_runs?.includes(reference.task) === true;
+          const independent = parked || target.active_runs?.includes(reference.task) === true;
           if (!independent && target.active !== null && target.active !== reference.task) throw new TaskError("Another occurrence now owns the job lane");
           const publishLatest = latest || target.last_run === undefined;
           const replacement = await this.createWorkIn(tx, work, publishLatest);
-          if (independent) target.active_runs = (target.active_runs ?? []).map(native => native === reference.task ? replacement : native);
+          if (parked) {
+            target.parked_runs = (target.parked_runs ?? []).filter(item => item.task !== reference.task);
+            target.active_runs = [...(target.active_runs ?? []), replacement];
+          } else if (independent) target.active_runs = (target.active_runs ?? []).map(native => native === reference.task ? replacement : native);
           else target.active = replacement;
           const recovery: RunReference = { ...reference, task: replacement, recovery_of: recoveryOf };
           target.recoveries = [...(target.recoveries ?? []).filter(reference => reference.recovery_of !== recoveryOf), recovery];

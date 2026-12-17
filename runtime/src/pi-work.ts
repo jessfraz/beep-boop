@@ -27,6 +27,38 @@ export class PiWork {
     const receipt = (await tx.doc(Inputs, JSON.stringify([id,inputId]), null)).receipt;
     return receipt === null ? null : { ...receipt };
   }
+  async reconcileLegacyReceipt(task: TaskRecord, input: TaskInput): Promise<"settled" | "attached" | undefined> {
+    if (!input.id.startsWith("workflow-reconcile:") || task.worker.state !== "unassigned") return;
+    const conversation = await this.tasks.conversation(task.conversation_id);
+    return this.tasks.session.commit(async tx => {
+      const current = await this.tasks.findIn(tx, task.id), head = current?.pending[0];
+      if (!current || current.worker.state !== "unassigned" || current.conversation_id !== task.conversation_id ||
+          head?.id !== input.id || head.mode !== "follow_up" || head.sender !== undefined || head.origin !== undefined ||
+          head.attachments?.length || head.notice_entry !== undefined || head.scheduled !== undefined ||
+          await this.tasks.codex?.turnIn(tx, task.id, input.id) != null) return;
+      const prior = await tx.submissionByRequest(conversation.id, head.id);
+      if (prior?.type !== "input" || prior.entry === undefined ||
+          prior.status !== "done" && (prior.status !== "unanswered" || prior.reason !== "model_error")) return;
+      const entry = await tx.entry(prior.entry), data = entry?.data;
+      if (entry?.conversationId !== conversation.id || entry.kind !== "agent.input" || !data || typeof data !== "object" || Array.isArray(data) ||
+          typeof data.text !== "string" || data.sender !== undefined || data.origin !== undefined || data.attachments !== undefined ||
+          !await this.tasks.matchesLegacyRecoveryIn(tx, current, head, data.text)) return;
+      const owned = await tx.doc(Inputs, JSON.stringify([task.id, head.id]), null);
+      if (owned.receipt !== null && owned.receipt.submission !== prior.id) return;
+      if (prior.status === "done") {
+        const answer = await tx.entry(prior.answer);
+        if (answer?.conversationId !== conversation.id || answer.id <= entry.id) return;
+        // Only the outbox is stale. Do not restore an old summary or publish
+        // the result again, since the previous executor already finished.
+        await this.tasks.updateIn(tx, task.id, record => { record.pending.shift(); });
+        owned.receipt ??= { submission: prior.id };
+        return "settled";
+      }
+      // The ordinary Pi settle path reports this failure without invoking it.
+      owned.receipt ??= { submission: prior.id };
+      return "attached";
+    }, BACKGROUND_CONTEXT);
+  }
   async run(task: TaskRecord, input: TaskInput, signal?: AbortSignal): Promise<void> {
     const existing = this.active.get(task.id);
     if (existing) return existing.done;
@@ -71,7 +103,8 @@ export class PiWork {
         const live = await tx.doc(LiveDoc, conversation.id), inbox = await tx.doc(InboxDoc, conversation.id);
         const queued = inbox.items.filter(item => item.mode !== "write");
         const expected = input.sender?.type === "task" ? peerContext(input.content, input.sender) : input.content;
-        if (live.run || (previous ? queued.length !== 1 || queued[0]?.id !== previous.id || queued[0].content !== expected : queued.length > 0)) {
+        if (live.run || (previous ? queued.length !== 1 || queued[0]?.id !== previous.id || queued[0].content !== expected : queued.length > 0) ||
+            live.runFailure !== undefined && !await this.tasks.canStartAfterPiFailureIn(tx, current, conversation.id, live.runFailure, true)) {
           throw new TaskError("The original conversation has unsettled execution");
         }
         const job = input.scheduled?.job ?? task.workflow?.job;

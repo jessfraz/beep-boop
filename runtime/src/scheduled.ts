@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDocFamily, type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness } from "@earendil-works/pi-durable";
+import { defineDocFamily, InboxDoc, LiveDoc, type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type Tx } from "@earendil-works/pi-durable";
 import type { ScheduledOccurrence } from "./generated/ScheduledOccurrence.js";
 import type { ScheduledJob } from "./generated/ScheduledJob.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
@@ -8,6 +8,8 @@ import type { ToolCall } from "@earendil-works/pi-ai";
 import { SourceJournal } from "./sources.js";
 import { publishMainNotice, StoppedTask, TaskError, TaskStore } from "./tasks.js";
 import { isQuotaExhaustion, quotaRecoveryText } from "./quota.js";
+
+export class ScheduledReconciliationRequired extends Error {}
 
 /** A stable UUID keeps the ordinary task API authoritative across replay. */
 export function scheduledTaskId(occurrence: string): string {
@@ -37,16 +39,42 @@ export async function openJobActor(job: ScheduledJob, tasks: TaskStore): Promise
 }
 
 function object(value: unknown): value is Record<string, unknown> { return value !== null && typeof value === "object" && !Array.isArray(value); }
+function recordedSummary(call: ToolCall, taskId: string): string | undefined {
+  const { task_id, summary } = call.arguments;
+  if ((task_id !== undefined && task_id !== taskId) || typeof summary !== "string") return;
+  const saved = summary.slice(-4000);
+  return saved.trim() ? saved : undefined;
+}
 function recordedResult(call: ToolCall, task: TaskRecord): string | undefined {
-  const state = call.arguments.state, summary = call.arguments.summary;
-  if (call.arguments.task_id !== undefined && call.arguments.task_id !== task.id || typeof summary !== "string" ||
-      !object(state)) return;
+  const state = call.arguments.state, summary = recordedSummary(call, task.id);
+  if (summary === undefined || !object(state)) return;
   const current = task.state;
   const matches = current.state === "resolved" ? state.state === "resolved" && state.evidence === current.evidence
     : current.state === "waiting" && state.state === "waiting" && state.actor === current.actor && state.next_check === current.next_check;
   // record_task stores the bounded tail. Match the actual saved outcome rather
   // than borrowing metadata that another input or an earlier run supplied.
-  return matches && task.summary === summary.slice(-4000) && task.summary.trim().length > 0 ? task.summary : undefined;
+  return matches && task.summary === summary ? summary : undefined;
+}
+
+/** Quiet turns can record an outcome without writing a final reply. Read only
+ * successful calls in the exact input, never the actor's mutable summary. */
+export async function recordedOccurrenceSummary(conversation: Conversation, taskId: string,
+  bounds: { first: EntryId; last: EntryId }): Promise<string | undefined> {
+  let cursor: Cursor | undefined;
+  const successful = new Set<string>();
+  do {
+    const page = await conversation.entries({ order: "descending", minEntryId: bounds.first, maxEntryId: bounds.last }, 64, cursor, BACKGROUND_CONTEXT);
+    for (const entry of page.items) for (const message of entry.model ?? []) {
+      if (message.role === "toolResult" && message.toolName === "record_task" && !message.isError) successful.add(message.toolCallId);
+      if (message.role !== "assistant") continue;
+      for (const call of message.content) {
+        if (call.type !== "toolCall" || call.name !== "record_task" || !successful.has(call.id)) continue;
+        const summary = recordedSummary(call, taskId);
+        if (summary !== undefined) return summary;
+      }
+    }
+    cursor = page.next;
+  } while (cursor !== undefined);
 }
 
 type ManualResult = { entry_id: EntryId; text: string; fulfilled: boolean };
@@ -125,56 +153,104 @@ async function requestedResult(occurrence: ScheduledOccurrence, conversation: Co
 async function reconciledTask(session: Harness, tasks: TaskStore, sources: SourceJournal, id: string,
   conversation: ConversationId, requestId: string, signal: AbortSignal): Promise<boolean> {
   await sources.prepareReconciliations(id, conversation, requestId, signal);
-  // A successful exact recovery settles that input while the actor can continue
-  // other work. Resolving the whole task still requires quiescence.
-  return session.commit(async (tx) => await sources.reconcilesIn(tx, id, conversation, requestId) ||
-    (await tasks.canSettleScheduledIn(tx, id, conversation) && await tasks.canReleaseIn(tx, id)), BACKGROUND_CONTEXT);
+  return session.commit(tx => reconciledTaskIn(tx, tasks, sources, id, conversation, requestId), BACKGROUND_CONTEXT);
 }
 
-async function requireReconciledTask(session: Harness, tasks: TaskStore, sources: SourceJournal, id: string, requestId: string, signal: AbortSignal): Promise<void> {
-  const conversation = await tasks.conversation((await tasks.get(id)).conversation_id);
-  if (!await reconciledTask(session, tasks, sources, id, conversation.id, requestId, signal)) {
-    throw new TaskError("The scheduled turn stopped without an answer; resolve its task or explicitly reconcile its exact input in a successful recovery turn before this occurrence can settle");
+async function reconciledTaskIn(tx: Tx, tasks: TaskStore, sources: SourceJournal, id: string, conversation: ConversationId, requestId: string): Promise<boolean> {
+  // A successful exact recovery settles that input while the actor can continue
+  // other work. Resolving the whole task still requires quiescence.
+  return await sources.reconcilesIn(tx, id, conversation, requestId) ||
+    (await tasks.canSettleScheduledIn(tx, id, conversation) && await tasks.canReleaseIn(tx, id));
+}
+
+const reconciliationRequired = "The scheduled turn stopped without an answer; resolve its task or explicitly reconcile its exact input in a successful recovery turn before this occurrence can settle";
+
+async function runScheduledInput(session: Harness, tasks: TaskStore, id: string, conversation: ConversationId,
+  requestId: string, signal: AbortSignal) {
+  const read = () => session.commit(tx => tx.submissionByRequest(conversation, requestId), BACKGROUND_CONTEXT);
+  try {
+    await tasks.runBackground(id, signal);
+  } catch (error) {
+    if (error instanceof StoppedTask || signal.aborted) throw error;
+    const receipt = await read();
+    if (receipt?.type !== "input" || receipt.status !== "unanswered" || (await tasks.get(id)).pending.some(input => input.id === requestId)) throw error;
+    return receipt;
   }
+  return read();
 }
 
 /** Quota recovery and an explicitly admitted retry retain the original receipt.
  * Completed or uncertain tools are evidence for the new input, never replayed tasks. */
 async function recoverScheduledTask(session: Harness, tasks: TaskStore, sources: SourceJournal, id: string,
-  requestId: string, signal: AbortSignal): Promise<void> {
+  requestId: string, signal: AbortSignal, mode: "initial" | "automatic" | "explicit"): Promise<void> {
   const task = await tasks.get(id), conversation = await tasks.conversation(task.conversation_id);
   if (await reconciledTask(session, tasks, sources, id, conversation.id, requestId, signal)) return;
   const original = await session.commit(tx => tx.submissionByRequest(conversation.id, requestId), BACKGROUND_CONTEXT);
   if (original?.type === "input" && original.status === "unanswered") {
     const explicitId = "scheduled-recovery:" + original.id;
-    const explicit = await session.commit(tx => tx.submissionByRequest(conversation.id, explicitId), BACKGROUND_CONTEXT);
-    const explicitPending = task.pending.some(input => input.id === explicitId);
+    const explicitReceipt = () => session.commit(tx => tx.submissionByRequest(conversation.id, explicitId), BACKGROUND_CONTEXT);
+    let explicit = await explicitReceipt(), explicitPending = task.pending.some(input => input.id === explicitId);
+    if (mode === "explicit" && explicit === undefined && !explicitPending) {
+      signal.throwIfAborted();
+      const actor = await tasks.enqueueWorkflowRecovery(id,
+        `Continue the unanswered scheduled input ${JSON.stringify(requestId)} after an explicit retry. ` +
+        "Its original input and completed tool results remain in this conversation. Inspect prior outcomes and effects before continuing unfinished work; never repeat an uncertain effect. " +
+        "Before finishing, use record_task with " + `reconciles_input=${JSON.stringify(requestId)}, a verified summary, and the actual task state.`,
+        explicitId, async (tx, current) => current.conversation_id === conversation.id.toString() &&
+          (await tx.submissionByRequest(conversation.id, explicitId)) === undefined &&
+          !await reconciledTaskIn(tx, tasks, sources, id, conversation.id, requestId));
+      explicit = await explicitReceipt();
+      explicitPending = actor.pending.some(input => input.id === explicitId);
+      if (explicit === undefined && !explicitPending) {
+        if (await reconciledTask(session, tasks, sources, id, conversation.id, requestId, signal)) return;
+        throw new TaskError("The scheduled recovery admission changed; inspect its original owner");
+      }
+    }
     const quota = original.reason === "model_error" && typeof original.detail === "string" && isQuotaExhaustion(original.detail);
-    if (!quota && explicit === undefined && !explicitPending) {
+    if (explicit === undefined && !explicitPending) {
       if (original.reason === "aborted" && (await session.commit(tx => tasks.pi?.receiptIn(tx, id, requestId), BACKGROUND_CONTEXT))?.stop_requested) {
         throw new StoppedTask("The background occurrence was stopped");
       }
-      throw new TaskError(typeof original.detail === "string" && original.detail.trim() ? original.detail :
-        "The scheduled turn stopped without an answer; reconcile the exact prior input before retrying its work");
+      const detail = typeof original.detail === "string" && original.detail.trim() ? original.detail : reconciliationRequired;
+      if (!quota) throw new ScheduledReconciliationRequired(detail);
+      if (mode === "initial") throw new TaskError(detail);
     }
     if (signal.aborted) throw new TaskError("Scheduled work stopped with the coordinator; its admission is retained");
     const recoveryId = explicit !== undefined || explicitPending ? explicitId : "quota-recovery:" + original.id;
     const recovery = recoveryId === explicitId ? explicit : await session.commit(tx => tx.submissionByRequest(conversation.id, recoveryId), BACKGROUND_CONTEXT);
+    if (recoveryId === explicitId && recovery === undefined && explicitPending && original.reason === "restart_limit") {
+      // The ordinary Pi guard cannot move past this legacy failure: there is
+      // no live turn to wait for and no exact application receipt to resume.
+      // Preserve both inputs for reconciliation rather than retrying the guard.
+      const fenced = await session.commit(async tx => {
+        const current = await tasks.findIn(tx, id);
+        if (current?.conversation_id !== conversation.id.toString() || current.worker.state !== "unassigned" || current.pending[0]?.id !== recoveryId) return false;
+        const live = await tx.doc(LiveDoc, conversation.id), failure = live.runFailure;
+        return live.run === undefined && failure?.reason === "restart_limit" && failure.inputs.length === 1 && failure.inputs[0] === original.id &&
+          !(await tx.doc(InboxDoc, conversation.id)).items.some(item => item.mode !== "write") &&
+          await tx.submissionByRequest(conversation.id, recoveryId) === undefined && await tasks.codex?.turnIn(tx, id, recoveryId) == null &&
+          !await tasks.canStartAfterPiFailureIn(tx, current, conversation.id, failure, true);
+      }, BACKGROUND_CONTEXT);
+      if (fenced) throw new ScheduledReconciliationRequired("The legacy Pi failure has no owned execution receipt; reconcile the exact original input before retrying");
+    }
     if (recovery === undefined && recoveryId !== explicitId) {
       await tasks.enqueueNative(id, { id: recoveryId, content: quotaRecoveryText(requestId), mode: "follow_up" });
     }
     // A terminal recovery is evidence to inspect, never permission for another
     // automatic attempt after an abort, unrelated error or missing reconciliation.
-    if (recovery === undefined || recovery.status === "queued" || recovery.status === "placed") await tasks.runBackground(id, signal);
+    const retained = recovery === undefined || recovery.status === "queued" || recovery.status === "placed"
+      ? await runScheduledInput(session, tasks, id, conversation.id, recoveryId, signal) : recovery;
+    if (await reconciledTask(session, tasks, sources, id, conversation.id, requestId, signal)) return;
+    if (retained?.status === "done" || retained?.status === "unanswered") throw new ScheduledReconciliationRequired(reconciliationRequired);
   }
-  await requireReconciledTask(session, tasks, sources, id, requestId, signal);
+  throw new TaskError(reconciliationRequired);
 }
 
 /** Every new occurrence owns a fresh actor; replay and recovery retain only
  * that occurrence's conversation and exact native receipts. */
 export async function runScheduled(occurrence: ScheduledOccurrence, signal: AbortSignal,
   services: { session: Harness; tasks: TaskStore; sources: SourceJournal },
-  id = scheduledTaskId(occurrence.id)): Promise<void> {
+  id = scheduledTaskId(occurrence.id), explicitRetry = false): Promise<void> {
   const { session, tasks, sources } = services;
   if (occurrence.task_id !== undefined && occurrence.task_id !== id) throw new TaskError("The admitted occurrence's task identity changed");
   const fresh = id === scheduledTaskId(occurrence.id);
@@ -226,16 +302,15 @@ export async function runScheduled(occurrence: ScheduledOccurrence, signal: Abor
   }
   if (submission?.status === "done" && !task.pending.some(item => item.id === occurrence.id)) { await requestedResult(occurrence, conversation, tasks, id, sources); return; }
   if (submission?.status === "unanswered" && !task.pending.some(item => item.id === occurrence.id)) {
-    await recoverScheduledTask(session, tasks, sources, id, occurrence.id, signal);
+    await recoverScheduledTask(session, tasks, sources, id, occurrence.id, signal, explicitRetry ? "explicit" : "automatic");
     await requestedResult(occurrence, conversation, tasks, id, sources); return;
   }
   if (submission === undefined && !task.pending.some((input) => input.id === occurrence.id)) {
     await tasks.enqueueScheduled(id, occurrencePrompt(occurrence), occurrence);
   }
-  await tasks.runBackground(id, signal);
-  submission = await session.commit(tx => tx.submissionByRequest(conversation.id, occurrence.id), BACKGROUND_CONTEXT);
+  submission = await runScheduledInput(session, tasks, id, conversation.id, occurrence.id, signal);
   if (submission?.type !== "input" || submission.status !== "done") {
-    await requireReconciledTask(session, tasks, sources, id, occurrence.id, signal);
+    await recoverScheduledTask(session, tasks, sources, id, occurrence.id, signal, "initial");
   }
   await requestedResult(occurrence, conversation, tasks, id, sources);
 }

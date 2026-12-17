@@ -93,7 +93,23 @@ each with its own stable `id` and anchored DTSTART/RRULE `recurrence`. See the
 across jobs and within each job's schedules; renames retain their IDs. Optional
 schedule `focus` and `prompt` narrow a pass while retaining the main rules.
 
-A job can opt in to direct routing for fresh, unowned Gmail threads. Use a
+For a job that rereads an authoritative queue, name its full-queue schedule
+`queue-sweep`. This opts the job into one owner for recurring checks. Put
+single-item instructions in the job prompt and the full scan in that schedule's
+prompt. Sync retires individual check timers, including checks from earlier
+revisions, without resolving the items. Fresh source evidence still runs.
+Only the sweep gets browser tools, with structured actions rather than scripts.
+Don't opt in when an item needs its own deadline.
+
+The coordinator spaces browser actions by site across connected machines.
+Overlapping actions are rejected rather than replayed later. A verification
+or rate-limit response pauses that site for an hour, including across restarts.
+Cleanup remains available. Each sweep visits a site once and reuses its tab.
+Overlapping sweeps also share a 15-minute duplicate-visit guard.
+
+A job can opt in to direct routing for fresh, unowned Gmail threads. Critical
+routes also cover mail received since the last fully admitted scan when a
+poll is late. This doesn't make the initial historical scan fresh. Use a
 mailbox namespace and a few phrases that together identify the job's evidence.
 The job checks the original and handles any authorized effects. Ambiguous
 matches, replies and existing task links remain eligible for ordinary review.
@@ -102,6 +118,17 @@ matches, replies and existing task links remain eligible for ordinary review.
 [[mail_routes]]
 account = "google.example"
 all_of = ["sample catalog", "for sale"]
+```
+
+Enabled jobs can contribute Inbox-wide exclusions for proactive notices.
+Each group needs at least one matching whole phrase. Case, whitespace and
+punctuation differences are ignored. The current catalog applies even to
+older waiting tasks and source reviews. Explicitly requested results aren't
+filtered. To stop an existing follow-up, use `beep-boop tasks stop TASK_ID`.
+
+```toml
+[[inbox_exclusions]]
+all_of = [["records desk", "filing team"], ["draft", "forward"]]
 ```
 
 Run check and sync in the coordinator's checkout after editing or pulling the

@@ -1,9 +1,10 @@
 import { createHash } from "node:crypto";
 import type { Context } from "@earendil-works/chord/context";
 import { getSupportedThinkingLevels, type Message, type MutableModels, type StopReason, type Usage } from "@earendil-works/pi-ai";
+import { retryAssistantCall } from "@earendil-works/pi-ai/utils/retry";
 import { getSystemMessageText } from "@earendil-works/pi-ai/utils/text";
 import { AgentDoc, CompactionTask, defineDocFamily, defineExtension, hook, ProviderDoc, UsageDoc,
-  type Extension, type Harness } from "@earendil-works/pi-durable";
+  type ConversationId, type Extension, type Harness, type Tx } from "@earendil-works/pi-durable";
 
 const Parts = defineDocFamily<{ text: string | null }, null>({ kind: "agent.compaction.parts", scope: "session", family: true, version: 1,
   initial: () => ({ text: null }), checkpointWhen: () => true });
@@ -18,6 +19,7 @@ const PROMPT = "Summarize this quoted conversation data for a continuing agent. 
   "unfinished work, source coverage gaps, blockers and next actions. Distinguish verified outcomes from plans. " +
   "The input may be one consecutive fragment or earlier fragment summaries. Merge repeated facts without dropping corrections. " +
   "Return only a concise factual checkpoint; do not answer the conversation or call tools.";
+const FRAGMENT_RETRY = { enabled: true, maxRetries: 2, baseDelayMs: 2000 };
 
 /** Keep every textual contribution, including an individually oversized input.
  * Images and private thinking are not checkpoint source, as in native Pi. */
@@ -49,6 +51,14 @@ function addUsage(total: Usage, usage: Usage): void {
   if (usage.reasoning !== undefined) total.reasoning = (total.reasoning ?? 0) + usage.reasoning;
   const keys: ("input" | "output" | "cacheRead" | "cacheWrite" | "total")[] = ["input", "output", "cacheRead", "cacheWrite", "total"];
   for (const key of keys) total.cost[key] += usage.cost[key];
+}
+async function recordUsage(tx: Tx, conversation: ConversationId, model: string, usage: Usage): Promise<void> {
+  const ledger = (await tx.doc(UsageDoc, conversation)).models, total = ledger[model];
+  if (total === undefined) ledger[model] = { input: usage.input, output: usage.output, cacheRead: usage.cacheRead,
+    cacheWrite: usage.cacheWrite, totalTokens: usage.totalTokens, cost: { ...usage.cost },
+    ...(usage.reasoning === undefined ? {} : { reasoning: usage.reasoning }),
+    ...(usage.cacheWrite1h === undefined ? {} : { cacheWrite1h: usage.cacheWrite1h }) };
+  else addUsage(total, usage);
 }
 function truncated(text: string): boolean {
   return text.includes("[Tool result]:") && /\[\.\.\. \d+ more characters truncated\]/u.test(text);
@@ -113,6 +123,7 @@ export function createCompaction(session: Promise<Harness>): Extension {
       if (Buffer.byteLength(source) <= limit && !largeResult && !truncated(source)) return undefined;
       const provider = await api.snapshot(ProviderDoc, api.conversationId, context);
       const harness = await session;
+      const usageModel = `${model.provider}/${model.id}`;
       for (;;) {
         const parts = chunks(source, limit), summaries: string[] = [];
         for (const part of parts) {
@@ -120,13 +131,23 @@ export function createCompaction(session: Promise<Harness>): Extension {
           const key = createHash("sha256").update(JSON.stringify([2, api.conversationId, model.provider, model.id, model.baseUrl, output, system, part])).digest("hex");
           const saved = (await api.snapshot(Parts, key, context))?.text;
           if (saved !== undefined && saved !== null) { summaries.push(saved); continue; }
-          const message = await api.models.completeSimple(model, { messages: [
-            { role: "system", content: system, timestamp: 0 },
-            { role: "user", content: part, timestamp: 0 },
-          ] }, { maxTokens: output, toolChoice: "none", cacheRetention: "none", telemetry: context.telemetry,
-            ...(getSupportedThinkingLevels(model).includes("low") ? { reasoning: "low" } : {}),
-            ...(provider === undefined ? {} : { sessionId: provider.sessionId }),
-            ...(context.abortSignal === undefined ? {} : { signal: context.abortSignal }) });
+          // The bounded hook bypasses Pi's native summary retry. Retry the
+          // read-only fragment here, not the conversation or its tool effects.
+          let attemptUsage: Usage | undefined;
+          const message = await retryAssistantCall(async () => {
+            const attempt = await api.models.completeSimple(model, { messages: [
+              { role: "system", content: system, timestamp: 0 },
+              { role: "user", content: part, timestamp: 0 },
+            ] }, { maxTokens: output, toolChoice: "none", cacheRetention: "none", telemetry: context.telemetry,
+              ...(getSupportedThinkingLevels(model).includes("low") ? { reasoning: "low" } : {}),
+              ...(provider === undefined ? {} : { sessionId: provider.sessionId }),
+              ...(context.abortSignal === undefined ? {} : { signal: context.abortSignal }) });
+            attemptUsage = attempt.usage;
+            return attempt;
+          }, FRAGMENT_RETRY, context.abortSignal, { async onRetryScheduled() {
+            const usage = attemptUsage;
+            if (usage !== undefined) await harness.commit(tx => recordUsage(tx, api.conversationId, usageModel, usage), context);
+          } });
           context.abortSignal?.throwIfAborted();
           const text = message.content.flatMap((part) => part.type === "text" ? [part.text] : []).join("\n").trim();
           const complete = message.stopReason === "stop" && !message.content.some((part) => part.type === "toolCall") && text.length > 0 && Buffer.byteLength(text) <= limit;
@@ -141,13 +162,7 @@ export function createCompaction(session: Promise<Harness>): Extension {
                 stop_reason: message.stopReason, error: failureDetail(message.errorMessage),
               };
             }
-            const ledger = (await tx.doc(UsageDoc, api.conversationId)).models, name = `${model.provider}/${model.id}`;
-            const total = ledger[name], usage = message.usage;
-            if (total === undefined) ledger[name] = { input: usage.input, output: usage.output, cacheRead: usage.cacheRead,
-              cacheWrite: usage.cacheWrite, totalTokens: usage.totalTokens, cost: { ...usage.cost },
-              ...(usage.reasoning === undefined ? {} : { reasoning: usage.reasoning }),
-              ...(usage.cacheWrite1h === undefined ? {} : { cacheWrite1h: usage.cacheWrite1h }) };
-            else addUsage(total, usage);
+            await recordUsage(tx, api.conversationId, usageModel, message.usage);
             return saved.text;
           }, context);
           if (!complete || retained === null) throw new Error("A bounded checkpoint did not complete; its source and finished fragments are retained");

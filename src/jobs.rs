@@ -189,6 +189,13 @@ pub struct MailRoute {
     pub all_of: Vec<String>,
 }
 
+/// For each group, at least one whole phrase must occur in the notice.
+#[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
+#[serde(deny_unknown_fields)]
+pub struct InboxExclusion {
+    pub all_of: Vec<Vec<String>>,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 #[serde(deny_unknown_fields)]
 pub struct ScheduledJob {
@@ -206,6 +213,9 @@ pub struct ScheduledJob {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub mail_routes: Option<Vec<MailRoute>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub inbox_exclusions: Option<Vec<InboxExclusion>>,
     pub timezone: TimezoneId,
     pub schedules: Vec<JobSchedule>,
     pub revision: String,
@@ -242,6 +252,7 @@ struct JobFile {
     #[serde(default)]
     priority: JobPriority,
     mail_routes: Option<Vec<MailRoute>>,
+    inbox_exclusions: Option<Vec<InboxExclusion>>,
     timezone: TimezoneId,
     #[serde(default = "enabled")]
     enabled: bool,
@@ -449,6 +460,16 @@ pub fn load(directories: &[PathBuf]) -> Result<Vec<ScheduledJob>> {
                 "A scheduled job mail route needs a mailbox and nonempty matching phrases"
             );
         }
+        for rule in raw.inbox_exclusions.iter().flatten() {
+            ensure!(
+                !rule.all_of.is_empty()
+                    && rule.all_of.iter().all(|group| !group.is_empty()
+                        && group
+                            .iter()
+                            .all(|term| term.chars().any(char::is_alphanumeric))),
+                "Each Inbox exclusion needs nonempty groups of matching phrases"
+            );
+        }
         let mut schedules = raw.schedules;
         schedules.sort_by(|left, right| left.id.cmp(&right.id));
         let mut schedule_ids = BTreeSet::new();
@@ -486,6 +507,7 @@ pub fn load(directories: &[PathBuf]) -> Result<Vec<ScheduledJob>> {
             model,
             priority: raw.priority,
             mail_routes: raw.mail_routes.filter(|routes| !routes.is_empty()),
+            inbox_exclusions: raw.inbox_exclusions.filter(|rules| !rules.is_empty()),
             timezone: raw.timezone,
             schedules,
             revision: String::new(),
@@ -690,6 +712,38 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&restored).unwrap()).unwrap();
         assert_eq!(selected.priority.as_deref(), Some("critical"));
         assert_eq!(restored.revision, critical.revision);
+    }
+
+    #[test]
+    fn inbox_policy_is_optional_versioned_and_cannot_match_empty_text() {
+        let directory = tempdir().unwrap();
+        let path = directory.path().join("review.toml");
+        let contents = definition(
+            &recurrence("20261102T090000", "Europe/London", "FREQ=DAILY"),
+            "Europe/London",
+        );
+        let directories = [directory.path().to_owned()];
+        let read = |policy: &str| {
+            fs::write(&path, format!("{policy}\n{contents}")).unwrap();
+            load(&directories).map(|mut jobs| jobs.remove(0))
+        };
+        let old = read("").unwrap();
+        assert_eq!(
+            old.revision,
+            read("inbox_exclusions = []").unwrap().revision
+        );
+        let configured =
+            read(r#"inbox_exclusions = [{ all_of = [["desk"], ["draft", "forward"]] }]"#).unwrap();
+        assert_ne!(configured.revision, old.revision);
+        let restored: ScheduledJob =
+            serde_json::from_slice(&serde_json::to_vec(&configured).unwrap()).unwrap();
+        assert_eq!(
+            restored.inbox_exclusions.unwrap()[0].all_of[1],
+            ["draft", "forward"]
+        );
+        for empty in ["[]", "[[]]", r#"[["   "]]"#, r#"[["---"]]"#] {
+            assert!(read(&format!("inbox_exclusions = [{{ all_of = {empty} }}]")).is_err());
+        }
     }
 
     #[test]

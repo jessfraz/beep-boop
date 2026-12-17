@@ -51,6 +51,60 @@ function assertTooLarge(events: RuntimeEventKind[]): void {
   assert.equal(failure.code, "invalid_request"); assert.match(failure.message, /size limit/i);
 }
 
+test("the CLI returns a complete task inventory larger than a coordinator frame", { timeout: 90_000 }, async t => {
+  const directory = await mkdtemp("/tmp/agent-task-inventory-");
+  const state = join(directory, "state"), bin = join(directory, "bin"), socket = join(state, "agent.sock");
+  const config = join(directory, "agent.toml"), instructions = join(directory, "AGENTS.md");
+  let server: Running | undefined, client: Running | undefined;
+  try {
+    await mkdir(state, { mode: 0o700 }); await mkdir(bin); await symlink(process.execPath, join(bin, "node"));
+    await writeFile(config, 'node_name = "task-list-fixture"\njob_directories = []\n');
+    await writeFile(instructions, "Use invented test data.\n");
+    const app = await open(state), largeOutcome = "🌲".repeat(425_000);
+    const outcomes = new Map<string, string>([ids.exact, ids.small, ids.unicode].map(id => [id, largeOutcome]));
+    // The first wire page splits on bytes; a later page crosses the native
+    // directory boundary with smaller records.
+    for (let index = 0; index < 130; index++) outcomes.set(crypto.randomUUID(), `Inventory item ${index}`);
+    try {
+      for (const [id, outcome] of outcomes) {
+        await app.tasks.create({ id, title: "Inventory fixture " + id, outcome });
+      }
+    } finally { await app.session.close(BACKGROUND_CONTEXT); }
+    const binary = process.env.AGENT_TEST_BINARY ?? fileURLToPath(new URL("../../../target/debug/beep-boop", import.meta.url));
+    const args = ["--state-dir", state, "--config", config, "--runtime", runtime, "--instructions", instructions];
+    const options = { stdio: ["pipe", "pipe", "pipe"] satisfies ["pipe", "pipe", "pipe"],
+      env: { PATH: bin, HOME: directory, XDG_CONFIG_HOME: join(directory, "config"),
+        XDG_DATA_HOME: join(directory, "data"), TMPDIR: directory, AGENT_SQLITE_VEC: process.env.AGENT_SQLITE_VEC } };
+    server = track(spawn(binary, [...args, "serve", "--local-only", "--no-sources"], options));
+    server.child.stdout.resume();
+    for (;;) {
+      assert.equal(server.child.exitCode, null, server.errors()); assert.equal(server.child.signalCode, null, server.errors());
+      t.signal.throwIfAborted();
+      if (await stat(socket).then(value => value.isSocket(), () => false)) break;
+      await delay(10, undefined, { signal: t.signal });
+    }
+    client = track(spawn(binary, ["--json", ...args, "tasks", "list"], options));
+    let stdout = "";
+    client.child.stdout.setEncoding("utf8").on("data", (chunk: string) => { stdout += chunk; });
+    assert.equal(await client.closed, 0, client.errors());
+    const inventories = stdout.trim().split("\n").flatMap(line => {
+      const frame: unknown = { version: 1, id: 1, event: JSON.parse(line) };
+      assert.ok(validEvent(frame));
+      return frame.event.type === "tasks" ? [frame.event] : [];
+    });
+    assert.equal(inventories.length, 1, "Keep the CLI's single complete JSON inventory event");
+    const tasks = inventories[0]?.tasks ?? [];
+    assert.deepEqual(new Set(tasks.map(task => task.id)), new Set(outcomes.keys()));
+    assert.equal(tasks.length, outcomes.size);
+    assert.deepEqual(tasks.map(task => task.id), [...tasks].sort((a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id)).map(task => task.id));
+    for (const task of tasks) assert.equal(task.outcome, outcomes.get(task.id));
+  } finally {
+    if (client !== undefined) await stop(client);
+    if (server !== undefined) await stop(server);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 test("bridge response framing counts UTF-8 and the final LF without changing retained tasks", { timeout: 45_000 }, async t => {
   const state = await mkdtemp("/tmp/agent-response-boundary-");
   let running: Running | undefined;

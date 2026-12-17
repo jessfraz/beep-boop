@@ -111,7 +111,7 @@ test("concurrent browser calls serialize per owner while another conversation pr
     await assert.rejects(app.browsers.perform(owner, { type: "status" }, "competing", async () => {
       throw new Error("A competing call must not reach Chrome");
     }), /in progress/);
-    const independent = await app.browsers.perform(otherOwner, { type: "open", url: "https://example.com/other" }, "independent", async (command) => ready(request(command)), hostId);
+    const independent = await app.browsers.perform(otherOwner, { type: "open", url: "https://example.org/other" }, "independent", async (command) => ready(request(command)), hostId);
     assert.notEqual(independent.session_id, (await app.browsers.binding(owner))?.session_id);
     finish?.(); await first;
   } finally { finish?.(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
@@ -401,5 +401,84 @@ test("a rejected browser action preserves its live connection and still cleans u
       assert.deepEqual(effects.map((operation) => operation.action.type), ["open", "close_tab", "release"]);
       assert.ok(effects.every((operation) => operation.session_id === effects[0]?.session_id));
     } finally { unbind(); }
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("browser actions share a site gate across owners and hosts without blocking unrelated sites", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-browser-gate-")), app = await open(directory);
+  let resume = () => {}, signal = () => {};
+  const hold = new Promise<void>(resolve => { resume = resolve; }), started = new Promise<void>(resolve => { signal = resolve; });
+  const first = app.browsers.perform("one", { type: "open", url: "https://billing.example.com/" }, "first", async command => {
+    signal(); await hold; return ready(request(command));
+  }, hostId);
+  try {
+    await started;
+    let sent = 0;
+    await assert.rejects(app.browsers.perform("two", { type: "open", url: "https://example.com/login" }, "race", async () => {
+      sent++; throw new Error("must not reach browser");
+    }, otherHostId), /in progress|busy/);
+    assert.equal(sent, 0);
+    assert.equal(await app.browsers.binding("two"), undefined);
+    const independent = await app.browsers.perform("two", { type: "open", url: "https://unrelated.example.org/" }, "other",
+      async command => ready(request(command)), hostId);
+    assert.equal(independent.state, "connected");
+  } finally { resume(); await first; await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("verification blocks survive release and reopen, fence actions on other hosts and leave cleanup available", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-browser-challenge-")); let app = await open(directory);
+  const url = "https://billing.example.com/";
+  try {
+    await app.browsers.perform("one", { type: "open", url }, "open", async command => {
+      const opened = request(command);
+      return { type: "browser", response: { type: "ready", session_id: opened.session_id, is_error: false,
+        tabs: [{ id: 7, title: "Just a moment...", url }], output: "Checking your browser before accessing this site" } };
+    }, hostId);
+    let sent = 0;
+    const unexpected = async () => { sent++; throw new Error("no browser effects during verification"); };
+    await assert.rejects(app.browsers.perform("one", { type: "run_code", tab_id: 7, code: "async page => page.reload()" }, "retry", unexpected), /verification/i);
+    await app.browsers.perform("one", { type: "release" }, "release", async command => ({ type: "browser",
+      response: { type: "closed", session_id: request(command).session_id, tabs: [], output: "" } }));
+    await app.session.close(BACKGROUND_CONTEXT); app = await open(directory);
+    await assert.rejects(app.browsers.perform("two", { type: "open", url: "https://example.com" }, "later", unexpected, otherHostId), /verification/i);
+    assert.equal(await app.browsers.binding("two"), undefined);
+    assert.equal(sent, 0);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("browser pacing starts after the preceding receipt, including for another owner", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-browser-pace-")), app = await open(directory);
+  try {
+    const action = { type: "open", url: "https://example.com/" } satisfies BrowserRequest["action"];
+    await app.browsers.perform("one", action, "first", async command => ready(request(command)), hostId);
+    const received = performance.now();
+    await app.browsers.perform("two", action, "second", async command => {
+      assert.ok(performance.now() - received >= 1900, "second action started before the page settled");
+      return ready(request(command));
+    }, hostId).then(binding => assert.equal(binding.state, "connected", "second action started before the page settled"));
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("source workers cannot browse, sweep workers cannot script or duplicate a visit, and stop preserves user tabs", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-browser-sweep-")), app = await open(directory);
+  const store = new BrowserStore(app.session, owner => owner === "source" ? "none" : "sweep");
+  const effects: string[] = [];
+  try {
+    const visit = { type: "open", url: "https://example.com/invoices" } satisfies BrowserRequest["action"];
+    const send = async (command: HostCommand): Promise<HostResult> => {
+      const operation = request(command);
+      effects.push(operation.action.type);
+      if (operation.action.type === "release") return { type: "browser", response: { type: "closed", session_id: operation.session_id, tabs: [], output: "" } };
+      return ready(operation);
+    };
+    await assert.rejects(store.perform("source", visit, "denied", send, hostId), /scheduled queue sweep/);
+    await store.perform("owner", visit, "sweep", send, hostId);
+    await assert.rejects(store.perform("owner", { type: "run_code", tab_id: 7, code: "async page => page.reload()" }, "script", send), /structured/);
+    const stopped = { conversation_id: "owner", pending: [], state: { state: "waiting", actor: "Stopped by the user", next_check: null } } satisfies Parameters<BrowserStore["releaseStopped"]>[0];
+    assert.equal(await store.releaseStopped({ ...stopped, state: { state: "open" } }, send), false);
+    assert.equal(await store.releaseStopped(stopped, send), true);
+    assert.equal(await store.releaseStopped(stopped, send), false);
+    await assert.rejects(store.perform("other", visit, "duplicate", send, otherHostId), /already opened/);
+    assert.deepEqual(effects, ["open", "release"]);
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });

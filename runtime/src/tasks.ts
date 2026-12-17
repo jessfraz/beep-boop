@@ -6,7 +6,7 @@ import { AttachmentStore, validateInput } from "./attachments.js";
 import type { AttachmentRef } from "./generated/AttachmentRef.js";
 import { copyJson, isJsonValue } from "@earendil-works/chord/json";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { AgentDoc, defineDoc, defineDocFamily, defineEntry, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type SubmissionDraft, type SubmissionId, type TaskId as NativeTaskId, type Tx } from "@earendil-works/pi-durable";
+import { AgentDoc, defineDoc, defineDocFamily, defineEntry, InboxDoc, LiveDoc, ROOT_CONVERSATION_ID, ToolTask, type Conversation, type ConversationId, type Cursor, type EntryId, type EntryRecord, type Harness, type RunFailure, type SubmissionDraft, type SubmissionId, type TaskId as NativeTaskId, type Tx } from "@earendil-works/pi-durable";
 import type { CoordinatorEnvironment } from "./environment.js";
 import { ConversationModels, ModelError, savedHost, savedModel } from "./models.js";
 import type { ModelSelection } from "./generated/ModelSelection.js";
@@ -49,9 +49,21 @@ import type { TaskWorkflow } from "./generated/TaskWorkflow.js";
 import { PiWork, type PiEnvironment } from "./pi-work.js";
 import { CodexWork, type CodexTransport } from "./codex-work.js";
 import { WorkflowCapacity } from "./workflow-capacity.js";
+import { excludedFromInbox } from "./inbox-policy.js";
 import type { WorkflowProgress } from "./workflow-progress.js";
 import type { JobProgress } from "./generated/JobProgress.js";
 
+const stoppedActor = "Stopped by the user";
+export function stoppedByUser(task: Pick<TaskRecord, "state" | "pending">): boolean {
+  return task.pending.length === 0 && task.state.state === "waiting" && task.state.next_check === null && task.state.actor === stoppedActor;
+}
+/** Pre-workflow actors keep their job identity on the local source link.
+ * Never infer ownership from a title, merchant, or nonlocal source. */
+export function owningJobId(task: Pick<TaskRecord, "workflow" | "sources">): string | undefined {
+  if (task.workflow) return task.workflow.job.id;
+  const jobs = task.sources.filter(source => source.provider === "scheduled_jobs" && source.account === "local");
+  return jobs.length === 1 ? jobs[0]?.thread_id : undefined;
+}
 export type HostCall = (command: HostCommand, signal?: AbortSignal) => Promise<HostResult>;
 export type SearchQuery = (query: string, sourceRefs: string[], limit: number, mode?: SearchMode, signal?: AbortSignal) => Promise<SearchResult>;
 export function sourceReference(source: SourceRef): string { return JSON.stringify([source.provider, source.account, source.thread_id]); }
@@ -93,10 +105,13 @@ function conversationIdentity(value: unknown): value is ConversationId {
 
 export class TaskError extends Error {}
 export class StoppedTask extends TaskError {}
-export type NoticePublication = "published" | "already_published" | "queued";
+export type NoticePublication = "published" | "already_published" | "queued" | "excluded";
 type NoticeProjection = { requestId: string; text: string[]; at: number };
 const PendingNoticeProjection = defineDocFamily<{ pending: NoticeProjection | null }, null>({
   kind: "agent.notice.projection", scope: "session", family: true, version: 1, initial: () => ({ pending: null }), checkpointWhen: () => true,
+});
+const WorkflowNotice = defineDocFamily<{ requestId: string | null }, null>({
+  kind: "agent.workflow.notice", scope: "session", family: true, version: 1, initial: () => ({ requestId: null }), checkpointWhen: () => true,
 });
 export const LastTaskNotice = defineDocFamily<{ notice: { id: string; text: string } | null }, null>({
   kind: "agent.task.last-notice", scope: "session", family: true, version: 1, initial: () => ({ notice: null }), checkpointWhen: () => true,
@@ -114,16 +129,18 @@ export type OutcomeSink = {
 /** Only an explicit coordinator notification becomes user-visible context. */
 export async function publishMainNotice(session: Harness, conversation: Conversation, entry: EntryRecord,
   taskId: string | null, sources: readonly SourceRef[],
-  notice: { key: string; text: string; events: readonly SourceEvent[]; origin?: NoticeOrigin; requested?: boolean; reviewAdmission?: boolean; inboxOnly?: boolean }): Promise<NoticePublication> {
+  notice: { key: string; text: string; events: readonly SourceEvent[]; origin?: NoticeOrigin; decisionKey?: string;
+    requested?: boolean; reviewAdmission?: boolean; inboxOnly?: boolean }): Promise<NoticePublication> {
   const root = await session.root(BACKGROUND_CONTEXT);
   const requestId = "notice:" + entry.id.toString() + ":" + notice.key;
   const previous = await session.commit(async (tx) => {
     const prior = await tx.submissionByRequest(root.id, requestId);
-    if (prior === undefined) return undefined;
+    if (prior === undefined) return !notice.requested && await excludedFromInbox(tx, notice.text) ? "excluded" : undefined;
     if (prior.entry !== undefined) return { prior, modelBearing: (await tx.entry(prior.entry))?.model !== undefined };
     const pending = (await tx.doc(InboxDoc, root.id)).items.find((item) => item.id === prior.id);
     return { prior, modelBearing: pending?.mode === "write" && pending.entry.model !== undefined };
   }, BACKGROUND_CONTEXT);
+  if (previous === "excluded") return "excluded";
   // A legacy model-bearing write already owns both the display and context.
   if (previous?.modelBearing) {
     if (previous.prior.status === "done") return "published";
@@ -146,12 +163,18 @@ export async function publishMainNotice(session: Harness, conversation: Conversa
   } });
   if (taskId !== null && !notice.requested && previous === undefined) {
     const digest = taskNoticeDigest(taskId, notice.text);
-    const taskRequestId = "task-notice:" + digest;
+    const decisionId = notice.decisionKey === undefined || notice.origin === undefined ? undefined :
+      createHash("sha256").update(JSON.stringify([notice.origin.job_id, notice.decisionKey])).digest("hex");
     const admission = await root.commit(async tx => {
+      // Competing actors can paraphrase the same decision. Reserve its identity
+      // with the winning display admission, retaining the ordinary task receipt.
+      const decision = decisionId === undefined ? undefined : await tx.doc(WorkflowNotice, decisionId, null);
+      const taskRequestId = decision?.requestId ?? "task-notice:" + digest;
       const existing = await tx.submissionByRequest(root.id, taskRequestId);
+      if (decision !== undefined) decision.requestId = taskRequestId;
       if (existing !== undefined) {
         const pending = notice.inboxOnly ? null : (await tx.doc(PendingNoticeProjection, taskRequestId, null)).pending;
-        return { id: existing.id, reused: true,
+        return { id: existing.id, taskRequestId, reused: true,
           projection: pending === null ? null : { requestId: pending.requestId, text: [...pending.text], at: pending.at } };
       }
       const id = await root.admit(tx, { type: "write", requestId: taskRequestId, entry: { kind: UserNoticeEntry.kind, data } });
@@ -164,11 +187,11 @@ export async function publishMainNotice(session: Harness, conversation: Conversa
       if (last.notice === null || !notice.reviewAdmission && noticeTextIdentity(last.notice.text) !== noticeTextIdentity(notice.text)) {
         last.notice = { id: digest, text: notice.text };
       }
-      return { id, reused: false, projection };
+      return { id, taskRequestId, reused: false, projection };
     }, BACKGROUND_CONTEXT);
     if (admission.projection !== null) {
       await root.submit(contextWrite(admission.projection), BACKGROUND_CONTEXT);
-      await root.commit(async tx => { (await tx.doc(PendingNoticeProjection, taskRequestId, null)).pending = null; }, BACKGROUND_CONTEXT);
+      await root.commit(async tx => { (await tx.doc(PendingNoticeProjection, admission.taskRequestId, null)).pending = null; }, BACKGROUND_CONTEXT);
     }
     const receipt = await (await session.submission(admission.id, BACKGROUND_CONTEXT))?.status(BACKGROUND_CONTEXT);
     if (receipt?.status === "done") return admission.reused ? "already_published" : "published";
@@ -206,12 +229,30 @@ function sameBinding(left: WorkerRef, right: WorkerRef): boolean {
   return left.host_id === right.host_id && left.session_id === right.session_id &&
     left.window_id === right.window_id && left.block_id === right.block_id;
 }
+function sameLegacyWorker(current: WorkerState, original: WorkerState): boolean {
+  if (original.state === "unassigned") return current.state === "unassigned";
+  return current.state === "bound" && original.state === "bound" && current.allocation_id === original.allocation_id &&
+    current.host.host_id === original.host.host_id && sameBinding(current.binding, original.binding);
+}
+async function confirmLegacyWorkerAbsent(worker: WorkerState, call: HostCall | undefined): Promise<void> {
+  if (worker.state === "unassigned") return;
+  if (worker.state !== "bound") throw new TaskError("A legacy creation or resumption still has an uncertain outcome");
+  if (!call || !worker.host.host_id || worker.binding.host_id !== worker.host.host_id) {
+    throw new TaskError("Reconciliation requires a confirmed worker binding on its original host");
+  }
+  const result = await call({ type: "on_node", host_id: worker.binding.host_id,
+    command: { type: "inspect_legacy_worker", binding: worker.binding } });
+  if (result.type !== "legacy_worker_absent" || !result.absent) {
+    throw new TaskError("The original Rex session is present or its absence could not be verified");
+  }
+}
 
 /** Application metadata lives on Pi's commit line, beside its conversations. */
 export class TaskStore {
   private readonly recordsStore = new PartitionedRecords<TaskRecord>("agent.task", true, true);
   private readonly sourceOwners = new OrderedIndex<{ id: string }>("agent.task.source-owners");
   private readonly deadlines = new OrderedIndex<{ id: string; next_check: string }>("agent.task.due");
+  private sweepOwnsChecks?: (tx: Tx, jobId: string) => Promise<boolean>;
   private routingPreparing: Promise<void> | undefined;
   private readonly workflowCapacity = new WorkflowCapacity();
   private readonly workflowAdmissions = new Map<string, { controller: AbortController; finished: Promise<void> }>();
@@ -268,8 +309,35 @@ export class TaskStore {
       await setImmediate();
     }
   }
+  useSweepPolicy(owns: (tx: Tx, jobId: string) => Promise<boolean>): void { this.sweepOwnsChecks = owns; }
+  /** Only walk the deadline index, never every historical task. Check the
+   * applied policy in the same commit, including for pre-upgrade actors. */
+  async reconcileSweepChecks(): Promise<void> {
+    await this.prepare();
+    let after: string | undefined;
+    do {
+      const cursor: string | undefined = after;
+      after = await this.session.commit(async tx => {
+        const page = await this.deadlines.rangeIn(tx, "due", { limit: 32, ...(cursor ? { after: cursor } : {}) });
+        for (const { value } of page) {
+          const task = await this.taskIn(tx, value.id);
+          if (task && owningJobId(task) && task.state.state === "waiting" && task.state.next_check === value.next_check &&
+              !task.pending.length && !this.isRunning(task.id)) {
+            await this.indexDueIn(tx, task);
+            if (task.state.next_check === null) await this.monitor?.trackIn(tx, task);
+          }
+        }
+        return page.length === 32 ? page.at(-1)?.key : undefined;
+      }, BACKGROUND_CONTEXT);
+    } while (after !== undefined);
+  }
   private async indexDueIn(tx: Tx, task: TaskRecord): Promise<void> {
     const previous = await tx.doc(DueKeys, task.id, null);
+    const jobId = task.state.state === "waiting" && task.state.next_check !== null ? owningJobId(task) : undefined;
+    if (jobId && task.state.state === "waiting" && await this.sweepOwnsChecks?.(tx, jobId)) {
+      // The item is still unresolved. Only the queue's next pass owns its timer.
+      task.state.next_check = null;
+    }
     const next = task.state.state === "waiting" ? task.state.next_check : null;
     const time = next === null ? NaN : Date.parse(next);
     const key = next !== null && Number.isSafeInteger(time) && task.pending.length === 0 ? orderedTime(time) + ":" + task.id : null;
@@ -383,7 +451,7 @@ export class TaskStore {
     });
   }
   async stopProgressIn(tx: Tx, task: TaskRecord, withdrawn: ReadonlySet<string>): Promise<void> {
-    if (!task.pending.length) task.state = { state: "waiting", actor: "Stopped by the user", next_check: null };
+    if (!task.pending.length) task.state = { state: "waiting", actor: stoppedActor, next_check: null };
     await this.monitor?.stopIn(tx, task, withdrawn);
   }
   async finishPiIn(tx: Tx, id: string, inputId: string, answer?: EntryRecord, failure?: string, stopped = false): Promise<void> {
@@ -428,8 +496,12 @@ export class TaskStore {
       if (executor === "pi") {
         if (!this.pi) throw new TaskError("Background Pi execution is unavailable; its input is retained");
         if (!await this.session.commit(tx => this.pi?.receiptIn(tx, id, input.id), BACKGROUND_CONTEXT)) {
-          const inspect = this.inspectLegacyWorker;
-          await this.releaseLegacyWorker(task, inspect && (command => inspect(command, signal ?? new AbortController().signal)), true, true);
+          const legacy = await this.pi.reconcileLegacyReceipt(task, input);
+          if (legacy === "settled") continue;
+          if (legacy === undefined) {
+            const inspect = this.inspectLegacyWorker;
+            await this.releaseLegacyWorker(task, inspect && (command => inspect(command, signal ?? new AbortController().signal)), true, true);
+          }
         }
         await this.pi.run(task, input, signal);
       } else {
@@ -479,7 +551,26 @@ export class TaskStore {
     const owner = await this.findOwner(conversationId);
     const task = owner?.agent ? undefined : owner?.task;
     const input = task?.pending[0];
-    if (!task || !input) return false;
+    if (!task) return false;
+    if (!input) {
+      if (task.workflow && task.state.state === "waiting" && task.state.next_check !== null) {
+        return this.session.commit(async tx => {
+          const current = await this.findIn(tx, task.id);
+          if (!current || current.updated_at !== task.updated_at || current.pending.length || this.isRunning(task.id) ||
+              current.state.state !== "waiting" || current.state.next_check === null) return false;
+          await this.updateIn(tx, task.id, async saved => {
+            await this.stopProgressIn(tx, saved, new Set());
+            saved.summary = "The user stopped this follow-up. Do not resume it from an earlier proposal or reminder.";
+          });
+          return true;
+        }, BACKGROUND_CONTEXT);
+      }
+      if (!stoppedByUser(task)) return false;
+      return this.session.commit(async tx => {
+        const current = await this.findIn(tx, task.id);
+        return current && stoppedByUser(current) ? await this.monitor?.retireStoppedIn(tx, current) ?? false : false;
+      }, BACKGROUND_CONTEXT);
+    }
     if (await this.executor(task, input) === "pi") {
       if (!this.pi) throw new TaskError("Pi execution is unavailable");
       return this.pi.interrupt(task, input);
@@ -628,6 +719,7 @@ export class TaskStore {
   }
   guardResources(resources: { attach(taskId: string): Promise<void> }): void { this.resources = resources; }
   isRunning(id: string): boolean { return this.pi?.running(id) === true || this.codex?.running(id) === true || this.workflowAdmissions.has(id); }
+  isWorkflowQueued(id: string): boolean { return this.workflowCapacity.isQueued(id); }
   private actor(task: TaskRecord, agentId?: string): TaskRecord | TaskAgentRecord {
     if (agentId === undefined) return task;
     const agent = task.agents.find((item) => item.id === agentId);
@@ -675,6 +767,15 @@ export class TaskStore {
     }
     return tasks
       .sort((a, b) => b.updated_at - a.updated_at || a.id.localeCompare(b.id));
+  }
+  async inventoryCount(): Promise<number> {
+    await this.prepare();
+    return this.recordsStore.count(this.session);
+  }
+  async *inventoryRange(start: number, end: number): AsyncIterable<TaskRecord> {
+    for await (const task of this.recordsStore.values(this.session, false, { start, end })) {
+      yield this.savedTask(task);
+    }
   }
   async get(id: string): Promise<TaskRecord> {
     await this.prepare();
@@ -1245,9 +1346,38 @@ export class TaskStore {
       return reverse.task_id === sender.task_id && owner !== undefined && (owner.conversation_id === sender.conversation_id ||
         owner.agents.some(agent => agent.conversation_id === sender.conversation_id));
     }
-    if (sender?.type !== "coordinator" || input.mode !== "follow_up" || !input.id.startsWith("source-review:")) return false;
+    return await this.sourceReviewAdmissionIn(tx, taskId, input) !== undefined;
+  }
+  private async sourceReviewAdmissionIn(tx: Tx, taskId: string, input: TaskInput) {
+    const sender = input.sender;
+    if (sender?.type !== "coordinator" || input.mode !== "follow_up" || !input.id.startsWith("source-review:")) return;
     const receipt = (await tx.doc(ReviewInputs, JSON.stringify([taskId, input.id]), null)).receipt;
-    return receipt !== null && receipt.sender === sender.conversation_id && receipt.hash === reviewHash(input.content, sender, receipt.work_class);
+    if (receipt !== null && receipt.sender === sender.conversation_id && receipt.hash === reviewHash(input.content, sender, receipt.work_class)) return receipt;
+  }
+  async canStartAfterPiFailureIn(tx: Tx, task: TaskRecord, conversation: ConversationId, failure: RunFailure, privateInput: boolean): Promise<boolean> {
+    const head = task.pending[0];
+    if (head === undefined) return false;
+    const originals = await Promise.all(failure.inputs.map(id => tx.submission(id)));
+    const owned = await Promise.all(originals.map(async input => input?.conversationId === conversation && input.requestId !== undefined &&
+      (await this.pi?.receiptIn(tx, task.id, input.requestId))?.submission === input.id));
+    if (owned.every(Boolean)) return true;
+
+    // A fresh private review is not a continue of the legacy failed turn.
+    // The originals must be terminal, in this conversation and off the outbox.
+    const reason = failure.reason;
+    if (!privateInput || (reason !== "restart_limit" && reason !== "model_error") || head.origin !== undefined || head.attachments?.length ||
+        head.notice_entry !== undefined || head.scheduled !== undefined ||
+        await tx.submissionByRequest(conversation, head.id) !== undefined || await this.codex?.turnIn(tx, task.id, head.id) != null) return false;
+    const review = await this.sourceReviewAdmissionIn(tx, task.id, head);
+    return review !== undefined && review.surface_reason === undefined && originals.every(input =>
+      input?.conversationId === conversation && input.type === "input" && input.status === "unanswered" &&
+      input.reason === reason && input.entry !== undefined && input.requestId !== undefined &&
+      !task.pending.some(pending => pending.id === input.requestId));
+  }
+  async matchesLegacyRecoveryIn(tx: Tx, task: TaskRecord, input: TaskInput, original: string): Promise<boolean> {
+    const admitted = await tx.doc(NativeAdmissions, JSON.stringify([task.id, input.id]), null);
+    const privatelyAdmitted = admitted.private === true && admitted.hash === admissionHash(input);
+    return await this.monitor?.matchesLegacyRecoveryIn(tx, task, input, original, privatelyAdmitted) === true;
   }
   async prepareCodexQueue(task: TaskRecord, signal: AbortSignal): Promise<boolean> {
     const inspect = this.inspectLegacyWorker;
@@ -1255,26 +1385,39 @@ export class TaskStore {
   }
   private async releaseLegacyWorker(task: TaskRecord, call: HostCall | undefined, nativeOwner = false, privateInput = false): Promise<boolean> {
     const id = task.id, worker = task.worker;
-    if (worker.state === "bound") {
-      if (!call || !worker.host.host_id || worker.binding.host_id !== worker.host.host_id) {
-        throw new TaskError("Reconciliation requires a confirmed worker binding on its original host");
-      }
-      const result = await call({ type: "on_node", host_id: worker.binding.host_id,
-        command: { type: "inspect_legacy_worker", binding: worker.binding } });
-      if (result.type !== "legacy_worker_absent" || !result.absent) {
-        throw new TaskError("The original Rex session is present or its absence could not be verified");
-      }
-    } else if (worker.state !== "unassigned") {
-      throw new TaskError("A legacy creation or resumption still has an uncertain outcome");
+    await confirmLegacyWorkerAbsent(worker, call);
+    const children = new Map<string, { agent: TaskAgentRecord; conversation: ConversationId }>();
+    for (const agent of task.agents) {
+      if (agent.worker.state === "unassigned") continue;
+      if (agent.pending.length || agent.state.state === "open") throw new TaskError("A legacy task agent still has unfinished work");
+      await confirmLegacyWorkerAbsent(agent.worker, call);
+      children.set(agent.id, { agent, conversation: (await this.conversation(agent.conversation_id)).id });
     }
     const conversation = await this.conversation(task.conversation_id);
     return this.session.commit(async tx => {
       const current = await this.taskIn(tx, id);
-      if (!current || current.conversation_id !== task.conversation_id || current.worker.state !== worker.state ||
-          worker.state === "bound" && (current.worker.state !== "bound" || current.worker.allocation_id !== worker.allocation_id ||
-            !sameBinding(current.worker.binding, worker.binding))) {
+      if (!current || current.conversation_id !== task.conversation_id || !sameLegacyWorker(current.worker, worker)) {
         throw new TaskError("The task's execution owner changed during reconciliation");
       }
+      // The host probes ran outside the commit. Recheck each binding and its
+      // native inbox under the same mutation that will release the parent.
+      let checkedChildren = 0;
+      for (const agent of current.agents) {
+        if (agent.pending.length) throw new TaskError("A legacy task agent still has unfinished work");
+        if (agent.worker.state === "unassigned") continue;
+        const checked = children.get(agent.id);
+        if (!checked || checked.agent.conversation_id !== agent.conversation_id || !sameLegacyWorker(agent.worker, checked.agent.worker)) {
+          throw new TaskError("A legacy task agent's execution owner changed during reconciliation");
+        }
+        const owner = await tx.doc(ConversationOwner, agent.conversation_id, null);
+        const live = await tx.doc(LiveDoc, checked.conversation), inbox = await tx.doc(InboxDoc, checked.conversation);
+        if (agent.state.state === "open" || owner.task_id !== id || owner.agent_id !== agent.id || live.run !== undefined ||
+            live.runFailure !== undefined || inbox.items.some(item => item.mode !== "write")) {
+          throw new TaskError("A legacy task agent has unsettled execution or ownership");
+        }
+        checkedChildren++;
+      }
+      if (checkedChildren !== children.size) throw new TaskError("A legacy task agent's execution owner changed during reconciliation");
       const queued = new Map<SubmissionId, TaskInput>();
       for (const input of current.pending) {
         const prior = await tx.submissionByRequest(conversation.id, input.id);
@@ -1285,11 +1428,10 @@ export class TaskStore {
         queued.set(prior.id, input);
       }
       const live = await tx.doc(LiveDoc, conversation.id);
-      if (live.run !== undefined || live.runFailure !== undefined && !(current.pending[0] &&
-          (await Promise.all(live.runFailure.inputs.map(async submission => {
-            const input = await tx.submission(submission);
-            return input?.requestId !== undefined && (await this.pi?.receiptIn(tx, id, input.requestId)) != null;
-          }))).every(Boolean))) throw new TaskError("The original conversation has unsettled execution");
+      if (live.run !== undefined || live.runFailure !== undefined &&
+          !await this.canStartAfterPiFailureIn(tx, current, conversation.id, live.runFailure, privateInput)) {
+        throw new TaskError("The original conversation has unsettled execution");
+      }
       const inbox = await tx.doc(InboxDoc, conversation.id);
       const admitted = inbox.items.filter(item => item.mode !== "write");
       if (admitted.length !== queued.size) throw new TaskError("The original conversation's queue does not match its admitted receipts");
@@ -1304,8 +1446,7 @@ export class TaskStore {
           throw new TaskError("The original conversation's queue does not match the retained input");
         }
       }
-      if ((!current.pending.length && !current.workflow && !current.sources.length && !this.isBackgroundTask(current)) ||
-          current.agents.some(agent => agent.pending.length || agent.worker.state !== "unassigned")) {
+      if (!current.pending.length && !current.workflow && !current.sources.length && !this.isBackgroundTask(current)) {
         throw new TaskError("Only admitted source and job work can move to Codex");
       }
       for (const input of current.pending) if (!await this.verifiedBackgroundInputIn(tx, current, input)) {
@@ -1314,17 +1455,26 @@ export class TaskStore {
       if (privateInput && queued.size && (queued.size !== 1 || queued.values().next().value?.id !== current.pending[0]?.id)) {
         throw new TaskError("The retained Pi queue needs an individual input owner before execution");
       }
-      if (worker.state === "unassigned" && (privateInput || !queued.size)) return false;
+      const retireQueued = !privateInput && queued.size > 0;
+      if (worker.state === "unassigned" && children.size === 0 && !retireQueued) return false;
       if (!nativeOwner && this.isRunning(id)) throw new TaskError("The native task already has an execution owner");
-      if (!privateInput) for (const [submission, input] of queued) {
-        tx.settleSubmission(submission, { status: "unanswered", reason: "aborted" });
-        (await tx.doc(RetiredPiInputs, JSON.stringify([id, input.id]), null)).submission = submission;
+      if (retireQueued) {
+        for (const [submission, input] of queued) {
+          tx.settleSubmission(submission, { status: "unanswered", reason: "aborted" });
+          (await tx.doc(RetiredPiInputs, JSON.stringify([id, input.id]), null)).submission = submission;
+        }
+        inbox.items = inbox.items.filter(item => !queued.has(item.id));
       }
-      if (!privateInput) inbox.items = inbox.items.filter(item => !queued.has(item.id));
-      await this.updateIn(tx, id, record => { record.worker = { state: "unassigned" }; });
-      await tx.appendEntry(AllocationDecisionEntry, conversation.id, { data: { task_id: id, operation: "reconcile",
+      await this.updateIn(tx, id, record => {
+        record.worker = { state: "unassigned" };
+        for (const agent of record.agents) if (children.has(agent.id)) agent.worker = { state: "unassigned" };
+      });
+      if (worker.state === "bound" || retireQueued) await tx.appendEntry(AllocationDecisionEntry, conversation.id, { data: { task_id: id, operation: "reconcile",
         previous: worker, current: { state: "unassigned" }, result: { type: "written" },
         reason: worker.state === "bound" ? "Original Rex session is absent with no placed inputs" : "Retired queued Pi inputs before native execution" } });
+      for (const [agentId, checked] of children) await tx.appendEntry(AllocationDecisionEntry, checked.conversation, { data: {
+        task_id: id, agent_id: agentId, operation: "reconcile", previous: checked.agent.worker,
+        current: { state: "unassigned" }, result: { type: "written" }, reason: "Original Rex session is absent with no unsettled child work" } });
       return true;
     }, BACKGROUND_CONTEXT);
   }

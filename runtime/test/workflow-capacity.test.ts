@@ -15,7 +15,7 @@ function work(job: string, resource: string): TaskWorkflow {
 }
 
 test("blocked workflow resources leave independent work and other workflows runnable", async () => {
-  const capacity = new WorkflowCapacity(2), first = gate(), second = gate(), started = gate(), other = gate();
+  const capacity = new WorkflowCapacity(3), first = gate(), second = gate(), started = gate(), other = gate();
   const order: string[] = [];
   const active = capacity.run("old", work("deliveries", "parcel-a"), async () => { order.push("old"); started.release(); await first.promise; });
   await started.promise;

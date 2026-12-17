@@ -27,6 +27,63 @@ function batch(events: SourceEvent[], cursor: string): SourceBatch {
     checkpoint: { value: cursor }, coverage: { status: "complete" } };
 }
 
+function gmail(events: SourceEvent[], cursor: string): SourceBatch {
+  const source = { provider: "google", account: "example" };
+  return { ...batch(events, cursor), source, events: events.map(item => ({
+    ...item, version: item.id, source: { ...source, thread_id: item.id },
+  })) };
+}
+
+test("Gmail excerpt coverage can change on overlap without blocking mail or reopening a decision", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "gmail-overlap-")), path = join(directory, "session.sqlite");
+  let app = await open(path);
+  try {
+    const first = event("old", "Same plain text");
+    const excerpt = { ...first, text: first.text + "\n[Excerpt; read the source for the full message.]" };
+    await app.sources.admit(gmail([first], "a"), null);
+    const saved = (await app.sources.events())[0]; assert.ok(saved);
+    await app.sources.decide([saved.key], { type: "dismissed", reason: "Already handled" });
+    const original = (await app.sources.events())[0];
+    await app.session.close(BACKGROUND_CONTEXT); app = await open(path);
+    const routed: string[] = [];
+    app.sources.routeMailWith(async () => async record => { routed.push(record.event.id); return undefined; });
+    const next = event("parcel", "Your items have shipped");
+    const result = await app.sources.admit(gmail([next, excerpt], "b"), { value: "a" });
+    assert.equal(result.new_events, 1);
+    assert.equal(result.state.coverage.status, "complete");
+    assert.deepEqual(result.state.checkpoint, { value: "b" });
+    assert.deepEqual((await app.sources.events({ keys: [saved.key] }))[0], original);
+    const marked = { ...excerpt, id: "marked" };
+    await app.sources.admit(gmail([marked, next], "c"), { value: "b" });
+    const replay = await app.sources.admit(gmail([{ ...marked, text: first.text }], "d"), { value: "c" });
+    assert.equal(replay.checkpoint_advanced, true);
+    assert.deepEqual(routed, ["parcel", "marked"]);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("real Gmail conflicts keep their checkpoint but unrelated messages route exactly once", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "gmail-conflict-")), app = await open(join(directory, "session.sqlite"));
+  try {
+    const saved = event("old", "Original");
+    await app.sources.admit(gmail([saved], "a"), null);
+    const routed: string[] = [];
+    app.sources.routeMailWith(async (_tx, page) => {
+      assert.deepEqual(page.events.map(item => item.id), ["fresh"]);
+      return async record => { routed.push(record.event.id); return undefined; };
+    });
+    const page = gmail([event("duplicate", "First"), event("fresh", "Safe"),
+      event("old", "Edited\n[Excerpt; read the source for the full message.]"), event("duplicate", "Second")], "b");
+    for (const count of [1, 0]) {
+      const result = await app.sources.admit(page, { value: "a" });
+      assert.equal(result.new_events, count);
+      assert.equal(result.state.coverage.status, "unavailable");
+      assert.deepEqual(result.state.checkpoint, { value: "a" });
+    }
+    assert.deepEqual(routed, ["fresh"]);
+    assert.deepEqual((await app.sources.events()).map(item => item.event.text).sort(), ["Original", "Safe"]);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("a conflicting source version blocks only its batch while other source admission continues across reopen", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-source-poll-conflict-")), path = join(directory, "session.sqlite");
   let app = await open(path);

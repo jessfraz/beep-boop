@@ -84,6 +84,44 @@ test("native compaction reduces oversized inputs, arguments and results without 
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
+for (const persistent of [false, true]) test(`bounded compaction ${persistent ? "stops after repeated" : "recovers from a transient"} HTTP/2 failure`, { timeout: 20_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-compaction-transport-")), app = await open(directory);
+  const requests: string[] = [];
+  const error = "Connection error.: Stream closed with error code NGHTTP2_ENHANCE_YOUR_CALM (ERR_HTTP2_STREAM_ERROR)";
+  let charged = 0;
+  try {
+    await seed(app);
+    const before = (await app.root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items;
+    const complete = app.inference.models.completeSimple.bind(app.inference.models);
+    app.inference.models.completeSimple = async (model, context, options) => {
+      const message = await complete(model, context, options);
+      charged += message.usage.totalTokens;
+      return message;
+    };
+    const respond: Parameters<typeof app.faux.setResponses>[0][number] = context => {
+      requests.push(text(context));
+      if (requests.length === 2 || persistent && requests.length > 2) {
+        return fauxAssistantMessage("", { stopReason: "error", errorMessage: error });
+      }
+      return fauxAssistantMessage("Preserve the completed effect and its receipt.");
+    };
+    app.faux.setResponses(Array.from({ length: 80 }, () => respond));
+    const id = await app.root.compact(undefined, BACKGROUND_CONTEXT);
+    const result = await app.session.waitForTask(id, BACKGROUND_CONTEXT);
+    assert.equal(result.state.outcome.status, persistent ? "failed" : "completed");
+    assert.ok(requests[0]); assert.ok(requests[1]);
+    assert.equal(requests.filter(request => request === requests[0]).length, 1, "Never replay a completed fragment");
+    assert.equal(requests.filter(request => request === requests[1]).length, persistent ? 3 : 2, "Retry only the failed fragment");
+    if (persistent) assert.equal(requests.length, 4, "Do not send Pi's oversized fallback or retry indefinitely");
+    const after = (await app.root.entries({}, 100, undefined, BACKGROUND_CONTEXT)).items;
+    assert.deepEqual(after.filter(entry => !CompactionEntry.is(entry)), before);
+    const receipt = (await app.session.snapshot(Failures, app.root.id, id.toString(), BACKGROUND_CONTEXT))?.failure;
+    assert.equal(receipt?.error.detail, persistent ? error : undefined);
+    const usage = (await app.session.snapshot(UsageDoc, app.root.id, BACKGROUND_CONTEXT))?.models["openai/fixture"];
+    assert.equal(usage?.totalTokens, charged);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 const failures: ("length" | "empty" | "tool")[] = ["length", "empty", "tool"];
 for (const failure of failures) {
   test(`an incomplete ${failure} fragment cannot send the original oversized fallback or discard saved work`, { timeout: 15_000 }, async () => {

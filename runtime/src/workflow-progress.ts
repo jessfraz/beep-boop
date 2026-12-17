@@ -5,7 +5,7 @@ import type { JobProgress } from "./generated/JobProgress.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { ScheduledOccurrence } from "./generated/ScheduledOccurrence.js";
 import type { ScheduledJob } from "./generated/ScheduledJob.js";
-import type { TaskStore } from "./tasks.js";
+import { stoppedByUser, type TaskStore } from "./tasks.js";
 import { OrderedIndex } from "./ordered-index.js";
 import { UserNoticeEntry } from "./transcript.js";
 
@@ -13,6 +13,11 @@ const CHECK_INTERVAL = 30_000;
 const CRITICAL_TIMEOUT = 120_000;
 const NORMAL_TIMEOUT = 600_000;
 const BATCH = 32;
+const RECOVERY_CONTEXT = "This owned workflow reached its recorded progress deadline without verified resolution. " +
+  "Inspect its exact retained input, completed tool receipts and current provider evidence. Continue only unfinished authorized work; never repeat uncertain effects. " +
+  "Preserve user decisions and future waiting checks. ";
+const LEGACY_RECOVERY_PROMPT = RECOVERY_CONTEXT + "Use record_task with verified evidence and the actual resolved or waiting state before finishing.";
+const RECOVERY_PROMPT = RECOVERY_CONTEXT + "Conclude with the verified evidence and actual state in the requested structured outcome.";
 type Recovery = { kind: "resume" | "wake"; identity: string } | { kind: "continue"; identity: string; input_id: string; content: string; fingerprint: string };
 type EvidenceRef = { evidence_id: string };
 type Run = {
@@ -117,8 +122,10 @@ export class WorkflowProgress {
                 const futureWait = task.state.state === "waiting" && task.state.next_check !== null && Date.parse(task.state.next_check) > runtime.now();
                 const externalWait = untimedWait(task) && live.runFailure === undefined && !(native?.type === "input" && native.status === "unanswered");
                 return run !== null && run.active && run.recovery?.identity === recovery.identity && run.fingerprint === recovery.fingerprint &&
-                  task.state.state !== "resolved" && !futureWait && !externalWait &&
-                  live.run === undefined && inbox.items.every(item => item.mode === "write");
+                  task.state.state !== "resolved" && !stoppedByUser(task) && !futureWait && !externalWait &&
+                  live.run === undefined && inbox.items.every(item => item.mode === "write") &&
+                  await tx.submissionByRequest(conversation, recovery.input_id) === undefined &&
+                  await tasks.codex?.turnIn(tx, id, recovery.input_id) == null;
               });
               dispatch = current.state.state !== "resolved" && current.pending.some(input => input.id === recovery.input_id);
             }
@@ -156,6 +163,16 @@ export class WorkflowProgress {
     return !!recovery && typeof recovery === "object" && !Array.isArray(recovery) && recovery.kind === "continue" &&
       recovery.identity === run.recovery.identity && recovery.input_id === input.id && recovery.content === input.content;
   }
+  async matchesLegacyRecoveryIn(tx: Tx, task: TaskRecord, input: { id: string; content: string }, original: string, privatelyAdmitted: boolean): Promise<boolean> {
+    // The request identity survived the prompt revision. Either exact body can
+    // prove this is the same recovery, not an unrelated turn with a similar ID.
+    if (original !== input.content && original !== LEGACY_RECOVERY_PROMPT) return false;
+    // The monitor may move to a different deadline after privately admitting
+    // this envelope. The exact private receipt does not depend on that pointer.
+    if (privatelyAdmitted && input.id.startsWith("workflow-reconcile:" + task.id + ":") &&
+        (input.content === RECOVERY_PROMPT || input.content === LEGACY_RECOVERY_PROMPT)) return true;
+    return this.ownsRecoveryIn(tx, task, input);
+  }
   async ownsLegacy(task: TaskRecord): Promise<boolean> {
     const run = (await this.session.snapshot(Runs, task.id, BACKGROUND_CONTEXT))?.run;
     return run != null && run.active && run.conversation_id === task.conversation_id &&
@@ -167,13 +184,20 @@ export class WorkflowProgress {
     if (run.index_key !== null) await this.deadlines.setIn(tx, "due", run.index_key, { id: run.task_id });
   }
   async stopIn(tx: Tx, task: TaskRecord, withdrawn: ReadonlySet<string>): Promise<void> {
+    // A retained follow-up has a different input ID from the original run.
+    // Stop the monitor only after the caller withdrew the last pending input.
+    if (withdrawn.size) await this.retireStoppedIn(tx, task);
+  }
+  async retireStoppedIn(tx: Tx, task: TaskRecord): Promise<boolean> {
+    if (!stoppedByUser(task)) return false;
     const run = (await tx.doc(Runs, task.id, null)).run;
-    if (!run?.active || !run.input_id || !withdrawn.has(run.input_id)) return;
+    if (!run?.active) return false;
     const aggregate = await tx.doc(Jobs, run.job_id, null);
     if (run.status === "overdue") aggregate.overdue--;
     if (run.status === "unavailable") aggregate.unavailable--;
     aggregate.pending--; run.active = false; run.recovery = null; run.alert = null;
     await this.scheduleIn(tx, run, this.now());
+    return true;
   }
   /** This hook shares the task's admission/update commit, including its exact
    * original request ID before the native outbox is consumed. */
@@ -278,6 +302,7 @@ export class WorkflowProgress {
       const state = await tx.doc(Runs, id, null), run = state.run;
       if (run === null || !run.active) return;
       const task = await this.tasks.findIn(tx, id), conversationId = nativeConversation(run.conversation_id);
+      if (task && stoppedByUser(task)) { await this.retireStoppedIn(tx, task); return; }
       const live = await tx.doc(LiveDoc, conversationId), inbox = await tx.doc(InboxDoc, conversationId);
       const native = run.input_id === null ? undefined : await tx.submissionByRequest(conversationId, run.input_id);
       const codex = run.input_id === null ? null : await this.tasks.codex?.turnIn(tx, id, run.input_id);
@@ -351,9 +376,7 @@ export class WorkflowProgress {
         else if (completed != null) {
           const identity = Number.isFinite(wait) ? "wait:" + wait : "completed:" + completed;
           recovery = { kind: "continue", identity, fingerprint: run.fingerprint, input_id: "workflow-reconcile:" + id + ":" + identity,
-            content: "This owned workflow reached its recorded progress deadline without verified resolution. " +
-              "Inspect its exact retained input, completed tool receipts and current provider evidence. Continue only unfinished authorized work; never repeat uncertain effects. " +
-              "Preserve user decisions and future waiting checks. Conclude with the verified evidence and actual state in the requested structured outcome." };
+            content: RECOVERY_PROMPT };
         }
       }
       if (recovery !== undefined && run.recovery?.identity !== recovery.identity) {

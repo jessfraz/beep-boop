@@ -8,11 +8,12 @@ import type { RuntimeRequest } from "./generated/RuntimeRequest.js";
 import type { RuntimeEvent } from "./generated/RuntimeEvent.js";
 import type { RuntimeEventKind } from "./generated/RuntimeEventKind.js";
 import type { ErrorCode } from "./generated/ErrorCode.js";
+import type { TaskRecord } from "./generated/TaskRecord.js";
 import { CoordinatorEnvironment, EnvironmentError } from "./environment.js";
 import { ConversationModels, ModelError } from "./models.js";
 import { ChatGptAuth } from "./auth.js";
 import { validRequest, validEvent, errorEvent, invalidHostReply, protocolLines } from "./protocol.js";
-import { TaskError, TaskStore, type HostCall, type SearchQuery } from "./tasks.js";
+import { owningJobId, TaskError, TaskStore, type HostCall, type SearchQuery } from "./tasks.js";
 import { CodexInbox } from "./codex-inbox.js";
 import { HistoryStore, importedSummary } from "./history.js";
 import { CodexImporter } from "./importer.js";
@@ -60,6 +61,27 @@ function encodeEvent(id: number, event: RuntimeEventKind): { event: RuntimeEvent
   return { event: failure, wire: JSON.stringify({ version: VERSION, id, event: failure } satisfies RuntimeEvent) + "\n" };
 }
 function failure(id: number, code: ErrorCode, message: string): void { emit(id, { type: "failure", code, message }); }
+async function inventoryPage(store: TaskStore, cursor: string): Promise<Extract<RuntimeEventKind, { type: "tasks" }>> {
+  const count = await store.inventoryCount();
+  const continuation = /^(\d+):(\d+)$/.exec(cursor);
+  const start = cursor === "" ? 0 : Number(continuation?.[1]);
+  const end = cursor === "" ? count : Number(continuation?.[2]);
+  if (!Number.isSafeInteger(start) || !Number.isSafeInteger(end) || start > end || end > count) {
+    throw new TaskError("Invalid task inventory cursor");
+  }
+  // Ordinals are append-only. Carry the original upper bound so new tasks
+  // and updates during a list cannot shift which records the client reads.
+  const tasks: TaskRecord[] = [];
+  let next = start, bytes = 0;
+  for await (const task of store.inventoryRange(start, Math.min(start + 128, end))) {
+    const size = Buffer.byteLength(JSON.stringify(task)) + 1;
+    // Leave room for the frame envelope and cursor. The final encoder still
+    // checks a singleton exactly, including its UTF-8 length and newline.
+    if (tasks.length > 0 && bytes + size > MAX_FRAME_BYTES - 1024) break;
+    tasks.push(task); bytes += size; next++;
+  }
+  return { type: "tasks", tasks, ...(next < end ? { cursor: `${next}:${end}` } : {}) };
+}
 const hostRequests = new HostRequests((id, call_id, command) => emit(id, { type: "host_call", call_id, command }),
   (id, call_id) => emit(id, { type: "host_cancel", call_id }));
 const registry = createRegistry();
@@ -90,7 +112,7 @@ function backgroundCall(command: import("./generated/HostCommand.js").HostComman
 }
 
 type Application = TriageApplication & { storage: SqliteStorage; harness: Harness; tasks: TaskStore; resources: ResourceStore;
-  histories: HistoryStore; attachments: AttachmentStore; background: BackgroundScheduler;
+  histories: HistoryStore; attachments: AttachmentStore; background: BackgroundScheduler; browsers: BrowserStore;
   telemetry: DiagnosticsTelemetry; startup: StartupDiagnostics; collectors: SourceCollectors; reviews: SourceReviews; progress: WorkflowProgress };
 async function openApplication(): Promise<Application> {
   const startup = new StartupDiagnostics(state);
@@ -130,7 +152,8 @@ async function openApplication(): Promise<Application> {
   const sourceTools = createSourceTools(sources, executions);
   const resources = new ResourceStore(harness, tasks);
   tasks.guardResources(resources);
-  const browserTools = createBrowserTools(new BrowserStore(harness), executions);
+  const browsers = new BrowserStore(harness, owner => executions.get(owner).browserAccess ?? "normal");
+  const browserTools = createBrowserTools(browsers, executions);
   registry.install(tools.host);
   registry.install(tools.main);
   registry.install(sourceTools.main);
@@ -216,7 +239,7 @@ async function openApplication(): Promise<Application> {
       signal.throwIfAborted();
     },
     jobActor: (job) => openJobActor(job, tasks),
-    async runJob(occurrence, signal, actor) { await runScheduled(occurrence, signal, { session: harness, tasks, sources }, actor); },
+    async runJob(occurrence, signal, actor, explicitRetry) { await runScheduled(occurrence, signal, { session: harness, tasks, sources }, actor, explicitRetry); },
   });
   const jobTools = createJobTools(background, executions); registry.install(jobTools);
   const triageTools = [guidance, tools.host, tools.main, sourceTools.main, browserTools, jobTools];
@@ -231,9 +254,10 @@ async function openApplication(): Promise<Application> {
     const base = await environment.defaultHost(await environment.hosts(job?.cwd ?? "/", null, []));
     if (!base) throw new TaskError("The background execution host is offline");
     const host = { ...base, cwd: job?.cwd ?? base.cwd };
-    return { model, cwd: host.cwd, extensions: privateTools,
+    const browserAccess = await background.browserAccess(job, input.scheduled, owningJobId(task));
+    return { model, cwd: host.cwd, extensions: browserAccess === "none" ? privateTools.filter(tool => tool !== browserTools) : privateTools,
       bind: conversation => executions.bind(conversation.id.toString(), {
-        model, cwd: host.cwd, hosts: [host], default_host: host, origin_host_id: host.host_id, role: "worker",
+        model, browserAccess, cwd: host.cwd, hosts: [host], default_host: host, origin_host_id: host.host_id, role: "worker",
         connectedHosts: () => environment.hosts(host.cwd, host.host_id, [host]),
         project: () => backgroundCall(host.host_id === null ? { type: "project_guidance", cwd: host.cwd } :
           { type: "on_node", host_id: host.host_id, command: { type: "project_guidance", cwd: host.cwd } }, signal),
@@ -278,7 +302,7 @@ async function openApplication(): Promise<Application> {
         JSON.stringify(originals.map(record => ({ key: record.key, event: sourceReviewRecord(record).event })));
     },
   }, backgroundCall);
-  return { ...core, background, triageTools, startup };
+  return { ...core, background, browsers, triageTools, startup };
   }); } catch (error) {
     await harness.close(BACKGROUND_CONTEXT).catch(() => {}); await telemetry.close(); throw error;
   }
@@ -434,13 +458,19 @@ async function handle(request: RuntimeRequest): Promise<void> {
         if (!tasks.codex) throw new TaskError("Native Codex dispatch is unavailable");
         await tasks.codex.bind(command.task_id, command.host_id, command.thread_id); break;
       }
-      case "list_tasks": emit(id, { type: "tasks", tasks: await (await app()).tasks.list() }); break;
+      case "list_tasks": {
+        const { tasks } = await app();
+        emit(id, command.cursor == null ? { type: "tasks", tasks: await tasks.list() } : await inventoryPage(tasks, command.cursor));
+        break;
+      }
       case "list_resources": emit(id, { type: "resources", resources: await (await app()).resources.list() }); break;
       case "collect_resources": emit(id, { type: "resources", resources: await (await app()).resources.collect(command.host_id, (operation) => hostRequests.call(id, operation)) }); break;
       case "search_tasks": emit(id, { type: "tasks", tasks: await (await app()).tasks.search(command.query) }); break;
       case "stop_task": {
-        const { tasks } = await app(), task = await tasks.get(command.task_id);
-        if (!await tasks.interruptBackground(task.conversation_id)) throw new TaskError("This task has no admitted work to stop");
+        const { tasks, browsers } = await app(), task = await tasks.get(command.task_id);
+        const stopped = await tasks.interruptBackground(task.conversation_id);
+        const released = await browsers.releaseStopped(await tasks.get(task.id), backgroundCall);
+        if (!stopped && !released) throw new TaskError("This task has no admitted work to stop");
         break;
       }
       case "read_task": {

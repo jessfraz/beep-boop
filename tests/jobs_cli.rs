@@ -257,7 +257,7 @@ impl Fixture {
         self.events(&["tasks", "list"])
             .into_iter()
             .find_map(|event| match event {
-                RuntimeEventKind::Tasks { tasks } => Some(tasks),
+                RuntimeEventKind::Tasks { tasks, .. } => Some(tasks),
                 _ => None,
             })
             .expect("Tasks must return the ordinary task inventory")

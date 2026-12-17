@@ -67,13 +67,19 @@ export class PartitionedRecords<T extends JsonObject> {
     for (const slot of slots) if (slot !== undefined && slot.value !== null) selected.push({ ordinal: slot.ordinal, value: slot.value });
     return selected.sort((left, right) => right.ordinal - left.ordinal).map(slot => slot.value);
   }
-  async *values(session: Harness, reverse = false): AsyncIterable<T> {
-    const directory = await session.snapshot(this.directory, BACKGROUND_CONTEXT);
-    const count = directory?.count ?? 0, pages = Math.ceil(count / PAGE_SIZE);
-    for (let offset = 0; offset < pages; offset += 1) {
-      const page = reverse ? pages - 1 - offset : offset;
+  async count(session: Harness): Promise<number> {
+    return (await session.snapshot(this.directory, BACKGROUND_CONTEXT))?.count ?? 0;
+  }
+  async *values(session: Harness, reverse = false, range?: { start: number; end: number }): AsyncIterable<T> {
+    const start = range?.start ?? 0, count = range?.end ?? await this.count(session);
+    const first = Math.floor(start / PAGE_SIZE), pages = Math.ceil(count / PAGE_SIZE);
+    for (let offset = 0; offset < pages - first; offset += 1) {
+      const page = reverse ? pages - 1 - offset : first + offset;
       const saved = await session.snapshot(this.pages, String(page), BACKGROUND_CONTEXT);
-      const keys = [...saved?.keys ?? []];
+      const base = page * PAGE_SIZE;
+      const from = Math.max(start - base, 0), to = Math.min(count - base, PAGE_SIZE);
+      const keys = saved?.keys.slice(from, to) ?? [];
+      if (keys.length !== to - from) throw new Error("Partitioned record directory is incomplete");
       if (reverse) keys.reverse();
       for (const key of keys) {
         const value = await this.get(session, key);

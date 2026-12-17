@@ -35,7 +35,7 @@ function eventCursor(value: unknown): value is EventCursor {
 }
 type DueTask = { id: string; next_check: string };
 type TriageWork = { id: string; events: string[]; due: DueTask[]; attempt: number; content: string | null; model?: ModelSelection };
-type MailRouter = (tx: Tx, batch: SourceBatch) => Promise<((record: StoredEvent) => Promise<string | undefined>) | undefined>;
+type MailRouter = (tx: Tx, batch: SourceBatch, lastCompletedAt?: number) => Promise<((record: StoredEvent) => Promise<string | undefined>) | undefined>;
 type Journal = { sources: SourceState[]; events: StoredEvent[]; conversation_id: string | null; active: TriageWork | null;
   last_claimed_source?: SourceKey; next_event?: Record<string, "oldest" | "newest"> };
 const OUTCOMES: SourceKey = { provider: "task_outcomes", account: "local" };
@@ -65,10 +65,17 @@ function checkpoint(value: SourceCheckpoint | null | undefined): string | null {
 function eventKey(event: SourceEvent): string {
   return createHash("sha256").update(JSON.stringify([event.source.provider, event.source.account, event.id, event.version])).digest("hex");
 }
+// Gmail clips plain text and HTML against one budget. A change in HTML
+// coverage can toggle this adapter suffix without changing the text at all.
+const gmailExcerpt = "\n[Excerpt; read the source for the full message.]";
+function sameText(left: SourceEvent, right: SourceEvent): boolean {
+  return left.text === right.text || left.source.provider === "google" &&
+    (left.text + gmailExcerpt === right.text || right.text + gmailExcerpt === left.text);
+}
 function sameEvent(left: SourceEvent, right: SourceEvent): boolean {
   // Provider time enriches scheduling; it does not change immutable source content.
   return left.id === right.id && left.version === right.version && sameSource(left.source, right.source) &&
-    left.source.thread_id === right.source.thread_id && left.title === right.title && left.text === right.text;
+    left.source.thread_id === right.source.thread_id && left.title === right.title && sameText(left, right);
 }
 
 /** Outcome references remain complete in the journal. Model-facing reads need
@@ -488,8 +495,9 @@ export class SourceJournal {
           if (saved !== undefined) records.set(key, saved);
         }
       }
-      const changed: string[] = [];
-      const conflict = batch.events.some((event) => {
+      const previous = journal.sources.find((state) => sameSource(state.source, batch.source));
+      const changed = new Set<string>(), conflicts = new Set<string>();
+      for (const event of batch.events) {
         const key = eventKey(event);
         let original = originals.get(key);
         if (original === undefined) {
@@ -505,15 +513,20 @@ export class SourceJournal {
           if (unchanged && legacyRecord !== undefined) records.set(key, legacyRecord);
         }
         originals.set(key, event);
-        if (original === undefined || sameEvent(original, event)) return false;
-        if (original.source.thread_id !== event.source.thread_id) changed.push("thread_id");
-        if (original.title !== event.title) changed.push("title");
-        if (original.text !== event.text) changed.push("text");
-        return true;
-      });
-      const routeMail = !conflict && journal.active === null && batch.source.provider === "google" && batch.events.length > 0
-        ? await this.mailRouter?.(tx, batch) : undefined;
-      for (const event of conflict ? [] : batch.events) {
+        if (original === undefined || sameEvent(original, event)) continue;
+        if (original.source.thread_id !== event.source.thread_id) changed.add("thread_id");
+        if (original.title !== event.title) changed.add("title");
+        if (!sameText(original, event)) changed.add("text");
+        conflicts.add(key);
+      }
+      // Gmail originals are independent. Keep a failed checkpoint for retry,
+      // but never route either copy of an ambiguous ID or strand its neighbors.
+      const mail = batch.source.provider === "google";
+      const events = conflicts.size === 0 ? batch.events : mail
+        ? batch.events.filter(event => !conflicts.has(eventKey(event))) : [];
+      const routeMail = journal.active === null && mail && events.length > 0
+        ? await this.mailRouter?.(tx, { ...batch, events }, previous?.last_completed_at) : undefined;
+      for (const event of events) {
         await rememberSlackAttentionIn(tx, event);
         const key = eventKey(event);
         const saved = records.get(key);
@@ -542,15 +555,14 @@ export class SourceJournal {
           }
         }
       }
-      const previous = journal.sources.find((state) => sameSource(state.source, batch.source));
       const previousValue = checkpoint(previous?.checkpoint);
       if (previousValue !== checkpoint(expected)) {
         if (previous === undefined) journal.sources.push({ source: batch.source, checkpoint: null,
           coverage: { status: "unavailable", message: "The source cursor baseline changed; a current read is required" }, checked_at: Date.now() });
         return { new_events, checkpoint_advanced: false };
       }
-      const coverage: SourceCoverage = conflict
-        ? { status: "unavailable", message: `Source content changed without a new version (${changed.join(", ")}); checkpoint retained.` }
+      const coverage: SourceCoverage = conflicts.size > 0
+        ? { status: "unavailable", message: `Source content changed without a new version (${[...changed].join(", ")}); checkpoint retained.` }
         : batch.coverage;
       const complete = coverage.status === "complete" || coverage.status === "more";
       const next = complete ? batch.checkpoint ?? previous?.checkpoint ?? null : previous?.checkpoint ?? null;
@@ -824,15 +836,19 @@ export class SourceJournal {
     }
   }
   async notify(conversationId: string, callId: string, keys: readonly string[], taskId: string | null,
-    text: string, emit?: (task: string | null, text: string) => void): Promise<NoticePublication> {
+    text: string, emit?: (task: string | null, text: string) => void, decisionKey?: string): Promise<NoticePublication> {
     const records = await this.events({ keys, limit: 100 });
     if (new Set(keys).size !== records.length) throw new TaskError("Notification refers to unknown source events");
     if (taskId !== null) await this.tasks.get(taskId);
     const conversation = await this.tasks.conversation(conversationId);
     const origin = await this.tasks.origin(conversation, callId);
     const lineage = await this.tasks.noticeOrigin(conversation, origin.id);
+    if (decisionKey !== undefined && (taskId === null || lineage === undefined || !decisionKey.trim())) {
+      throw new TaskError("A notice decision key requires an owned workflow input and a nonempty key");
+    }
     const publication = await publishMainNotice(this.session, conversation, origin, taskId, records.map((record) => record.event.source),
-      { key: callId, text, inboxOnly: this.tasks.codex !== undefined, events: records.map((record) => record.event), ...(lineage === undefined ? {} : { origin: lineage }) });
+      { key: callId, text, inboxOnly: this.tasks.codex !== undefined, events: records.map((record) => record.event),
+        ...(lineage === undefined ? {} : { origin: lineage }), ...(decisionKey === undefined ? {} : { decisionKey: decisionKey.trim() }) });
     if (publication === "published") emit?.(taskId, text);
     return publication;
   }
@@ -843,6 +859,7 @@ function output(value: unknown): ToolExecutionResult {
 }
 
 const noticeResult: Record<NoticePublication, string> = {
+  excluded: "Not published: this falls under an Inbox exclusion. Do not rephrase or follow up on it. Submit only independent, in-scope actions.",
   published: "Published to the main chat.",
   already_published: "Already published to the main chat.",
   queued: "Queued for the main chat; not yet delivered.",
@@ -869,7 +886,10 @@ export function createSourceTools(journal: SourceJournal, executions: Executions
     } });
   const notifyUser = defineTool({ name: "notify_user", replay: "safe",
     description: "Publish a brief useful update or necessary user question to the main chat while work continues. Stay quiet for routine progress or receipts; do not request approval again for already authorized work.",
-    parameters: Type.Object({ text: Type.String({ minLength: 1, maxLength: 4000 }) }, { additionalProperties: false }),
+    parameters: Type.Object({ text: Type.String({ minLength: 1, maxLength: 4000 }),
+      decision_key: Type.Optional(Type.String({ minLength: 1, maxLength: 512,
+        description: "For configured workflows, use the same stable key for an unchanged decision across inputs and runs. Base it on the verified original case and required action, not this task or call. Use a new key only if the required action materially changes." })),
+    }, { additionalProperties: false }),
     async execute(args, api) {
       const id = api.conversationId.toString(), execution = executions.get(id);
       const task = id === ROOT_CONVERSATION_ID.toString() || execution.role === "triage"
@@ -878,7 +898,7 @@ export function createSourceTools(journal: SourceJournal, executions: Executions
       if (text.length === 0) throw new TaskError("A user update needs actionable text");
       // The native tool call owns publication and its stable replay identity.
       // Canonical main observers deliver it; no second callback is emitted.
-      const publication = await journal.notify(id, api.callId, [], task?.id ?? null, text);
+      const publication = await journal.notify(id, api.callId, [], task?.id ?? null, text, undefined, args.decision_key);
       return output(noticeResult[publication]);
     } });
   const main = defineExtension({ name: "source-tools", tools: [read, notifyUser,

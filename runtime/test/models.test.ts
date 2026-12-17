@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdtemp, readFile, readdir, rm, writeFile } from "node:fs/promises";
 import { createServer, type ServerResponse } from "node:http";
+import { createServer as createTlsServer } from "node:tls";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -126,6 +127,33 @@ function complete(response: ServerResponse): void {
   response.writeHead(200, { "content-type": "text/event-stream" });
   response.end(events.map((event) => "data: " + JSON.stringify(event) + "\n\n").join(""));
 }
+
+test("OpenAI summaries offer only HTTP/1.1 on the model connection", { timeout: 10_000 }, async () => {
+  const offers: string[][] = [];
+  // Stop at ClientHello: no test certificate, real credentials or live provider.
+  const server = createTlsServer({ ALPNCallback: ({ protocols }) => {
+    offers.push([...protocols]);
+    return undefined;
+  } });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  const directory = await mkdtemp(join(tmpdir(), "agent-model-transport-"));
+  const models = builtinModels();
+  const app = await open(directory, models);
+  try {
+    const address = server.address(); assert.ok(address !== null && typeof address !== "string");
+    const original = models.getModel("openai", DEFAULT_MODEL.model_id); assert.ok(original);
+    const model = { ...original, baseUrl: `https://127.0.0.1:${address.port}/v1` };
+    const result = await models.completeSimple(model, { messages: [
+      { role: "user", content: "Summarize.", timestamp: 1 },
+    ] }, { apiKey: "sk-synthetic", maxRetries: 0, transport: "sse" });
+    assert.equal(result.stopReason, "error");
+    assert.deepEqual(offers, [["http/1.1"]]);
+  } finally {
+    server.close();
+    await app.session.close(BACKGROUND_CONTEXT);
+    await rm(directory, { recursive: true, force: true });
+  }
+});
 
 test("a model switch during authentication does not rewrite or fail an already chosen request", { timeout: 10_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-model-change-")), requests: WireRequest[] = [];

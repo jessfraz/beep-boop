@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { Agent } from "undici";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { getSupportedThinkingLevels, type Api, type AuthResult, type Model, type MutableModels, type ProviderRequestOptions, type ProviderStreams } from "@earendil-works/pi-ai";
 import { builtinModels, getBuiltinProviders } from "@earendil-works/pi-ai/providers/all";
@@ -51,9 +52,16 @@ function provider(value: unknown): value is ModelProvider { return PROVIDERS.som
 function reasoning(value: unknown): value is Reasoning { return MODEL_THINKING_LEVELS.some((level) => level === value); }
 function supportsFast(model: Model<Api>): boolean { return model.provider === "openai" && model.api === "openai-responses"; }
 
+// Isolate long-lived OpenAI streams from HTTP/2 session resets. Preserve
+// cancellation and caller-provided transports without modifying global fetch.
+const modelConnections = new Agent({ allowH2: false });
+const modelFetch: typeof fetch = (input, init = {}) =>
+  globalThis.fetch(input, Object.assign({}, init, { dispatcher: modelConnections }));
+
 /** Request the complete exposed explanation once, before every client receives Pi's output. */
 function withDetailedReasoning(native: ProviderStreams["streamSimple"]): ProviderStreams["streamSimple"] {
   return (model, context, options) => native(model, context, { ...options,
+    fetch: options?.fetch ?? modelFetch,
     onPayload: async (payload, actual) => {
       const previous = await options?.onPayload?.(payload, actual);
       const selected = previous === undefined ? payload : previous;

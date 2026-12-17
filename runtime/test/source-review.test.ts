@@ -122,6 +122,31 @@ async function open(path: string, options: SourceReviewOptions = {}, workflows: 
   return { session, storage, database, tasks, sources, reviews, faux, bound, registry, executions };
 }
 
+test("critical mail arriving during an outage goes directly to its owner, not historical backfill", async t => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-recovered-mail-"));
+  const job: ScheduledJobStatus["job"] = { id: "deliveries", title: "Deliveries", prompt: "Verify shipping.",
+    model: fixtureModel, priority: "critical", timezone: "UTC", schedules: [], revision: "one", cwd: "/workspace/example",
+    mail_routes: [{ account: "example", all_of: ["your shipment is on its way", "tracking number"] }] };
+  const app = await open(join(directory, "session.sqlite"), {}, [{ job, schedules: [] }]);
+  try {
+    const now = Date.now(), hour = 3_600_000;
+    const message = (id: string, age: number) => ({
+      ...event(id, id, "Your shipment is on its way. Tracking number attached.", "google"),
+      occurred_at: now - age * hour,
+    });
+    const earlier = t.mock.method(Date, "now", () => now - 4 * hour);
+    await admit(app.sources, [message("archive", 30)]);
+    earlier.mock.restore();
+    const recovered = message("delayed", 2);
+    await admit(app.sources, [recovered, message("historical", 10)]);
+    await admit(app.sources, [recovered]);
+    const owners = (await app.tasks.list()).filter(task => task.workflow?.job.id === job.id);
+    assert.equal(owners.length, 1);
+    assert.deepEqual(owners[0]?.sources, [recovered.source]);
+    assert.equal(owners[0]?.pending.length, 1);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("a configured mail route hands off one exact pitch before running general review", { timeout: 15_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-direct-mail-route-"));
   const schedule = { model: fixtureModel, timezone: "UTC", schedules: [], revision: "one", cwd: "/workspace/example" };

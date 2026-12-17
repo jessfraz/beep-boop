@@ -1932,6 +1932,25 @@
         "gaps"
       ]
     },
+    "InboxExclusion": {
+      "description": "For each group, at least one whole phrase must occur in the notice.",
+      "type": "object",
+      "properties": {
+        "all_of": {
+          "type": "array",
+          "items": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          }
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "all_of"
+      ]
+    },
     "InferenceClass": {
       "type": "string",
       "enum": [
@@ -3198,6 +3217,12 @@
         {
           "type": "object",
           "properties": {
+            "cursor": {
+              "type": [
+                "string",
+                "null"
+              ]
+            },
             "tasks": {
               "type": "array",
               "items": {
@@ -3378,6 +3403,15 @@
         },
         "id": {
           "$ref": "#/$defs/JobId"
+        },
+        "inbox_exclusions": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "items": {
+            "$ref": "#/$defs/InboxExclusion"
+          }
         },
         "mail_routes": {
           "type": [

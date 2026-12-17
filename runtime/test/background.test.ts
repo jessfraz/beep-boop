@@ -534,3 +534,66 @@ test("interrupted job retry creates new native work once while another job stays
     await rm(directory, { recursive: true, force: true });
   }
 });
+
+test("one queue sweep replaces old and new per-item timers without losing evidence or independent checks", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-queue-sweep-")), clock = new FakeClock();
+  let app = await openBackground(directory, clock);
+  const old = exampleJob(), other = { ...old, id: "another-job" };
+  const sweep = { ...exampleJob("two"), schedules: old.schedules.map(schedule => ({ ...schedule, id: "queue-sweep" })) };
+  const next = new Date(START + DAY).toISOString();
+  async function wait(job: typeof old, work_key: string) {
+    const task = await app.tasks.create({ title: job.title, outcome: job.prompt, execution: "coordinator",
+      workflow: { job, owner_task_id: job.id, work_key } });
+    await app.session.commit(tx => app.tasks.updateIn(tx, task.id, saved => {
+      saved.state = { state: "waiting", actor: "Merchant", next_check: next };
+      saved.summary = "Waiting for paid evidence";
+    }), BACKGROUND_CONTEXT);
+    return task.id;
+  }
+  try {
+    await app.scheduler.syncJobs([old, other]);
+    const ids = [];
+    for (let i = 0; i < 8; i++) ids.push(await wait(old, (i < 2 ? "occurrence:" : "source:") + i));
+    const independent = await wait(other, "source:item");
+    assert.equal((await app.tasks.dueChecks(START + DAY)).length, 9);
+    await app.scheduler.start({ poll_interval_seconds: 60, sources: false, jobs: [sweep, other] });
+    await pump(async () => (await app.scheduler.getJob(sweep.id)).schedules[0]?.next_at === START + DAY);
+    assert.equal(await app.scheduler.browserAccess(old, undefined), "none");
+    assert.equal(await app.scheduler.browserAccess(other, undefined), "normal");
+    assert.equal(await app.scheduler.browserAccess(sweep, { id: "pass", job: sweep, schedule_id: "queue-sweep", scheduled_at: START + DAY }), "sweep");
+    ids.push(await wait(sweep, "source:new"), await wait(old, "source:in-flight"));
+    await app.session.close(BACKGROUND_CONTEXT);
+    app = await openBackground(directory, clock);
+    await app.scheduler.start({ poll_interval_seconds: 60, sources: false, jobs: null });
+    assert.deepEqual((await app.tasks.dueChecks(START + DAY)).map(entry => entry.id), [independent]);
+    for (const id of ids) {
+      const saved = await app.tasks.get(id);
+      assert.equal(saved.summary, "Waiting for paid evidence");
+      assert.deepEqual(saved.state, { state: "waiting", actor: "Merchant", next_check: null });
+    }
+    clock.advance(DAY);
+    await pump(async () => (await app.receipts())?.jobs.length === 2);
+    assert.deepEqual((await app.receipts())?.jobs.filter(run => run.job.id === sweep.id).map(run => run.schedule_id), ["queue-sweep"]);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a sweep replaces the canonical pre-workflow timer but not a similarly named or nonlocal task", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-sweep-owner-")), clock = new FakeClock();
+  const app = await openBackground(directory, clock), old = exampleJob();
+  const sweep = { ...old, schedules: old.schedules.map(schedule => ({ ...schedule, id: "queue-sweep" })) };
+  try {
+    const next = new Date(START + DAY).toISOString();
+    async function legacy(account: string) {
+      const task = await app.tasks.create({ title: old.title, outcome: old.prompt, sources: [
+        { provider: "scheduled_jobs", account, thread_id: old.id }, { provider: "mail", account, thread_id: "evidence" }] });
+      await app.tasks.update(task.id, saved => { saved.state = { state: "waiting", actor: "provider", next_check: next }; });
+      return task.id;
+    }
+    const original = await legacy("local"), other = await legacy("remote");
+    await app.scheduler.syncJobs([sweep]);
+    assert.equal(await app.scheduler.browserAccess(undefined, undefined, old.id), "none");
+    assert.deepEqual((await app.tasks.dueChecks(START + DAY)).map(entry => entry.id), [other]);
+    assert.deepEqual((await app.tasks.get(original)).state, { state: "waiting", actor: "provider", next_check: null });
+    assert.equal((await app.tasks.get(original)).sources.length, 2);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});

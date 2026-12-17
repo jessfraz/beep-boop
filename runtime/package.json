@@ -21,7 +21,8 @@
     "ajv": "^8.17.1",
     "openid-client": "^6.9.1",
     "playwright-core": "1.66.0",
-    "typebox": "1.4.8"
+    "typebox": "1.4.8",
+    "undici": "8.12.2"
   },
   "devDependencies": {
     "@types/node": "^26.6.12",

@@ -4,8 +4,10 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
+import { BackgroundScheduler } from "../src/background.js";
 import { openJobActor, runScheduled, scheduledTaskId } from "../src/scheduled.js";
 import { UserNoticeEntry } from "../src/transcript.js";
+import { DAY, FakeClock, planned, pump } from "./fixtures/background-runtime.js";
 import { piJobs, openScheduled, scheduledOccurrence } from "./fixtures/scheduled-runtime.js";
 
 test("offline cron work retains its exact occurrence; independent runs retain private Pi logs", async () => {
@@ -37,6 +39,34 @@ test("offline cron work retains its exact occurrence; independent runs retain pr
     assert.notEqual(native.starts[0]?.conversation_id, native.starts[1]?.conversation_id);
     assert.deepEqual(first.pending, []); assert.equal(first.state.state, "resolved");
     assert.equal((await app.sources.events({ provider: "task_outcomes", thread_id: first.id, pending: true })).length, 1);
+    const root = await app.session.root(BACKGROUND_CONTEXT);
+    assert.equal((await root.entries({}, 50, undefined, BACKGROUND_CONTEXT)).items.filter(UserNoticeEntry.is).length, 0);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("job status reads the quiet occurrence's recorded result rather than a later task summary", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-native-status-")), clock = new FakeClock();
+  const app = await openScheduled(directory, "original", clock), native = piJobs(app);
+  const job = scheduledOccurrence.job;
+  const scheduler = new BackgroundScheduler(app.session, app.registry, app.tasks, {
+    plan: async (cadence, after, now) => planned(cadence, after, now),
+    refreshSources: async () => {}, triageSources: async () => {}, collectResources: async () => {}, indexHistory: async () => {},
+    runJob: (occurrence, signal, actorId) => runScheduled(occurrence, signal, app, actorId),
+  });
+  try {
+    const summary = "The provider receipt was verified and no action was needed.";
+    native.answer = () => JSON.stringify({ summary, state: { state: "resolved", evidence: "Provider readback" } });
+    await scheduler.start({ poll_interval_seconds: 60, sources: false, jobs: [job] });
+    await pump(async () => (await scheduler.getJob(job.id)).schedules[0]?.next_at !== null);
+    clock.advance(DAY);
+    await pump(async () => (await scheduler.getJob(job.id)).last_run?.state.status === "completed");
+    const run = (await scheduler.getJob(job.id)).last_run;
+    assert.ok(run?.task_id);
+    await app.tasks.enqueuePrivate(run.task_id, { id: "later-check", content: "Check new evidence." });
+    native.answer = () => "A later follow-up recorded a different result.";
+    await app.tasks.runBackground(run.task_id);
+    assert.equal((await app.tasks.get(run.task_id)).summary, "A later follow-up recorded a different result.");
+    assert.equal((await scheduler.getJob(job.id)).last_run?.output, summary);
     const root = await app.session.root(BACKGROUND_CONTEXT);
     assert.equal((await root.entries({}, 50, undefined, BACKGROUND_CONTEXT)).items.filter(UserNoticeEntry.is).length, 0);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }

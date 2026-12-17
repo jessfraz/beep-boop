@@ -26,7 +26,7 @@ import { importedSummary } from "./history.js";
 import { withHistoryLookup } from "./history-lookup.js";
 import type { BackgroundScheduler } from "./background.js";
 
-export type Execution = { model?: ModelSelection; cwd: string; hosts: WorkerHost[]; default_host?: WorkerHost | null; call: HostCall; role?: "worker" | "triage" | "review";
+export type Execution = { browserAccess?: import("./browser-traffic.js").BrowserAccess; model?: ModelSelection; cwd: string; hosts: WorkerHost[]; default_host?: WorkerHost | null; call: HostCall; role?: "worker" | "triage" | "review";
   origin_host_id?: string | null; connectedHosts?: () => Promise<WorkerHost[]>;
   search?: SearchQuery;
   project?: () => Promise<HostResult>;
