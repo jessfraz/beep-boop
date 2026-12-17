@@ -48,6 +48,7 @@ import type { TaskExecution } from "./generated/TaskExecution.js";
 import type { TaskWorkflow } from "./generated/TaskWorkflow.js";
 import { PiWork, type PiEnvironment } from "./pi-work.js";
 import { CodexWork, type CodexTransport } from "./codex-work.js";
+import { ProviderCapacity } from "./provider-capacity.js";
 import { WorkflowCapacity } from "./workflow-capacity.js";
 import { excludedFromInbox } from "./inbox-policy.js";
 import type { WorkflowProgress } from "./workflow-progress.js";
@@ -395,7 +396,17 @@ export class TaskStore {
   private inspectLegacyWorker?: (command: HostCommand, signal: AbortSignal) => Promise<HostResult>;
   useCodex(transport: CodexTransport, inspectLegacyWorker?: (command: HostCommand, signal: AbortSignal) => Promise<HostResult>): void {
     this.codex = new CodexWork(this, transport);
-    if (inspectLegacyWorker) this.inspectLegacyWorker = inspectLegacyWorker;
+    if (inspectLegacyWorker) {
+      // Recovery can wake hundreds of independent tasks at once. Keep Rex
+      // probes below the worker limit and leave host receipts for live mail.
+      const probes = new ProviderCapacity(16, 4);
+      this.inspectLegacyWorker = async (command, signal) => {
+        if (command.type !== "on_node") throw new TaskError("A worker probe requires its original host");
+        const release = await probes.acquire(command.host_id, signal);
+        try { signal.throwIfAborted(); return await inspectLegacyWorker(command, signal); }
+        finally { release(); }
+      };
+    }
   }
   async listNotices(after: string | null): Promise<{ notices: { id: string; task_id: string | null; text: string }[]; cursor: string | null }> {
     let cursor: Cursor | undefined;

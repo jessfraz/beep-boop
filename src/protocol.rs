@@ -13,6 +13,8 @@ use ts_rs::TS;
 use uuid::Uuid;
 
 pub const PROTOCOL_VERSION: u32 = 1;
+/// Shared across all Pi callers, including private background work.
+pub const MAX_PENDING_HOST_CALLS: usize = 128;
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
 pub struct TelemetryStatus {

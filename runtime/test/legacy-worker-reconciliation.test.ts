@@ -61,6 +61,36 @@ async function queued(app: App, conversationId: string, requestId: string, place
   }, BACKGROUND_CONTEXT);
 }
 
+test("legacy reconciliation leaves room for other hosts and drops cancelled probes before dispatch", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "probe-burst-")), app = await openScheduled(directory);
+  const held = gate(), calls: string[] = [];
+  try {
+    const original = await task(app, true), record = await app.tasks.get(original.id);
+    app.tasks.useCodex(native([]), async command => {
+      assert.ok(command.type === "on_node" && command.command.type === "inspect_legacy_worker");
+      calls.push(command.command.binding.block_id);
+      if (command.host_id === host.host_id) await held.promise;
+      return { type: "legacy_worker_absent", absent: false };
+    });
+    const probe = (target: string, block_id: string, signal = new AbortController().signal) =>
+      app.tasks.prepareCodexQueue({ ...record, worker: { state: "bound", allocation_id: block_id,
+        host: { ...host, host_id: target }, binding: { ...binding, host_id: target, block_id } } }, signal);
+    const pending = Array.from({ length: 160 }, (_, i) =>
+      assert.rejects(probe(host.host_id, String(i)), /absence could not be verified/));
+    const cancelled = new AbortController();
+    const withdrawn = assert.rejects(probe(host.host_id, "withdrawn", cancelled.signal), /abort/i);
+    await assert.rejects(probe("other", "independent"), /absence could not be verified/);
+    const active = calls.length;
+    cancelled.abort();
+    held.resolve();
+    await Promise.all([...pending, withdrawn]);
+    assert.ok(active > 1 && active <= 17, "recovery must reserve capacity for ordinary host calls");
+    assert.equal(calls.length, 161);
+    assert.equal(new Set(calls).size, 161);
+    assert.ok(!calls.includes("withdrawn"));
+  } finally { held.resolve(); await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
 for (const bound of [true, false]) test(`a fresh job continues the exact unplaced Pi admission once across restart, bound=${bound}`, async () => {
   const directory = await mkdtemp(join(tmpdir(), "reconcile-worker-")); let app = await openScheduled(directory);
   const starts: string[] = []; let probes = 0;

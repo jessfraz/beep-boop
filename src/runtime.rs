@@ -439,7 +439,16 @@ async fn run_actor<R: AsyncBufRead + Unpin>(
                         let command = *command;
                         let id = next_id;
                         next_id = id.checked_add(1).context("Runtime request IDs exhausted")?;
-                        let (sender, events) = mpsc::channel(64);
+                        // Pi can emit every outstanding host call and its cancellation
+                        // before the background owner gets another turn. Reserve the
+                        // full burst plus failure/done. Waiting here for a reader would
+                        // deadlock it while it waits for this actor to write a reply.
+                        let capacity = if lifecycle == RequestLifecycle::Background {
+                            2 * crate::protocol::MAX_PENDING_HOST_CALLS + 2
+                        } else {
+                            64
+                        };
+                        let (sender, events) = mpsc::channel(capacity);
                         let trace = Trace::new(&command);
                         diagnostics.record(id, &trace, DiagnosticEvent::RequestReceived);
                         outgoing = Some(PendingWrite::new(RuntimeRequest { version: PROTOCOL_VERSION, id, command }, trace.clone(),
@@ -603,6 +612,62 @@ mod tests {
     use std::time::Duration;
     use tokio::io::{AsyncWriteExt, BufReader};
     use tokio::time::timeout;
+
+    #[tokio::test]
+    async fn recovery_burst_keeps_background_calls_cancellations_and_replies_attached() {
+        use crate::{
+            background::BackgroundSettings,
+            protocol::{HostResult, RuntimeCommand, RuntimeEventKind},
+            runtime::Runtime,
+        };
+        let state = tempfile::tempdir().unwrap();
+        let script = state.path().join("burst.mjs");
+        std::fs::write(
+            &script,
+            r#"
+import {createInterface} from 'node:readline';
+const emit = (id,event) => process.stdout.write(JSON.stringify({version:1,id,event})+'\n');
+const outstanding = new Set();
+for await (const line of createInterface({input: process.stdin})) {
+  const {id,command} = JSON.parse(line);
+  if (command.type === 'run_background') {
+    for (let n = 0; n < 128; n++) {
+      const call_id = String(n);
+      outstanding.add(call_id);
+      emit(id,{type:'host_call',call_id,command:{type:'machine_snapshot'}});
+    }
+    for (const call_id of outstanding) emit(id,{type:'host_cancel',call_id});
+  } else if (command.type === 'status') {
+    emit(id,{type:'done'});
+  } else if (command.type === 'host_reply') {
+    if (command.result.type !== 'written') continue;
+    if (!outstanding.delete(command.call_id)) throw Error('Duplicate receipt');
+    if (!outstanding.size) emit(id,{type:'done'});
+  }
+}
+"#,
+        )
+        .unwrap();
+        let runtime = Runtime::start(&script, state.path()).unwrap();
+        timeout(Duration::from_secs(5), async {
+            let mut background = runtime.request(RuntimeCommand::RunBackground {
+                settings: BackgroundSettings { poll_interval_seconds: 60, sources: true, jobs: None },
+            }).await.unwrap();
+            // Wait for a later frame before reading anything from the background
+            // channel. This also proves an idle reader cannot stall other calls.
+            let mut status = runtime.request(RuntimeCommand::Status).await.unwrap();
+            assert!(matches!(status.events.recv().await, Some(RuntimeEventKind::Done)));
+            for n in 0..128 {
+                assert!(matches!(background.events.recv().await, Some(RuntimeEventKind::HostCall { call_id, .. }) if call_id == n.to_string()), "lost host call {n}");
+            }
+            for n in 0..128 {
+                assert!(matches!(background.events.recv().await, Some(RuntimeEventKind::HostCancel { call_id }) if call_id == n.to_string()), "lost cancellation {n}");
+                runtime.reply(background.request_id, n.to_string(), HostResult::Written).await.unwrap();
+            }
+            assert!(matches!(background.events.recv().await, Some(RuntimeEventKind::Done)));
+        }).await.unwrap();
+        runtime.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn native_duplex_backpressure_keeps_stdout_readable_during_a_partial_command_write() {

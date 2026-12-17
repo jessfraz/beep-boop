@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { resolve } from "node:path";
+import { MAX_PENDING_HOST_CALLS } from "./generated/host-limits.js";
 import { MAX_ATTACHMENTS } from "./generated/attachment-limits.js";
 import { awaitWithContext, BACKGROUND_CONTEXT, type Context } from "@earendil-works/chord/context";
 import { Type } from "typebox";
@@ -160,7 +161,7 @@ export class HostRequests {
   call(request: number, command: HostCommand, signal?: AbortSignal): Promise<HostResult> {
     if (signal?.aborted) return Promise.reject(new TaskError("This actor stopped before the host operation started"));
     if (this.cancelled.has(request)) return Promise.reject(new TaskError("This turn was interrupted before the host operation started"));
-    if (this.pending.size >= 128) return Promise.reject(new TaskError("Too many pending host operations"));
+    if (this.pending.size >= MAX_PENDING_HOST_CALLS) return Promise.reject(new TaskError("Too many pending host operations"));
     const call = randomUUID();
     return new Promise<HostResult>((resolve, reject) => {
       const aborted = () => this.cancelCall(call);
