@@ -1577,3 +1577,71 @@ for (const publisher of ["review", "worker"]) test(`a ${publisher} notice preven
     assert.deepEqual(await texts(), [first, changedPrice]);
   } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
+
+test("a blocked interactive request cannot starve or absorb a private source review", { timeout: 15_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "isolated-source-")), path = join(directory, "session.sqlite");
+  const clock = new FakeClock(Date.now()), signal = new AbortController().signal;
+  let app = await open(path, { workers: 1 }, [], clock);
+  const starts: string[] = [];
+  const connect = () => {
+    app.tasks.useCodex({ available: () => true, target: async () => assert.fail("No interactive allocation"),
+      sourceContext: async () => "", call: async () => assert.fail("No human turn") },
+      async () => ({ type: "legacy_worker_absent", absent: true }));
+    app.tasks.usePi({ prepare: async (task, input) => {
+      starts.push(task.id);
+      assert.ok(input.content.includes("Verified source data"));
+      assert.ok(!input.content.includes("private human request"));
+      return { model: fixtureModel, cwd: "/fixture", extensions: [], bind: () => () => {} };
+    } });
+  };
+  try {
+    connect();
+    const owner = await app.tasks.create({ title: "Existing conversation", outcome: "Review billing" });
+    const conversation = await app.tasks.conversation(owner.conversation_id);
+    await app.tasks.inference.configure(conversation, fixtureModel, {});
+    app.faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "Interrupted" })]);
+    const old = await (await conversation.submit({ type: "input", requestId: "old", content: "Unanswered" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    assert.equal(old.status, "unanswered");
+    const requestId = "human", content = "private human request";
+    await app.tasks.enqueue(owner.id, content, requestId, undefined, "steer", undefined, "cli");
+    await app.tasks.update(owner.id, task => {
+      task.worker = { state: "bound", allocation_id: "previous", host: { ...node, cwd: "/fixture" }, binding };
+    });
+    const queued = await app.session.commit(async tx => {
+      const inbox = await tx.doc(InboxDoc, conversation.id);
+      const receipt = await tx.createSubmission({ type: "input", conversationId: conversation.id, requestId, status: "queued" });
+      inbox.items.push({ id: receipt.id, mode: "steer", content, entry: { kind: "agent.input", data: { text: content, origin: "cli" } } });
+      return receipt;
+    }, BACKGROUND_CONTEXT);
+    const before = await app.tasks.get(owner.id);
+    const wakes = async () => (await app.session.commit(tx => tx.scanTasks({ kind: "agent.source.effects" }, 20), BACKGROUND_CONTEXT))
+      .items.filter(item => object(item.input) && item.input.task_id === owner.id);
+    for (const id of ["one", "two"]) {
+      await admit(app.sources, [event(id, id, "Verified source data " + id)]);
+      app.faux.setResponses([input => answer([routed(groups(input), { task_id: owner.id })]), fauxAssistantMessage("")]);
+      assert.equal(await app.reviews.review(0, signal), true);
+    }
+    await pump(async () => (await wakes()).length === 2 && (await wakes()).every(item =>
+      item.state.status === "sleeping" || item.state.status === "waiting"));
+    assert.equal((await app.tasks.get(owner.id)).pending.length, 3);
+    await app.session.close(BACKGROUND_CONTEXT);
+    app = await open(path, { workers: 1 }, [], clock); connect();
+    app.faux.setResponses([fauxAssistantMessage("Reviewed the two original records only")]);
+    await app.reviews.start(); clock.advance(300_001);
+    await pump(async () => (await wakes()).every(item => item.state.status === "terminal" ||
+      item.state.status === "sleeping" && (item.state.until ?? 0) > clock.now() || item.state.status === "waiting"));
+    assert.equal(starts.length, 1);
+    assert.notEqual(starts[0], owner.id);
+    assert.ok((await wakes()).every(item => item.state.status === "terminal" && item.state.outcome.status === "completed"));
+    const after = await app.tasks.get(owner.id);
+    assert.deepEqual(after.pending, before.pending);
+    assert.deepEqual(after.worker, before.worker);
+    assert.deepEqual(await app.session.commit(tx => tx.submission(queued.id), BACKGROUND_CONTEXT), queued);
+    assert.deepEqual(await app.session.commit(tx => tx.submission(old.id), BACKGROUND_CONTEXT), old);
+    assert.deepEqual((await app.session.snapshot(InboxDoc, conversation.id, BACKGROUND_CONTEXT))?.items.map(item => item.id), [queued.id]);
+    await app.session.close(BACKGROUND_CONTEXT);
+    app = await open(path, { workers: 1 }, [], clock); connect(); await app.reviews.start(); clock.advance(300_001);
+    assert.ok((await wakes()).every(item => item.state.status === "terminal"));
+    assert.equal(starts.length, 1);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});

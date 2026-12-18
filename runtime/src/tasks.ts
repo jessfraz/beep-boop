@@ -1,5 +1,6 @@
 import { isQuotaExhaustion, quotaRecoveryText } from "./quota.js";
-import { isEvidenceReview, planLegacyReview } from "./legacy-review.js";
+import { evidencePackets, isEvidenceReview, planLegacyReview } from "./legacy-review.js";
+import type { SourceRecord } from "./source-index.js";
 import { createHash, randomUUID } from "node:crypto";
 import { setImmediate } from "node:timers/promises";
 import type { TextContent } from "@earendil-works/pi-ai";
@@ -97,6 +98,8 @@ function reviewHash(content: string, sender: TaskMessageSender, workClass: Infer
 const ReviewInputs = defineDocFamily<{ receipt: { hash: string; sender: string; work_class: InferenceClass; keys?: string[]; work_url?: string; surface_reason?: string } | null }, null>({
   kind: "agent.task.review-input", scope: "session", family: true, version: 1, initial: () => ({ receipt: null }), checkpointWhen: () => true });
 export type SourceWakeHold = { head: string; failure: NativeTaskId; reason: "unowned_failure" | "unmatched_queue" };
+const IsolatedReview = defineDocFamily<{ target: string | null }, null>({ kind: "agent.task.isolated-review",
+  scope: "session", family: true, version: 1, initial: () => ({ target: null }), checkpointWhen: () => true });
 function orderedTime(value: number): string {
   return value < 0 ? "0" + String(Number.MAX_SAFE_INTEGER + value).padStart(16, "0") : "1" + String(value).padStart(16, "0");
 }
@@ -160,6 +163,7 @@ export async function seedNoticeCasesIn(tx: Tx): Promise<void> {
 }
 export type OutcomeSink = {
   prepare?(): Promise<void>;
+  sourceRecordIn?(tx: Tx, key: string): Promise<SourceRecord | undefined>;
   recordIn(tx: Tx, outcome: TaskOutcome, settled: boolean, attemptId?: string): Promise<void>;
   deliveredIn(tx: Tx, outcome: TaskOutcome): Promise<void>;
   assertSourceRemovalIn(tx: Tx, taskId: string, sources: readonly SourceRef[]): Promise<void>;
@@ -539,7 +543,9 @@ export class TaskStore {
       if (summary) task.summary = summary.slice(-4000);
       if (task.pending.length) task.state = { state: "open" };
       else if (review && task.state.state === "open") {
-        task.state = { state: "waiting", actor: "Next scheduled pass; historical evidence reviewed without repeating actions", next_check: null };
+        task.state = owningJobId(task)
+          ? { state: "waiting", actor: "Next scheduled pass; historical evidence reviewed without repeating actions", next_check: null }
+          : { state: "resolved", evidence: "Private source review recorded; the interactive request remains separate" };
       }
       if (stopped) await this.stopProgressIn(tx, task, new Set([inputId]));
       else await this.monitor?.trackIn(tx, task, true);
@@ -1403,6 +1409,12 @@ export class TaskStore {
   async reconcileLegacyWorker(id: string, call: HostCall): Promise<TaskRecord> {
     const task = await this.get(id);
     const first = task.pending[0], privateInput = first !== undefined && await this.executor(task, first) === "pi";
+    if (first?.origin && !this.isBackgroundTask(task) && !task.workflow) {
+      const target = await this.isolateHeldSources(task, call);
+      if (!target) throw new TaskError("The interactive request is retained; no separate private source admission was verified");
+      await this.wakeBackground(target);
+      return this.get(id);
+    }
     if (privateInput && first?.id.startsWith("workflow-reconcile:") && task.worker.state === "unassigned") {
       return this.wakeBackground(id);
     }
@@ -1413,12 +1425,80 @@ export class TaskStore {
    * Recheck the exact hold after probing the departed worker outside SQLite. */
   async recoverHeldReview(id: string, expected?: SourceWakeHold, signal = new AbortController().signal): Promise<void> {
     const task = await this.get(id), head = task.pending[0];
-    if (!this.pi || !head || !owningJobId(task) || this.isRunning(id) || isEvidenceReview(head.id) ||
-        await this.executor(task, head) !== "pi") return;
+    if (!this.pi || !head || this.isRunning(id) || isEvidenceReview(head.id)) return;
+    const inspect = this.inspectLegacyWorker;
+    if (expected && head.origin && !task.workflow && !this.isBackgroundTask(task)) {
+      await this.isolateHeldSources(task, inspect && (command => inspect(command, signal)), expected);
+      return;
+    }
+    if (!owningJobId(task) || await this.executor(task, head) !== "pi") return;
     const hold = await this.session.commit(tx => this.sourceWakeHoldIn(tx, id), BACKGROUND_CONTEXT);
     if (!hold || expected && (expected.head !== hold.head || expected.failure !== hold.failure)) return;
-    const inspect = this.inspectLegacyWorker;
     await this.releaseLegacyWorker(task, inspect && (command => inspect(command, signal)), false, true, hold);
+  }
+  async heldTargetIn(tx: Tx, id: string, hold: SourceWakeHold): Promise<string | undefined> {
+    const task = await this.taskIn(tx, id);
+    if (!task?.pending[0]?.origin || task.pending.length !== 1) return;
+    return (await tx.doc(IsolatedReview, JSON.stringify([id, hold.head, hold.failure]), null)).target ?? undefined;
+  }
+  /** A user request is neither an instruction to a source worker nor something
+   * it can retire. Transfer only unplaced, private decisions to a separate
+   * tool-free conversation. The interactive inbox, worker and history stay put. */
+  private async isolateHeldSources(task: TaskRecord, call?: HostCall, expected?: SourceWakeHold): Promise<string | undefined> {
+    if (!this.pi || this.isRunning(task.id) || !task.pending[0]?.origin) return;
+    await confirmLegacyWorkerAbsent(task.worker, call);
+    return this.session.commit(async tx => {
+      const id = task.id, current = await this.taskIn(tx, id), cid = Number(task.conversation_id);
+      if (!current || current.conversation_id !== task.conversation_id || !conversationIdentity(cid) ||
+          !sameLegacyWorker(current.worker, task.worker) || current.workflow || this.isBackgroundTask(current) || this.isRunning(id)) return;
+      const hold = await this.sourceWakeHoldIn(tx, id), head = current.pending[0];
+      if (!hold || expected && (expected.head !== hold.head || expected.failure !== hold.failure) ||
+          !head?.origin || head.id !== task.pending[0]?.id) return;
+      const route = await tx.doc(IsolatedReview, JSON.stringify([id, hold.head, hold.failure]), null);
+      if (current.pending.length === 1) return route.target ?? undefined;
+      const owner = await tx.doc(ConversationOwner, current.conversation_id, null);
+      const failure = (await tx.doc(LiveDoc, cid)).runFailure;
+      const prior = await tx.submissionByRequest(cid, head.id);
+      if (owner.task_id !== id || owner.agent_id !== null || !failure || prior?.type !== "input" || prior.status !== "queued") return;
+      const generation = await tx.task(failure.taskId);
+      if (generation?.kind !== "pi.generation" || generation.conversationId !== cid || generation.state.status !== "terminal") return;
+      const item = (await tx.doc(InboxDoc, cid)).items.find(value => value.id === prior.id), data = item?.entry?.data;
+      if (item?.mode !== (head.mode === "steer" ? "steer" : "followUp") || item.content !== head.content ||
+          item.entry?.kind !== "agent.input" || !data || typeof data !== "object" || Array.isArray(data) ||
+          data.text !== head.content || data.origin !== head.origin) return;
+      const evidence = [];
+      for (const input of current.pending.slice(1)) {
+        const review = await this.sourceReviewAdmissionIn(tx, id, input);
+        if (!review?.keys?.length || review.surface_reason || input.origin || input.attachments?.length || input.scheduled ||
+            input.notice_entry !== undefined || await tx.submissionByRequest(cid, input.id) ||
+            await this.pi?.receiptIn(tx, id, input.id) || await this.codex?.turnIn(tx, id, input.id)) return;
+        const originals: SourceEvent[] = [];
+        for (const key of review.keys) {
+          const record = await this.outcomes?.sourceRecordIn?.(tx, key);
+          if (record?.key !== key || record.decision?.type !== "task" || record.decision.task_id !== id) return;
+          originals.push(record.event);
+        }
+        evidence.push({ request: input.id, content: input.content, originals });
+      }
+      const { batches, covered } = evidencePackets(current, failure, evidence);
+      if (!batches.length || covered.size !== evidence.length) return;
+      for (const [request, packet] of covered) {
+        const receipt = await tx.doc(NativeAdmissions, JSON.stringify([id, request]), null);
+        if (receipt.covered_by) throw new TaskError("Private review already transferred");
+        receipt.covered_by = packet;
+      }
+      const target = route.target ?? (await this.createIn(tx, { title: "Private source review", outcome: "Review only the verified records",
+        execution: "coordinator", ...(current.model ? { model: current.model } : {}) })).id;
+      for (const input of batches) {
+        const receipt = await tx.doc(NativeAdmissions, JSON.stringify([target, input.id]), null);
+        if (receipt.hash !== null) throw new TaskError("Private review already admitted");
+        receipt.hash = admissionHash(input); receipt.private = true; receipt.review_of = failure.taskId;
+      }
+      route.target = target;
+      await this.updateIn(tx, target, record => { record.pending.push(...batches); record.state = { state: "open" }; });
+      await this.updateIn(tx, id, record => { record.pending.splice(1); });
+      return target;
+    }, BACKGROUND_CONTEXT);
   }
   /** A prior Pi admission may cross the native boundary only after its exact
    * unplaced submission was retired in the same transaction as its inbox item. */

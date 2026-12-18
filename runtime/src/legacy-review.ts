@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { InboxDoc, LiveDoc, type ConversationId, type EntryId, type RunFailure, type SubmissionId, type Tx } from "@earendil-works/pi-durable";
 import { validateInput } from "./attachments.js";
 import type { TaskInput } from "./generated/TaskInput.js";
+import type { SourceEvent } from "./generated/SourceEvent.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import { readNoticeOrigin } from "./notice_origin.js";
 import { sameSender, taskMessageSender } from "./task-messages.js";
@@ -39,8 +40,8 @@ async function childResult(tx: Tx, task: TaskRecord, input: TaskInput): Promise<
   return original?.kind === "pi.assistant" && original.conversationId.toString() === agent.conversation_id;
 }
 
-type Evidence = { request: string; content: string; queued?: SubmissionId; interrupted?: SubmissionId; child?: string };
-function packets(task: TaskRecord, failure: RunFailure, items: Evidence[]) {
+type Evidence = { request: string; content: string; queued?: SubmissionId; interrupted?: SubmissionId; child?: string; originals?: SourceEvent[] };
+export function evidencePackets(task: TaskRecord, failure: RunFailure, items: Evidence[]) {
   const batches: TaskInput[] = [], covered = new Map<string, string>();
   const header = "Historical evidence only (one JSON record per line). No actions or notifications.\n";
   let body = header, requests: string[] = [];
@@ -139,7 +140,7 @@ export async function planLegacyReview(tx: Tx, store: TaskStore, task: TaskRecor
     }
     evidence.push({ request: id, content: input.content, ...(placed ? { interrupted: placed } : {}), ...(waiting ? { queued: waiting } : {}) });
   }
-  const { batches, covered } = packets(task, failure, evidence);
+  const { batches, covered } = evidencePackets(task, failure, evidence);
   check(batches.length);
   for (const input of batches) {
     check(!await tx.submissionByRequest(conversation, input.id) && await store.pi?.receiptIn(tx, task.id, input.id) == null &&

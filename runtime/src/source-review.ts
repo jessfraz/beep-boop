@@ -82,7 +82,7 @@ function workflowPackets(records: StoredEvent[], batch = false): { records: Stor
   if (selected.length > 0) batches.push({ records: selected, content: workflowInput(evidence, batch) });
   return batches;
 }
-const FollowupEffects = defineDocFamily<{ task_id: string; native: TaskId | null; completed: boolean }, null>({
+const FollowupEffects = defineDocFamily<{ task_id: string; native: TaskId | null; completed: boolean; private_target?: string }, null>({
   kind: "agent.source.followup-effect", scope: "session", family: true, version: 1,
   initial: () => ({ task_id: "", native: null, completed: false }), checkpointWhen: () => true });
 const FollowupChecks = defineDocFamily<{ native: TaskId | null }, null>({ kind: "agent.source.followup-check",
@@ -210,7 +210,7 @@ export class SourceReviews {
           try {
             if ("claim" in task.input) await this.deliver(task.input.claim, runtime.signal);
             else {
-              const id = task.input.task_id;
+              const id = task.input.task_id, followup = task.input.followup;
               if (this.tasks.codex !== undefined) {
                 // One native timer rechecks the exact local fence. Sibling
                 // wakes keep their individual receipts, even across restart.
@@ -220,10 +220,18 @@ export class SourceReviews {
                   // its followers into independent retry loops.
                   await this.tasks.recoverHeldReview(id, prior, runtime.signal).catch(() => runtime.signal.throwIfAborted());
                 }
-                let held = false;
+                let held = false, target = id;
                 await runtime.commit(async tx => {
+                  const effect = followup && await tx.doc(FollowupEffects, followup, null);
+                  if (effect && effect.task_id === id && effect.private_target) { target = effect.private_target; return; }
                   const hold = await this.tasks.sourceWakeHoldIn(tx, id);
                   if (!hold) return;
+                  const isolated = await this.tasks.heldTargetIn(tx, id, hold);
+                  if (isolated) {
+                    target = isolated;
+                    if (effect && effect.task_id === id) effect.private_target = isolated;
+                    return;
+                  }
                   held = true;
                   const checkpoint = { ...task.state.checkpoint, hold };
                   const check = await tx.doc(FollowupChecks, id, null);
@@ -236,9 +244,8 @@ export class SourceReviews {
                   return { status: "sleeping", until: runtime.now() + 300_000, checkpoint };
                 }, context);
                 if (held) return;
-                await this.tasks.runBackground(id, runtime.signal);
+                await this.tasks.runBackground(target, runtime.signal);
               } else await this.tasks.wakeBackground(id, runtime.signal);
-              const followup = task.input.followup;
               if (followup !== undefined) await this.session.commit(async tx => {
                 (await tx.doc(FollowupEffects, followup, null)).completed = true;
                 const state = await tx.doc(State);
@@ -390,7 +397,9 @@ export class SourceReviews {
           const input = item.record.input;
           if (typeof input !== "object" || input === null || Array.isArray(input) || typeof input.task_id !== "string" ||
               item.record.state.status === "terminal" && item.record.state.outcome.status === "completed") continue;
-          const id = `legacy:${item.record.id}`;
+          // A wake admitted before the first startup scan already has its own
+          // receipt. A second legacy alias would re-arm it on the next restart.
+          const id = typeof input.followup === "string" ? input.followup : `legacy:${item.record.id}`;
           const effect = await tx.doc(FollowupEffects, id, null);
           effect.task_id = input.task_id; effect.native = item.record.id;
           if (!state.followup_effects.includes(id)) state.followup_effects.push(id);
