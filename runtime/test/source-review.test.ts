@@ -6,7 +6,7 @@ import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createModels, fauxAssistantMessage, fauxProvider, fauxToolCall, type TranscriptContext } from "@earendil-works/pi-ai";
 import { getCurrentSystemPrompt } from "@earendil-works/pi-ai/utils/transcript";
-import { createRegistry, defineDoc, Harness, type TaskId } from "@earendil-works/pi-durable";
+import { createRegistry, defineDoc, Harness, InboxDoc, LiveDoc, type TaskId } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
 import { commitWrites } from "@earendil-works/pi-durable/testing";
 import { openConversationDatabase } from "../src/conversation-database.js";
@@ -26,6 +26,7 @@ import { UserNoticeEntry } from "../src/transcript.js";
 import { Executions } from "../src/tools.js";
 import { fixtureModel } from "./model.js";
 import { FakeClock, pump } from "./fixtures/background-runtime.js";
+import { binding, node } from "./fixtures/scheduled-runtime.js";
 import { SqlTrace } from "./fixtures/state-storage.js";
 
 function gate() {
@@ -1207,6 +1208,94 @@ test("startup replaces a terminal reviewer while retaining its exact claim, capt
   } finally { ready.release(); hold.release(); controller.abort(); await Promise.allSettled([running]); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
+for (const reason of ["unowned_failure", "unmatched_queue"]) test(
+  `follow-up wakes share one local check for ${reason}, then drain in order after restart`, { timeout: 20_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-followup-queue-")), path = join(directory, "session.sqlite");
+  const clock = new FakeClock(Date.now()), signal = new AbortController().signal;
+  let app = await open(path, { workers: 1 }, [], clock), probes = 0;
+  const starts: string[] = [];
+  const connect = () => {
+    app.tasks.usePi({ prepare: async (_task, input) => {
+      starts.push(input.id);
+      return { model: fixtureModel, cwd: "/fixture", extensions: [], bind: () => () => {} };
+    } });
+    app.tasks.useCodex({ available: () => true, target: async () => assert.fail("No interactive allocation"),
+      sourceContext: async () => "", call: async () => assert.fail("No native dispatch") }, async () => {
+      probes++;
+      return { type: "legacy_worker_absent", absent: true };
+    });
+  };
+  try {
+    connect();
+    const owner = await app.tasks.create({ title: "Retained review", outcome: "Check new evidence" });
+    const conversation = await app.tasks.conversation(owner.conversation_id), root = await app.session.root(BACKGROUND_CONTEXT);
+    await app.tasks.inference.configure(conversation, fixtureModel, {});
+    app.faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "Example legacy failure" })]);
+    const original = await (await conversation.submit({ type: "input", requestId: "old", content: "Old input" }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    assert.equal(original.status, "unanswered");
+    const head = "source-review:queued", content = "A previously queued review";
+    await app.tasks.update(owner.id, task => {
+      task.worker = { state: "bound", allocation_id: "previous", host: { ...node, cwd: "/fixture" }, binding };
+    });
+    const matched = reason === "unowned_failure";
+    if (matched) await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: owner.id, input_id: head,
+      content, sender_conversation_id: root.id.toString(), work_class: "review" }), BACKGROUND_CONTEXT);
+    const queued = await app.session.commit(async tx => {
+      const inbox = await tx.doc(InboxDoc, conversation.id);
+      const receipt = await tx.createSubmission({ type: "input", conversationId: conversation.id, requestId: head, status: "queued" });
+      inbox.items.push({ id: receipt.id, mode: "followUp", content, entry: { kind: "agent.input",
+        data: { text: content, sender: { type: "coordinator", conversation_id: root.id.toString() } } } });
+      return receipt;
+    }, BACKGROUND_CONTEXT);
+    const wakes = async () => (await app.session.commit(tx => tx.scanTasks({ kind: "agent.source.effects" }, 20), BACKGROUND_CONTEXT))
+      .items.filter(item => object(item.input) && item.input.task_id === owner.id);
+    for (const key of ["first", "second", "third"]) {
+      await admit(app.sources, [event(key)]);
+      app.faux.setResponses([input => answer([routed(groups(input), { task_id: owner.id })]), fauxAssistantMessage("")]);
+      assert.equal(await app.reviews.review(0, signal), true);
+    }
+    await pump(async () => {
+      const items = await wakes();
+      return items.length === 3 && items.every(item => item.state.status === "sleeping" || item.state.status === "waiting");
+    });
+    const retained = await wakes(), pending = (await app.tasks.get(owner.id)).pending;
+    assert.equal(pending.length, matched ? 4 : 3);
+    assert.equal(probes, 0, "Local ownership already rules out a worker release");
+    const leader = retained.find(item => item.state.status === "sleeping");
+    assert.ok(leader?.state.status === "sleeping" && object(leader.state.checkpoint));
+    assert.deepEqual(leader.state.checkpoint.hold, { head: pending[0]?.id, reason,
+      failure: (await app.session.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT))?.runFailure?.taskId });
+    assert.deepEqual(retained.flatMap(item => item.state.status === "waiting" ? item.state.on : []), [leader.id, leader.id]);
+    assert.deepEqual(starts, []);
+    await app.session.close(BACKGROUND_CONTEXT);
+    app = await open(path, { workers: 1 }, [], clock); connect();
+    await app.reviews.start(); clock.advance(300_001);
+    await pump(async () => (await wakes()).some(item => item.id === leader.id && item.state.status === "sleeping" &&
+      (item.state.until ?? 0) > clock.now()));
+    assert.equal(probes, 0);
+    assert.deepEqual((await app.tasks.get(owner.id)).pending, pending);
+    assert.deepEqual(await app.session.commit(tx => tx.submission(queued.id), BACKGROUND_CONTEXT), queued);
+    assert.deepEqual((await app.session.snapshot(LiveDoc, conversation.id, BACKGROUND_CONTEXT))?.runFailure?.inputs, [original.id]);
+
+    // Stand in for the previous owner explicitly withdrawing its exact queued item.
+    await app.session.commit(async tx => {
+      const inbox = await tx.doc(InboxDoc, conversation.id);
+      assert.equal(inbox.items.shift()?.id, queued.id);
+      tx.settleSubmission(queued.id, { status: "unanswered", reason: "aborted" });
+      if (matched) await app.tasks.updateIn(tx, owner.id, task => { assert.equal(task.pending.shift()?.id, head); });
+    }, BACKGROUND_CONTEXT);
+    const ready = matched ? pending.slice(1) : pending;
+    app.faux.setResponses(ready.map(() => fauxAssistantMessage("Reviewed.")));
+    clock.advance(300_001);
+    await pump(async () => (await wakes()).every(item => item.state.status === "terminal" && item.state.outcome.status === "completed"));
+    assert.deepEqual(starts, ready.map(input => input.id));
+    assert.equal(probes, 1);
+    assert.deepEqual((await app.tasks.get(owner.id)).pending, []);
+    assert.deepEqual(await app.session.commit(tx => tx.submission(original.id), BACKGROUND_CONTEXT), original);
+    assert.deepEqual((await wakes()).map(item => item.id), retained.map(item => item.id));
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("startup replaces a terminal source effect and retains its already admitted follow-up", { timeout: 15_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-source-followup-retry-")), path = join(directory, "session.sqlite"), clock = new FakeClock(Date.now());
   let app = await open(path, { workers: 1 }, [], clock), wakeCalls = 0;
@@ -1447,7 +1536,8 @@ for (const publisher of ["review", "worker"]) test(`a ${publisher} notice preven
       await pump(async () => !(await app.session.inspect(BACKGROUND_CONTEXT)).tasks.some(task => task.record.kind === "agent.source.effects"));
     };
     const first = "The cache is too small. Approve more storage, or keep fewer builds?";
-    if (publisher === "worker") {
+    if (publisher === "review") await review(report, { ...oldState, actor: "Retention task owns the storage decision" }, first);
+    {
       app.tasks.useCodex({ available: () => true, target: async () => assert.fail("A notice cannot allocate a chat"),
         sourceContext: async () => assert.fail("A notice cannot generate"), call: async () => assert.fail("A notice cannot dispatch") });
       const worker = createSourceTools(app.sources, app.executions).worker;
@@ -1457,13 +1547,20 @@ for (const publisher of ["review", "worker"]) test(`a ${publisher} notice preven
       const unbind = app.executions.bind(owner.conversation_id, { role: "worker", model: fixtureModel, cwd: "/workspace/example",
         hosts: [], call: async () => assert.fail("A notice needs no host operation") });
       try {
-        app.faux.setResponses([fauxAssistantMessage(fauxToolCall("notify_user", { text: first }, { id: "worker-notice" }), { stopReason: "toolUse" }),
-          input => { toolResult(input, "notify_user"); return fauxAssistantMessage(""); }]);
+        const text = publisher === "worker" ? first : "Should we increase the cache or retain fewer builds?";
+        let compared = "";
+        app.faux.setResponses([fauxAssistantMessage(fauxToolCall("notify_user", { text }, { id: "worker-notice" }), { stopReason: "toolUse" }),
+          input => {
+            const error = input.messages.some(message => message.role === "toolResult" && message.toolName === "notify_user" && message.isError);
+            compared = toolResult(input, "notify_user", error); return fauxAssistantMessage("");
+          }]);
         const result = await (await conversation.submit({ type: "input", content: "Check the cache." }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
         assert.equal(result.status, "done");
+        if (publisher === "review") {
+          assert.deepEqual((await app.tasks.listNotices(null)).notices.map(notice => notice.text), [first]);
+          assert.ok(compared.includes(first)); assert.match(compared, /after_notice/u);
+        }
       } finally { unbind(); }
-    } else {
-      await review(report, { ...oldState, actor: "Retention task owns the storage decision" }, first);
     }
     await review(owner, oldState, "Continue caching fewer builds or approve a larger plan to retain everything.", { text: first, repeat: true });
     const texts = async () => (await root.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT))

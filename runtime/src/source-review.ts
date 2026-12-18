@@ -21,7 +21,7 @@ import { SOURCE_FRESH_WINDOW_MS, sourceEntityId } from "./source-index.js";
 import { SourceMetrics, SourceStatistics, emptySourceMetrics, emptyReviewStatistics } from "./source-metrics.js";
 import { SourceNoisePolicy, sourceStatisticsKey } from "./source-policy.js";
 import { Executions, reviewSourceReferences, reviewTaskState, reviewTaskStatus } from "./tools.js";
-import { LastTaskNotice, noticeTextIdentity, publishMainNotice, sourceReference, TaskError, TaskStore, type HostCall } from "./tasks.js";
+import { LastTaskNotice, noticeTextIdentity, publishMainNotice, sourceReference, TaskError, TaskStore, type HostCall, type SourceWakeHold } from "./tasks.js";
 import { scheduledTaskId } from "./scheduled.js";
 import { sourceWorkResource, sourceWorkResources } from "./source-work.js";
 import { AttachmentError, validateInput } from "./attachments.js";
@@ -85,6 +85,8 @@ function workflowPackets(records: StoredEvent[], batch = false): { records: Stor
 const FollowupEffects = defineDocFamily<{ task_id: string; native: TaskId | null; completed: boolean }, null>({
   kind: "agent.source.followup-effect", scope: "session", family: true, version: 1,
   initial: () => ({ task_id: "", native: null, completed: false }), checkpointWhen: () => true });
+const FollowupChecks = defineDocFamily<{ native: TaskId | null }, null>({ kind: "agent.source.followup-check",
+  scope: "session", family: true, version: 1, initial: () => ({ native: null }), checkpointWhen: () => true });
 const MailSteps = defineDocFamily<{ outcome: "created" | "existing" | "skip" | null }, null>({
   kind: "agent.source.mail-step", scope: "session", family: true, version: 1,
   initial: () => ({ outcome: null }), checkpointWhen: () => true });
@@ -201,15 +203,35 @@ export class SourceReviews {
       },
       abort: async (_task, runtime, context) => { await runtime.commit(() => ({ status: "terminal", outcome: { status: "aborted" } }), context); },
     });
-    this.effectTask = defineTask<{ claim: string } | { task_id: string; followup?: string }, { phase: "deliver"; attempt: number }, null>({
+    this.effectTask = defineTask<{ claim: string } | { task_id: string; followup?: string }, { phase: "deliver"; attempt: number; hold?: SourceWakeHold }, null>({
       name: "agent.source.effects", version: 1, initial: () => ({ phase: "deliver", attempt: 0 }), phases: {
         deliver: async (task, runtime, context) => {
           await callbacks.ready?.(runtime.signal);
           try {
             if ("claim" in task.input) await this.deliver(task.input.claim, runtime.signal);
             else {
-              if (this.tasks.codex !== undefined) await this.tasks.runBackground(task.input.task_id, runtime.signal);
-              else await this.tasks.wakeBackground(task.input.task_id, runtime.signal);
+              const id = task.input.task_id;
+              if (this.tasks.codex !== undefined) {
+                // One native timer rechecks the exact local fence. Sibling
+                // wakes keep their individual receipts, even across restart.
+                let held = false;
+                await runtime.commit(async tx => {
+                  const hold = await this.tasks.sourceWakeHoldIn(tx, id);
+                  if (!hold) return;
+                  held = true;
+                  const checkpoint = { ...task.state.checkpoint, hold };
+                  const check = await tx.doc(FollowupChecks, id, null);
+                  const leader = check.native === null || check.native === runtime.taskId ? undefined : await tx.task(check.native);
+                  if (leader?.kind === "agent.source.effects" && leader.state.status !== "terminal" && leader.state.status !== "waiting" &&
+                      typeof leader.input === "object" && leader.input !== null && !Array.isArray(leader.input) && leader.input.task_id === id) {
+                    return { status: "waiting", on: [leader.id], policy: "allSettled", checkpoint };
+                  }
+                  check.native = runtime.taskId;
+                  return { status: "sleeping", until: runtime.now() + 300_000, checkpoint };
+                }, context);
+                if (held) return;
+                await this.tasks.runBackground(id, runtime.signal);
+              } else await this.tasks.wakeBackground(id, runtime.signal);
               const followup = task.input.followup;
               if (followup !== undefined) await this.session.commit(async tx => {
                 (await tx.doc(FollowupEffects, followup, null)).completed = true;
@@ -998,8 +1020,11 @@ export class SourceReviews {
       await this.session.commit(async tx => {
         const task = await this.tasks.findIn(tx, due.id);
         if (task?.state.state !== "waiting" || task.state.next_check !== due.next_check || task.pending.length > 0 || this.tasks.isRunning(due.id)) return;
+        const overlap = await this.tasks.overlapsPassIn(tx, task, due.next_check);
         await this.tasks.enqueueReviewIn(tx, { task_id: due.id, input_id: `source-review:due:${digest([due.id, due.next_check])}`,
-          content: `The retained follow-up at ${due.next_check} is due. Continue this task under its existing authorization, inspect current evidence, and record the next state/check. Do not repeat completed effects.`,
+          content: `The retained follow-up at ${due.next_check} is due. Continue this task under its existing authorization, inspect current evidence, and record the next state/check. Do not repeat completed effects.` +
+            (overlap ? " A separate scheduled pass owns the routine review at this time. Do not repeat its sweep. Check only this task's independent outstanding items. " +
+              "Preserve gaps without claiming coverage; use next_check:null when the schedule owns the next check." : ""),
           sender_conversation_id: ROOT_CONVERSATION_ID.toString(), work_class: "cron" });
         await this.stageTaskWakeIn(tx, due.id, digest([due.id, due.next_check]));
       }, BACKGROUND_CONTEXT);

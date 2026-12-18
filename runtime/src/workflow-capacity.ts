@@ -1,3 +1,4 @@
+import type { TaskInput } from "./generated/TaskInput.js";
 import type { TaskWorkflow } from "./generated/TaskWorkflow.js";
 
 type Waiter = { id: string; workflow: string; resource: string; occurrence: boolean; resolve(release: () => void): void;
@@ -15,11 +16,15 @@ export class WorkflowCapacity {
     if (!Number.isSafeInteger(maximum) || maximum < 2) throw new RangeError("Workflow concurrency must allow independent work");
   }
   isQueued(id: string): boolean { return this.waiters.some(waiter => waiter.id === id); }
-  async run(id: string, work: TaskWorkflow, operation: () => Promise<void>, signal?: AbortSignal): Promise<void> {
+  async run(id: string, work: TaskWorkflow, operation: () => Promise<void>, signal?: AbortSignal, input?: TaskInput): Promise<void> {
     const existing = this.running.get(id);
     if (existing !== undefined) return existing;
     const pending = (async () => {
-      const release = await this.acquire(id, work, signal);
+      // The actor keeps its occurrence key long after the run finishes.
+      // Its later source reviews and deadline checks are ordinary work.
+      const occurrence = input?.scheduled !== undefined && input.scheduled.id === input.id &&
+        input.scheduled.job.id === work.job.id && work.work_key === "occurrence:" + input.id;
+      const release = await this.acquire(id, work, occurrence, signal);
       try { signal?.throwIfAborted(); await operation(); }
       finally { release(); }
     })();
@@ -27,11 +32,11 @@ export class WorkflowCapacity {
     try { await pending; }
     finally { if (this.running.get(id) === pending) this.running.delete(id); }
   }
-  private async acquire(id: string, work: TaskWorkflow, signal?: AbortSignal): Promise<() => void> {
+  private async acquire(id: string, work: TaskWorkflow, occurrence: boolean, signal?: AbortSignal): Promise<() => void> {
     signal?.throwIfAborted();
     return new Promise((resolve, reject) => {
       const waiter: Waiter = { id, workflow: work.job.id, resource: JSON.stringify([work.job.id, work.work_key]),
-        occurrence: work.work_key.startsWith("occurrence:"), resolve, reject, signal,
+        occurrence, resolve, reject, signal,
         abort: () => {
           const position = this.waiters.indexOf(waiter);
           if (position < 0) return;

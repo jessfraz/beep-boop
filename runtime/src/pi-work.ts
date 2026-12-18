@@ -1,5 +1,5 @@
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
-import { defineDocFamily, InboxDoc, LiveDoc, type Conversation, type Extension, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
+import { defineDocFamily, InboxDoc, LiveDoc, UserEntry, type Conversation, type EntryRecord, type Extension, type SubmissionId, type SubmissionRecord, type Tx } from "@earendil-works/pi-durable";
 import type { ModelSelection } from "./generated/ModelSelection.js";
 import type { TaskInput } from "./generated/TaskInput.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
@@ -11,6 +11,19 @@ import { StoppedTask, TaskError, type TaskStore } from "./tasks.js";
 type Receipt = { submission: SubmissionId; stop_requested?: true };
 const Inputs = defineDocFamily<{ receipt: Receipt | null }, null>({ kind: "agent.background.pi-input", scope: "session", family: true,
   version: 1, initial: () => ({ receipt: null }), checkpointWhen: () => true });
+
+function recoveryText(entry: EntryRecord): string | undefined {
+  // Before the application supplied its own entry, Pi stored the submitted
+  // prompt as a single plain user message. Never flatten mixed content.
+  const data = entry.data;
+  if (UserEntry.is(entry) && data === undefined && entry.model?.length === 1) {
+    const message = entry.model[0];
+    return message?.role === "user" && typeof message.content === "string" ? message.content : undefined;
+  }
+  if (entry.kind === "agent.input" && data && typeof data === "object" && !Array.isArray(data) &&
+      typeof data.text === "string" && data.sender === undefined && data.origin === undefined && data.attachments === undefined) return data.text;
+}
+
 export type PiEnvironment = {
   prepare(task: TaskRecord, input: TaskInput, signal: AbortSignal): Promise<{
     model: ModelSelection; cwd: string; extensions: readonly Extension[];
@@ -51,10 +64,10 @@ export class PiWork {
       const prior = await tx.submissionByRequest(conversation.id, head.id);
       if (prior?.type !== "input" || prior.entry === undefined ||
           prior.status !== "done" && (prior.status !== "unanswered" || prior.reason !== "model_error")) return;
-      const entry = await tx.entry(prior.entry), data = entry?.data;
-      if (entry?.conversationId !== conversation.id || entry.kind !== "agent.input" || !data || typeof data !== "object" || Array.isArray(data) ||
-          typeof data.text !== "string" || data.sender !== undefined || data.origin !== undefined || data.attachments !== undefined ||
-          !await this.tasks.matchesLegacyRecoveryIn(tx, current, head, data.text)) return;
+      const entry = await tx.entry(prior.entry);
+      if (entry?.conversationId !== conversation.id) return;
+      const original = recoveryText(entry);
+      if (original === undefined || !await this.tasks.matchesLegacyRecoveryIn(tx, current, head, original)) return;
       const owned = await tx.doc(Inputs, JSON.stringify([task.id, head.id]), null);
       if (owned.receipt !== null && owned.receipt.submission !== prior.id) return;
       if (prior.status === "done") {

@@ -132,6 +132,19 @@ export class BackgroundScheduler {
   private readonly task: NativeTask;
   constructor(private readonly session: Harness, registry: Registry, private readonly tasks: TaskStore, private readonly callbacks: BackgroundCallbacks) {
     tasks.useSweepPolicy(async (tx, id) => (await tx.doc(State)).jobs.some(job => job.id === id && hasSweep(job)));
+    tasks.useScheduledPass(async (tx, id, at) => {
+      const state = await tx.doc(State);
+      if (state.jobs.some(job => job.id === id && hasSweep(job))) return false;
+      for (const trigger of state.triggers) {
+        if (trigger.key.type !== "job" || trigger.key.job_id !== id || !trigger.enabled || trigger.task === null) continue;
+        // The due check and the tick can enter the commit in either order.
+        if (trigger.last === at) return true;
+        if (trigger.next !== at || trigger.error_scope === "plan") continue;
+        const timer = await tx.task(trigger.task);
+        if (timer && !timer.abortRequested && timer.state.status !== "terminal") return true;
+      }
+      return false;
+    });
     this.task = defineTask<BackgroundTaskInput, BackgroundCheckpoint, null>({
       name: "agent.background", version: 1,
       initial: (input) => input.type === "trigger" ? { phase: "tick", cursor: null } : { phase: "execute", attempt: 0 },

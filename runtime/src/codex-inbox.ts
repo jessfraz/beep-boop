@@ -2,10 +2,10 @@ import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, InboxDoc, ROOT_CONVERSATION_ID, type Cursor as ScanCursor, type EntryId, type Harness, type Storage } from "@earendil-works/pi-durable";
 import { nativeInboxTaskId as owner, Turns } from "./codex-work.js";
 import type { TaskInput } from "./generated/TaskInput.js";
-import { LastTaskNotice, noticeTextIdentity, taskNoticeDigest, TaskError, type TaskStore } from "./tasks.js";
+import { LastTaskNotice, noticeTextIdentity, seedNoticeCasesIn, taskNoticeDigest, TaskError, type TaskStore } from "./tasks.js";
 import { UserNoticeEntry } from "./transcript.js";
 
-const Cursor = defineDoc<{ ready: boolean; last: EntryId | null; receiptCursor?: ScanCursor | null }>({ kind: "agent.codex.inbox", scope: "session",
+const Cursor = defineDoc<{ ready: boolean; last: EntryId | null; receiptCursor?: ScanCursor | null; casesReady?: true }>({ kind: "agent.codex.inbox", scope: "session",
   version: 1, initial: () => ({ ready: false, last: null }), checkpointWhen: () => true });
 function noticeInputId(entry: EntryId): string { return "notice:" + entry; }
 
@@ -37,6 +37,10 @@ export class CodexInbox {
     await this.tasks.session.root(BACKGROUND_CONTEXT);
     let complete = await this.tasks.session.commit(async tx => {
       const cursor = await tx.doc(Cursor);
+      if (!cursor.casesReady) {
+        await seedNoticeCasesIn(tx);
+        cursor.casesReady = true;
+      }
       if (cursor.ready) return cursor.receiptCursor === null;
       const latest = await tx.scanEntries({ conversationId: ROOT_CONVERSATION_ID, order: "descending" }, 1);
       cursor.last = latest.items[0]?.id ?? null;

@@ -399,7 +399,7 @@ test("a failed legacy progress recovery cannot block newer source inputs or be r
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
-for (const result of ["failed", "completed", "mismatched"]) test(`a private progress recovery with a ${result} receipt preserves its ownership after the monitor moves on`, async () => {
+for (const format of ["agent.input", "pi.user"]) for (const result of ["failed", "completed", "mismatched"]) test(`a private progress recovery with a ${result} ${format} receipt preserves its ownership after the monitor moves on`, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-recovery-after-progress-")), app = await open(directory, new FakeClock());
   try {
     const job = exampleJob(), task = await work(app, job, "original");
@@ -420,8 +420,9 @@ for (const result of ["failed", "completed", "mismatched"]) test(`a private prog
       ? fauxAssistantMessage("", { stopReason: "error", errorMessage: "Fixture provider stream ended" })
       : fauxAssistantMessage("The old recovery already finished.")]);
     const savedText = result === "mismatched" ? "An unrelated earlier request." : legacyText;
+    // The earliest executor let Pi write its own user entry, not an agent envelope.
     const legacy = await conversation.submit({ type: "input", requestId: id, content: savedText,
-      entry: { kind: "agent.input", data: { text: savedText } } }, BACKGROUND_CONTEXT);
+      ...(format === "agent.input" ? { entry: { kind: "agent.input", data: { text: savedText } } } : {}) }, BACKGROUND_CONTEXT);
     const retained = await legacy.wait(BACKGROUND_CONTEXT);
     assert.equal(retained.status, result === "failed" ? "unanswered" : "done");
     assert.equal((await app.session.snapshot(RetainedRun, task.id, BACKGROUND_CONTEXT))?.run?.recovery, null);
@@ -452,6 +453,7 @@ for (const result of ["failed", "completed", "mismatched"]) test(`a private prog
     assert.deepEqual(native.starts.map(input => input.input_id), ["source-review:new-evidence"]);
     assert.deepEqual((await app.tasks.get(task.id)).pending, []);
     assert.deepEqual(await submission(id), retained);
+    assert.equal((await app.session.commit(tx => app.tasks.pi?.receiptIn(tx, task.id, id), BACKGROUND_CONTEXT))?.submission, retained.id);
     assert.equal((await submission("source-review:new-evidence"))?.status, "done");
     assert.deepEqual(await notices(app), []);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }

@@ -836,7 +836,7 @@ export class SourceJournal {
     }
   }
   async notify(conversationId: string, callId: string, keys: readonly string[], taskId: string | null,
-    text: string, emit?: (task: string | null, text: string) => void, decisionKey?: string): Promise<NoticePublication> {
+    text: string, emit?: (task: string | null, text: string) => void, decisionKey?: string, afterNotice?: string): Promise<NoticePublication> {
     const records = await this.events({ keys, limit: 100 });
     if (new Set(keys).size !== records.length) throw new TaskError("Notification refers to unknown source events");
     if (taskId !== null) await this.tasks.get(taskId);
@@ -846,8 +846,10 @@ export class SourceJournal {
     if (decisionKey !== undefined && (taskId === null || lineage === undefined || !decisionKey.trim())) {
       throw new TaskError("A notice decision key requires an owned workflow input and a nonempty key");
     }
+    if (afterNotice !== undefined && taskId === null) throw new TaskError("A notice comparison needs its owning task");
     const publication = await publishMainNotice(this.session, conversation, origin, taskId, records.map((record) => record.event.source),
       { key: callId, text, inboxOnly: this.tasks.codex !== undefined, events: records.map((record) => record.event),
+        ...(afterNotice === undefined ? {} : { afterNotice }),
         ...(lineage === undefined ? {} : { origin: lineage }), ...(decisionKey === undefined ? {} : { decisionKey: decisionKey.trim() }) });
     if (publication === "published") emit?.(taskId, text);
     return publication;
@@ -884,9 +886,11 @@ export function createSourceTools(journal: SourceJournal, executions: Executions
       const page = await journal.eventPage(args);
       return output({ ...page, events: page.events.map(sourceReviewRecord) });
     } });
+  const afterNotice = Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$",
+    description: "Only after comparing a previous notice, supply its returned id for a distinct action or verified material change. Dismiss repeats, including paraphrases." }));
   const notifyUser = defineTool({ name: "notify_user", replay: "safe",
     description: "Publish a brief useful update or necessary user question to the main chat while work continues. Stay quiet for routine progress or receipts; do not request approval again for already authorized work.",
-    parameters: Type.Object({ text: Type.String({ minLength: 1, maxLength: 4000 }),
+    parameters: Type.Object({ text: Type.String({ minLength: 1, maxLength: 4000 }), after_notice: afterNotice,
       decision_key: Type.Optional(Type.String({ minLength: 1, maxLength: 512,
         description: "For configured workflows, use the same stable key for an unchanged decision across inputs and runs. Base it on the verified original case and required action, not this task or call. Use a new key only if the required action materially changes." })),
     }, { additionalProperties: false }),
@@ -898,7 +902,7 @@ export function createSourceTools(journal: SourceJournal, executions: Executions
       if (text.length === 0) throw new TaskError("A user update needs actionable text");
       // The native tool call owns publication and its stable replay identity.
       // Canonical main observers deliver it; no second callback is emitted.
-      const publication = await journal.notify(id, api.callId, [], task?.id ?? null, text, undefined, args.decision_key);
+      const publication = await journal.notify(id, api.callId, [], task?.id ?? null, text, undefined, args.decision_key, args.after_notice);
       return output(noticeResult[publication]);
     } });
   const main = defineExtension({ name: "source-tools", tools: [read, notifyUser,
@@ -917,11 +921,11 @@ export function createSourceTools(journal: SourceJournal, executions: Executions
           message: "Judgment saved. Other matching task references have no current event ownership and were preserved. Inspect their provenance; use record_task.remove_sources only for verified stale references." });
       } }),
     defineTool({ name: "notify", description: "Publish a brief useful outcome, concrete recommendation, or needed decision. Stay quiet without one; save ongoing decisions in task state first.",
-      parameters: Type.Object({ keys: Type.Array(Type.String()), task_id: Type.Optional(Type.String()), text: Type.String({ minLength: 1 }) }),
+      parameters: Type.Object({ keys: Type.Array(Type.String()), task_id: Type.Optional(Type.String()), text: Type.String({ minLength: 1 }), after_notice: afterNotice }),
       async execute(args, api) {
         const execution = control(api.conversationId.toString());
         if (execution.notify === undefined) throw new TaskError("The notification client is unavailable");
-        const publication = await journal.notify(api.conversationId.toString(), api.callId, args.keys, args.task_id ?? null, args.text, execution.notify);
+        const publication = await journal.notify(api.conversationId.toString(), api.callId, args.keys, args.task_id ?? null, args.text, execution.notify, undefined, args.after_notice);
         return output(noticeResult[publication]);
       } }),
   ] });

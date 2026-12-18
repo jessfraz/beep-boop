@@ -1,15 +1,91 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { fauxAssistantMessage, fauxToolCall } from "@earendil-works/pi-ai";
-import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
-import { lastNoticeForReview } from "../src/codex-inbox.js";
+import { defineDocFamily, ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
+import { CodexInbox, lastNoticeForReview } from "../src/codex-inbox.js";
 import { runScheduled, scheduledTaskId } from "../src/scheduled.js";
 import { history, UserNoticeEntry } from "../src/transcript.js";
 import { openScheduled, scheduledOccurrence } from "./fixtures/scheduled-runtime.js";
+
+async function announce(app: Awaited<ReturnType<typeof openScheduled>>, id: string, text: string, decision_key: string,
+  after_notice?: string, jobId = scheduledOccurrence.job.id) {
+  let observed = "";
+  app.faux.setResponses([
+    fauxAssistantMessage(fauxToolCall("notify_user", { text, decision_key, ...(after_notice ? { after_notice } : {}) }), { stopReason: "toolUse" }),
+    input => {
+      const reply = input.messages.findLast(message => message.role === "toolResult" && message.toolName === "notify_user");
+      assert.ok(reply?.role === "toolResult");
+      observed = reply.content.flatMap(part => part.type === "text" ? [part.text] : []).join("\n");
+      return fauxAssistantMessage("");
+    },
+  ]);
+  await runScheduled({ ...scheduledOccurrence, id, job: { ...scheduledOccurrence.job, id: jobId } }, new AbortController().signal, app);
+  return observed;
+}
+
+for (const [source, first, next] of [
+  ["mail", "google.demo:fedcba0987654321", "google:google.demo:fedcba0987654321"],
+  ["calendar", "google_calendar:google.demo:demo_20270504T120000Z", "google_calendar:google.demo:demo_20270504T120000Z"],
+  ["chat", "slack:demo:CEXAMPLE:1700000022.000001", "slack/demo/CEXAMPLE:1700000022.000001"],
+  ["receipt", "example-receipt:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "example:receipt:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"],
+  ["receipts", "example-receipts:11111111-2222-4333-8444-555555555555", "example:receipt:11111111-2222-4333-8444-555555555555"],
+]) test(`a renamed ${source} action compares the prior decision across actors and restart`, async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-decision-case-"));
+  let app = await openScheduled(directory);
+  try {
+    const original = "Choose a budget for the new storage plan.";
+    const changed = "The storage plan is no longer available. Choose a replacement.";
+    const texts = async () => (await app.tasks.listNotices(null)).notices.map(row => row.text).reverse();
+    await announce(app, "original", original, first + ":choose-budget");
+    await app.close(); app = await openScheduled(directory);
+    const previous = await announce(app, "repeat", "Select a storage budget.", next + ":select-storage-budget");
+    assert.deepEqual(await texts(), [original]);
+    assert.ok(previous.includes(original)); assert.match(previous, /after_notice/u);
+    const token = /"id":"([0-9a-f]{64})"/u.exec(previous)?.[1]; assert.ok(token);
+    await announce(app, "changed", changed, next + ":choose-replacement", token);
+    await announce(app, "stale", "This decision relies on old information.", first + ":older-change", token);
+    await announce(app, "retry", "Same changed decision.", next + ":choose-replacement");
+    assert.deepEqual(await texts(), [original, changed]);
+    await announce(app, "independent", "An unrelated decision.", first + ":choose-budget", undefined, "independent-workflow");
+    await announce(app, "another", "Another account.", "google.another:fedcba0987654321:choose-budget");
+    assert.deepEqual(await texts(), [original, changed, "An unrelated decision.", "Another account."]);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("an upgrade compares recent admitted decisions, not unverified historical calls", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-decision-upgrade-")), app = await openScheduled(directory);
+  const legacy = defineDocFamily<{ requestId: string | null }, null>({ kind: "agent.workflow.notice", scope: "session", family: true,
+    version: 1, initial: () => ({ requestId: null }), checkpointWhen: () => true });
+  const digest = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+  try {
+    const root = await app.session.root(BACKGROUND_CONTEXT), job = scheduledOccurrence.job;
+    const task = await app.tasks.create({ title: "Example source", outcome: "Check the original decision." });
+    const source = await app.tasks.conversation(task.conversation_id);
+    for (const [thread, verified] of [["1122334455667788", true], ["0123456789abcdef", false]]) {
+      const text = verified ? "Earlier verified choice." : "Unverified historical text.";
+      const decision_key = "google.demo:" + thread + ":choose";
+      const entry = await source.commit(tx => tx.appendEntry(source.id, { kind: "pi.assistant",
+        model: [fauxAssistantMessage(fauxToolCall("notify_user", { text, decision_key }), { stopReason: "toolUse" })] }), BACKGROUND_CONTEXT);
+      const requestId = "task-notice:" + digest(task.id, text);
+      await root.commit(async tx => {
+        await root.admit(tx, { type: "write", requestId, entry: { kind: UserNoticeEntry.kind, data: {
+          task_id: task.id, text, notice_origin: { job_id: job.id, title: job.title },
+          source_conversation_id: task.conversation_id, source_entry_id: entry.id.toString() } } });
+        if (verified) (await tx.doc(legacy, digest(job.id, decision_key), null)).requestId = requestId;
+      }, BACKGROUND_CONTEXT);
+    }
+    await new CodexInbox(app.tasks).prepare(app.storage);
+    assert.match(await announce(app, "repeat", "Another label.", "google.demo:1122334455667788:select"), /Earlier verified choice/u);
+    await announce(app, "unclaimed", "New verified choice.", "google.demo:0123456789abcdef:select");
+    assert.deepEqual((await app.tasks.listNotices(null)).notices.map(row => row.text),
+      ["New verified choice.", "Unverified historical text.", "Earlier verified choice."]);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
 
 test("legacy notices never guess a job from titles, source links or body text", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-notice-generic-")), app = await openScheduled(directory);

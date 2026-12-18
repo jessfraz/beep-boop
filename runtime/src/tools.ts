@@ -334,8 +334,9 @@ export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: 
         return hostOutput(await execution.call({ type: "edit_file", ...args, path: resolve(execution.default_host?.cwd ?? execution.cwd, args.path) }));
       } }),
   ] });
-  const record = defineTool({ name: "record_task", description: "Save verified progress and the next actor/check or concrete resolution evidence.",
+  const record = defineTool({ name: "record_task", description: "Save verified progress and the next actor/check or concrete resolution evidence. A recurring job owns its routine passes; use next_check:null rather than scheduling the same pass again.",
     parameters: Type.Object({ task_id: Type.Optional(Type.String()), summary: Type.String(), state: taskState,
+      independent_check: Type.Optional(Type.Boolean({ description: "True only for a separate case-specific deadline that needs its own check even when a regular pass is scheduled at the same time." })),
       sources: Type.Optional(Type.Array(source)),
       remove_sources: Type.Optional(Type.Array(source, { description: "Remove only exact source references verified stale. Other references and history stay intact. First relink or dismiss every event/version still linked to this task; never add and remove the same reference." })),
       reconciles_input: Type.Optional(Type.String({ minLength: 1,
