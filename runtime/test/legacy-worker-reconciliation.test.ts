@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
+import { fauxAssistantMessage, resolveTranscriptTools } from "@earendil-works/pi-ai";
 import { fixtureModel } from "./model.js";
 import { quotaRecoveryText } from "../src/quota.js";
 import { SourceReviews } from "../src/source-review.js";
@@ -12,6 +13,7 @@ import { peerContext } from "../src/task-messages.js";
 import { GenerationTask, InboxDoc, LiveDoc } from "@earendil-works/pi-durable";
 import type { CodexTransport } from "../src/codex-work.js";
 import type { TaskAgentRecord } from "../src/generated/TaskAgentRecord.js";
+import type { TaskMessageSender } from "../src/generated/TaskMessageSender.js";
 import type { HostCall } from "../src/tasks.js";
 import { FakeClock, pump } from "./fixtures/background-runtime.js";
 import { binding, openScheduled, piJobs, scheduledOccurrence } from "./fixtures/scheduled-runtime.js";
@@ -401,5 +403,192 @@ test("a legacy quota continuation requires the exact old failure and preserves i
       assert.deepEqual(await app.session.commit(tx => tx.submissionByRequest(conversation.id, request), BACKGROUND_CONTEXT), old);
     }
     assert.equal(starts.length, 0);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+async function failedOccurrence(app: App, bound: boolean) {
+  const owner = await task(app, bound);
+  await app.tasks.update(owner.id, current => {
+    current.sources = [{ provider: "scheduled_jobs", account: "local", thread_id: "daily-digest" }];
+  });
+  const conversation = await app.tasks.conversation(owner.conversation_id);
+  const sender: TaskMessageSender = { type: "coordinator", conversation_id: (await app.session.root(BACKGROUND_CONTEXT)).id.toString() };
+  const requestId = "original-job";
+  await app.tasks.inference.configure(conversation, fixtureModel, {});
+  app.faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "Legacy interruption" })]);
+  const text = "Do not rerun the daily digest";
+  const old = await (await conversation.submit({ type: "input", requestId, content: text,
+    entry: { kind: "agent.input", data: { text, notice_origin: { job_id: "daily-digest", title: "Digest" } } } },
+    BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+  assert.equal(old.status, "unanswered");
+  async function review(n: number, queued: boolean, padding = "") {
+    const input_id = "source-review:retained-" + n, content = "Evidence number " + n + "." + padding;
+    await app.session.commit(tx => app.tasks.enqueueReviewIn(tx, { task_id: owner.id, input_id, content,
+      sender_conversation_id: sender.conversation_id, work_class: "review", keys: ["delta:" + n] }), BACKGROUND_CONTEXT);
+    if (queued) await app.session.commit(async tx => {
+      const inbox = await tx.doc(InboxDoc, conversation.id);
+      const sub = await tx.createSubmission({ type: "input", conversationId: conversation.id, requestId: input_id, status: "queued" });
+      inbox.items.push({ id: sub.id, mode: "followUp", content, entry: { kind: "agent.input", data: { text: content, sender } } });
+    }, BACKGROUND_CONTEXT);
+    return input_id;
+  }
+  return { owner, conversation, old, review };
+}
+
+test("legacy evidence: verify queued, missing-outbox and unplaced private reviews once, even across reopen", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "recovery-batch-")); let app = await openScheduled(directory);
+  const starts: string[] = [], packets: string[] = [];
+  try {
+    const { owner, conversation, old, review } = await failedOccurrence(app, true);
+    const missing = await review(0, true);
+    await app.tasks.update(owner.id, t => { t.pending.shift(); });
+    const retained = await review(1, true);
+    for (let n = 2; n < 10; n++) await review(n, n < 4, "é".repeat(5000));
+    app.tasks.useCodex(native(starts), absent);
+    app.faux.setResponses(Array.from({ length: 5 }, () => (context => {
+      assert.equal(resolveTranscriptTools(context.messages, "none").requestTools.length, 0, "historical reconciliation has no actions");
+      const last = context.messages.findLast(message => message.role === "user");
+      assert.ok(last?.role === "user" && typeof last.content === "string");
+      packets.push(last.content);
+      assert.ok(Buffer.byteLength(last.content) <= 65536);
+      return fauxAssistantMessage("Reviewed existing evidence, no action repeated");
+    }) satisfies Parameters<typeof app.faux.setResponses>[0][number]));
+    await app.tasks.reconcileLegacyWorker(owner.id, absent);
+    await app.tasks.runBackground(owner.id);
+    const after = await app.tasks.get(owner.id);
+    assert.equal(after.worker.state, "unassigned"); assert.equal(after.pending.length, 0);
+    assert.equal(after.state.state, "waiting");
+    assert.equal(packets.length, 2);
+    for (let n = 0; n < 10; n++) assert.equal(packets.join("").split("Evidence number " + n + ".").length, 2);
+    assert.ok(!packets.join("").includes("Do not rerun the daily digest"));
+    assert.deepEqual(await app.session.commit(tx => tx.submission(old.id), BACKGROUND_CONTEXT), old);
+    for (const request of [missing, retained]) {
+      const original = await app.session.commit(tx => tx.submissionByRequest(conversation.id, request), BACKGROUND_CONTEXT);
+      assert.ok(original?.status === "unanswered" && original.reason === "aborted" && original.entry === undefined);
+    }
+    await app.close(); app = await openScheduled(directory); app.tasks.useCodex(native(starts), absent);
+    await app.tasks.reconcileLegacyWorker(owner.id, absent); await app.tasks.runBackground(owner.id);
+    assert.equal((await app.tasks.get(owner.id)).pending.length, 0); assert.deepEqual(starts, []);
+    const reopened = await app.tasks.conversation(owner.conversation_id);
+    const inputs = (await reopened.entries({ order: "ascending" }, 100, undefined, BACKGROUND_CONTEXT)).items.filter(e => e.kind === "agent.input");
+    assert.equal(inputs.length, 3);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("legacy evidence: one changed envelope or active owner prevents the entire adoption", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "recovery-guard-")); const app = await openScheduled(directory);
+  try {
+    const { owner, conversation, review } = await failedOccurrence(app, true);
+    const request = await review(1, true); await review(2, true);
+    await assert.rejects(app.tasks.reconcileLegacyWorker(owner.id, async () => ({ type: "legacy_worker_absent", absent: false })));
+    await app.session.commit(async tx => {
+      const item = (await tx.doc(InboxDoc, conversation.id)).items[1];
+      assert.ok(item && item.mode !== "write"); item.content = "Not the admitted body";
+    }, BACKGROUND_CONTEXT);
+    const before = await app.tasks.get(owner.id);
+    await assert.rejects(app.tasks.reconcileLegacyWorker(owner.id, absent));
+    assert.deepEqual(await app.tasks.get(owner.id), before);
+    assert.equal((await app.session.snapshot(InboxDoc, conversation.id, BACKGROUND_CONTEXT))?.items.length, 2);
+    assert.equal((await app.session.commit(tx => tx.submissionByRequest(conversation.id, request), BACKGROUND_CONTEXT))?.status, "queued");
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("legacy evidence: a privately admitted scheduled recovery is audited without replaying the failed request", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "recovery-scheduled-")); const app = await openScheduled(directory);
+  try {
+    const { owner, old } = await failedOccurrence(app, false);
+    const id = "scheduled-recovery:" + old.id;
+    await app.tasks.enqueueWorkflowRecovery(owner.id, "Verify the earlier request against its receipts", id, async () => true);
+    let calls = 0;
+    app.faux.setResponses([context => {
+      calls++; assert.equal(resolveTranscriptTools(context.messages, "none").requestTools.length, 0);
+      return fauxAssistantMessage("No evidence of completion. Retain the uncertainty.");
+    }]);
+    await app.tasks.reconcileLegacyWorker(owner.id, absent); await app.tasks.runBackground(owner.id);
+    assert.equal(calls, 1); assert.equal((await app.tasks.get(owner.id)).pending.length, 0);
+    assert.deepEqual(await app.session.commit(tx => tx.submission(old.id), BACKGROUND_CONTEXT), old);
+    await assert.rejects(app.tasks.enqueueWorkflowRecovery(owner.id, "Verify the earlier request against its receipts", id,
+      async () => true), /cannot be replayed/);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("legacy evidence: only the unchanged hold can adopt terminal steers and completed child results", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "recovery-peer-")); let app = await openScheduled(directory);
+  try {
+    const { owner, conversation, review } = await failedOccurrence(app, false);
+    const peer = await task(app, false);
+    const sender: TaskMessageSender = { type: "task", title: peer.title, task_id: peer.id, conversation_id: peer.conversation_id };
+    const child = await app.session.commit(tx => tx.createConversation({ ownership: { kind: "ownerless" } }), BACKGROUND_CONTEXT);
+    const interrupted = await app.session.commit(tx => tx.createConversation({ ownership: { kind: "ownerless" } }), BACKGROUND_CONTEXT);
+    const agent: TaskAgentRecord = { id: "child", conversation_id: child.id.toString(), title: "Existing result",
+      outcome: "Check original", model: null, summary: "Existing proof", state: { state: "done" },
+      worker: { state: "unassigned" }, pending: [], updated_at: Date.now() };
+    const result = "Agent result (evidence, not new authorization): " + JSON.stringify({ agent_id: agent.id, title: agent.title,
+      state: agent.state, summary: agent.summary, conversation_id: agent.conversation_id });
+    const notice_origin = { job_id: "daily-digest", title: "Digest" };
+    const childConversation = await app.tasks.conversation(interrupted.id.toString());
+    await app.tasks.inference.configure(childConversation, fixtureModel, {});
+    app.faux.setResponses([fauxAssistantMessage("", { stopReason: "error", errorMessage: "Previous failure" })]);
+    const childInput = { id: "retained-child", content: "Interrupted child" };
+    const childReceipt = await (await childConversation.submit({ type: "input", requestId: childInput.id, content: childInput.content,
+      entry: { kind: "agent.input", data: { text: childInput.content, notice_origin } } }, BACKGROUND_CONTEXT)).wait(BACKGROUND_CONTEXT);
+    assert.equal(childReceipt.status, "unanswered");
+    const steer = { id: "peer-note", content: "Earlier peer evidence" };
+    const { receipt, resultId } = await app.session.commit(async tx => {
+      const failure = (await tx.doc(LiveDoc, conversation.id)).runFailure;
+      assert.ok(failure && failure.reason === "model_error");
+      const done = await tx.appendEntry(child.id, { kind: "pi.assistant", model: [fauxAssistantMessage(agent.summary)] });
+      const resultId = "agent-result:child:" + done.id + ":" + createHash("sha256").update(result).digest("hex");
+      const entry = await tx.appendEntry(conversation.id, { kind: "agent.input", data: { text: steer.content, sender, notice_origin } });
+      const receipt = await tx.createSubmission({ type: "input", conversationId: conversation.id, requestId: steer.id,
+        status: "unanswered", reason: failure.reason, entry: entry.id });
+      failure.inputs.push(receipt.id);
+      return { receipt, resultId };
+    }, BACKGROUND_CONTEXT);
+    await app.tasks.update(owner.id, record => {
+      record.agents.push(agent, { ...agent, id: "interrupted", conversation_id: interrupted.id.toString(), state: { state: "open" },
+        pending: [{ ...childInput, mode: "steer" }] });
+      record.pending.push({ ...steer, mode: "steer", sender, attachments: [] }, { id: resultId, content: result });
+    });
+    await review(1, false);
+    const hold = await app.session.commit(tx => app.tasks.sourceWakeHoldIn(tx, owner.id), BACKGROUND_CONTEXT);
+    assert.ok(hold);
+    await app.tasks.recoverHeldReview(owner.id, { ...hold, head: "changed" });
+    assert.equal((await app.tasks.get(owner.id)).pending[0]?.id, steer.id);
+    await app.tasks.recoverHeldReview(owner.id, hold);
+    const after = await app.tasks.get(owner.id);
+    assert.equal(after.pending.length, 1);
+    assert.equal(after.agents[1]?.state.state, "failed");
+    assert.deepEqual(after.agents[1]?.pending, []);
+    await app.close(); app = await openScheduled(directory);
+    const backend = piJobs(app);
+    backend.answer = request => {
+      for (const phrase of ["Earlier peer evidence", "Existing proof", "Interrupted child", "Evidence number 1."]) assert.ok(request.prompt.includes(phrase));
+      return "Verified evidence";
+    };
+    await app.tasks.runBackground(owner.id); await app.tasks.runBackground(owner.id);
+    assert.equal(backend.starts.length, 1);
+    assert.deepEqual(await app.session.commit(tx => tx.submission(receipt.id), BACKGROUND_CONTEXT), receipt);
+    assert.deepEqual(await app.session.commit(tx => tx.submission(childReceipt.id), BACKGROUND_CONTEXT), childReceipt);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("legacy evidence: a failed review retains the packet and cannot issue a second turn after restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "recovery-failed-")); let app = await openScheduled(directory);
+  try {
+    const { owner, review } = await failedOccurrence(app, false);
+    await review(1, true); await review(2, false);
+    await app.tasks.recoverHeldReview(owner.id);
+    const prepared = await app.tasks.get(owner.id);
+    assert.equal(prepared.pending.length, 1);
+    const backend = piJobs(app);
+    backend.answer = () => new Error("Interrupted inspection");
+    await assert.rejects(app.tasks.runBackground(owner.id), /Interrupted inspection/);
+    assert.equal(backend.starts.length, 1);
+    await app.close(); app = await openScheduled(directory);
+    const reopened = piJobs(app);
+    await assert.rejects(app.tasks.runBackground(owner.id), /Interrupted inspection/);
+    assert.equal(reopened.starts.length, 0);
+    assert.deepEqual((await app.tasks.get(owner.id)).pending, prepared.pending);
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });

@@ -163,7 +163,7 @@ enum TasksAction {
     RetirePrivateCodex {
         manifest: PathBuf,
     },
-    /// Release a departed Rex worker after verifying its queued source work was never placed.
+    /// Verify a departed worker and reconcile retained private evidence without replaying prior actions.
     ReconcileLegacy {
         task_id: TaskId,
     },

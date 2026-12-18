@@ -214,6 +214,12 @@ export class SourceReviews {
               if (this.tasks.codex !== undefined) {
                 // One native timer rechecks the exact local fence. Sibling
                 // wakes keep their individual receipts, even across restart.
+                const prior = task.state.checkpoint.hold;
+                if (prior && (await this.session.snapshot(FollowupChecks, id, context))?.native === runtime.taskId) {
+                  // A failed proof leaves this same leader parked. Never turn
+                  // its followers into independent retry loops.
+                  await this.tasks.recoverHeldReview(id, prior, runtime.signal).catch(() => runtime.signal.throwIfAborted());
+                }
                 let held = false;
                 await runtime.commit(async tx => {
                   const hold = await this.tasks.sourceWakeHoldIn(tx, id);

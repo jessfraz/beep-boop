@@ -1,6 +1,7 @@
 import { join } from "node:path";
 import { retirePrivateChats } from "./retired-codex.js";
 import { AttachmentStore } from "./attachments.js";
+import { isEvidenceReview } from "./legacy-review.js";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { createRegistry, Harness } from "@earendil-works/pi-durable";
 import { SqliteStorage } from "@earendil-works/pi-durable/storage/sqlite";
@@ -250,7 +251,7 @@ async function openApplication(): Promise<Application> {
   const privateTools = [guidance, tools.host, tools.worker, sourceTools.worker, browserTools];
   tasks.usePi({ async prepare(task, input, signal) {
     await waitForBackground(signal);
-    if (localMailJobs.length) {
+    if (localMailJobs.length && !isEvidenceReview(input.id)) {
       // An unavailable optional step cannot prevent the ordinary job from running.
       await reviews.prepareMail(task, input, localMailJobs, backgroundCall, signal).catch(() => signal.throwIfAborted());
     }
