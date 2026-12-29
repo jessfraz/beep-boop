@@ -246,11 +246,13 @@ export function createJobTools(jobs: BackgroundScheduler, executions: Executions
       } }),
     defineTool({ name: "run_job", replay: "safe", description: "Admit one immediate run of a configured job and return its durable task ID. Choose a schedule when the job has several. Read the task to follow progress; admission is not completion.",
       parameters: Type.Object({ job_id: Type.String({ minLength: 1 }), schedule_id: Type.Optional(Type.String({ minLength: 1 })),
-        input: Type.Optional(Type.String({ maxLength: 16000 })) }),
+        input: Type.Optional(Type.String({ maxLength: 16000 })),
+        notify: Type.Optional(Type.Boolean({ description: "Forward the final result only if the user specifically asked for a report. Runs are private by default." })) }),
       async execute(args, api, context) {
         control(api.conversationId.toString());
         const request_id = await api.memo("job_run_request", randomUUID(), context);
-        return output(await jobs.runJob({ type: "run_job", job_id: args.job_id, schedule_id: args.schedule_id ?? null, request_id, ...(args.input === undefined ? {} : { input: args.input }) }));
+        return output(await jobs.runJob({ type: "run_job", job_id: args.job_id, schedule_id: args.schedule_id ?? null, request_id,
+          ...(args.input === undefined ? {} : { input: args.input }), ...(args.notify ? { notify: true } : {}) }));
       } }),
   ] });
 }
@@ -359,6 +361,13 @@ export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: 
       return output({ id: recorded.id, conversation_id: recorded.conversation_id, state: recorded.state,
         updated_at: recorded.updated_at } satisfies Pick<TaskRecord, "id" | "conversation_id" | "state" | "updated_at">);
     } });
+  const findOwners = defineTool({ name: "find_task_owners", replay: "safe",
+    description: "Find existing tasks by exact original provider, account and thread ID without searching history. Prefer this for relayed alerts. Read the owner's decisions and verify current replies at the original service. No match does not prove no reply.",
+    parameters: Type.Object({ source }),
+    async execute(args) {
+      const matches = await tasks.findBySources([args.source], 7);
+      return output({ tasks: matches.slice(0, 6).map(conversationTaskStatus), more: matches.length > 6 });
+    } });
   const searchModes = { semantic: "semantic", keyword: "keyword", literal: "literal" } satisfies Record<SearchMode, SearchMode>;
   const searchTask = defineTool({ name: "search_tasks", description: "Read-only search for related tasks and imported conversations. For a distinctive place, name, identifier or wording from a source, try literal mode first. It matches all terms without waiting for embeddings. Use semantic for related meaning or keyword for broader word matches. Semantic is the default. Read matching originals for evidence. Gaps indicate partial coverage.",
       replay: "safe", parameters: Type.Object({ query: Type.String(), sources: Type.Optional(Type.Array(source)), mode: Type.Optional(Type.Enum(searchModes)) }),
@@ -399,7 +408,7 @@ export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: 
         return output({ task: role === "triage" || role === "review" ? reviewTaskStatus(task) : task,
           history: includeHistory ? await tasks.history(args.task_id, 120_000, args.agent_id) : undefined });
       } });
-  const main = defineExtension({ name: "task-main", tools: [searchTask, readTask,
+  const main = defineExtension({ name: "task-main", tools: [findOwners, searchTask, readTask,
     defineTool({ name: "revoke_allocation", description: "Cancel one exact unresolved new allocation with no known Rex session. Preserves input and history; known sessions must be reconciled.",
       parameters: Type.Object({ task_id: Type.String(), allocation_id: Type.String(), agent_id: Type.Optional(Type.String()) }),
       async execute(args) { return output(await tasks.revokeAllocation(args.task_id, args.allocation_id, args.agent_id)); } }),
@@ -466,5 +475,5 @@ export function createAppTools(tasks: TaskStore, executions: Executions, jobs?: 
       } }),
     record,
   ] });
-  return { host, main, worker: defineExtension({ name: "background-task-tools", tools: [searchTask, readTask, record] }) };
+  return { host, main, worker: defineExtension({ name: "background-task-tools", tools: [findOwners, searchTask, readTask, record] }) };
 }

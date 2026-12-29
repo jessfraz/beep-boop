@@ -54,7 +54,7 @@ test("manual job admission chooses a neutral schedule while focused alternatives
     await app.scheduler.start({ poll_interval_seconds: 60, sources: false, jobs: [job] });
     const main = await app.scheduler.runJob({ type: "run_job", request_id: "neutral-main", job_id: job.id, schedule_id: null });
     assert.equal(main.schedule_id, "main");
-    assert.deepEqual(main.manual, {}, "Every direct run retains its result obligation without requiring extra input");
+    assert.deepEqual(main.manual, {}, "Running a job is not a request to forward the result");
     await app.scheduler.syncJobs([{ ...job, revision: "neutral-first", schedules: [{ ...schedule, id: "early" }, { ...schedule, id: "late" }] }]);
     const first = await app.scheduler.runJob({ type: "run_job", request_id: "neutral-first", job_id: job.id, schedule_id: null });
     assert.equal(first.schedule_id, "early");
@@ -63,11 +63,15 @@ test("manual job admission chooses a neutral schedule while focused alternatives
       { ...schedule, id: "second", focus: "second", prompt: "Review the second subset." },
     ] }]);
     await assert.rejects(app.scheduler.runJob({ type: "run_job", request_id: "focused", job_id: job.id, schedule_id: null }), /Choose a schedule/);
-    const explicit = await app.scheduler.runJob({ type: "run_job", request_id: "explicit", job_id: job.id, schedule_id: "second" });
+    const requested = { type: "run_job", request_id: "explicit", job_id: job.id, schedule_id: "second", notify: true } satisfies Parameters<typeof app.scheduler.runJob>[0];
+    const explicit = await app.scheduler.runJob(requested);
     assert.equal(explicit.schedule_id, "second");
+    assert.deepEqual(explicit.manual, { notify: true });
+    assert.deepEqual(await app.scheduler.runJob(requested), explicit);
+    await assert.rejects(app.scheduler.runJob({ type: "run_job", request_id: "explicit", job_id: job.id, schedule_id: "second" }), /another selection/);
     await pump(async () => (await app.scheduler.status()).pending === 0);
     assert.deepEqual((await app.receipts())?.jobs.map(occurrence => [occurrence.schedule_id, occurrence.manual]),
-      [["main", {}], ["early", {}], ["second", {}]]);
+      [["main", {}], ["early", {}], ["second", { notify: true }]]);
   } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 

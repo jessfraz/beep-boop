@@ -32,6 +32,7 @@ for (const [source, first, next] of [
   ["mail", "google.demo:fedcba0987654321", "google:google.demo:fedcba0987654321"],
   ["calendar", "google_calendar:google.demo:demo_20270504T120000Z", "google_calendar:google.demo:demo_20270504T120000Z"],
   ["chat", "slack:demo:CEXAMPLE:1700000022.000001", "slack/demo/CEXAMPLE:1700000022.000001"],
+  ["original service", "case:service:team:conversation-5", "case:service:team:conversation-5"],
   ["receipt", "example-receipt:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee", "example:receipt:aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee"],
   ["receipts", "example-receipts:11111111-2222-4333-8444-555555555555", "example:receipt:11111111-2222-4333-8444-555555555555"],
 ]) test(`a renamed ${source} action compares the prior decision across actors and restart`, async () => {
@@ -54,6 +55,38 @@ for (const [source, first, next] of [
     await announce(app, "independent", "An unrelated decision.", first + ":choose-budget", undefined, "independent-workflow");
     await announce(app, "another", "Another account.", "google.another:fedcba0987654321:choose-budget");
     assert.deepEqual(await texts(), [original, changed, "An unrelated decision.", "Another account."]);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a replaced case is not delivered after an outage, without dropping a different case", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-delayed-notice-")), app = await openScheduled(directory);
+  const inbox = new CodexInbox(app.tasks), signal = new AbortController().signal;
+  let online = false;
+  const posted: string[] = [];
+  try {
+    app.tasks.useCodex({
+      available: () => online, target: async () => ({ host_id: "primary", cwd: "/workspace", thread_id: null }),
+      sourceContext: async () => assert.fail("A notice does not need context"),
+      async call(_host, request) {
+        if (request.type === "create_inbox") return { type: "codex", response: { type: "thread", thread_id: "inbox" } };
+        if (request.type === "post_notice") {
+          posted.push(request.text); return { type: "codex", response: { type: "accepted", turn_id: request.input_id } };
+        }
+        if (request.type === "turn_state") return { type: "codex", response: { type: "completed", text: "Received" } };
+        assert.fail("Unexpected native action");
+      },
+    });
+    await inbox.prepare(app.storage);
+    const key = "google.demo:fedcba0987654321:";
+    await announce(app, "first", "Choose the first time.", key + "choose");
+    await assert.rejects(inbox.deliver(signal), /unavailable/);
+    await announce(app, "other", "Review the separate offer.", "google.demo:0123456789abcdef:review");
+    const comparison = await announce(app, "compare", "Choose a replacement.", key + "replace");
+    const token = /"id":"([0-9a-f]{64})"/u.exec(comparison)?.[1]; assert.ok(token);
+    await announce(app, "replace", "Choose a replacement.", key + "replace", token);
+    online = true; await inbox.deliver(signal); await inbox.deliver(signal);
+    assert.deepEqual(posted, ["Review the separate offer.", "Choose a replacement."]);
+    assert.equal((await app.tasks.listNotices(null)).notices.length, 3, "Private history is not rewritten");
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 

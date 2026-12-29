@@ -155,14 +155,16 @@ pub struct ScheduledOccurrence {
     pub manual: Option<JobManualRequest>,
 }
 
-/// Presence records a directly requested run and its obligation to publish the
-/// actual result or blocker, even when no additional input was supplied.
+/// An immediate run keeps its result in the task unless a report was requested.
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct JobManualRequest {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub input: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub notify: Option<bool>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, JsonSchema, TS)]
@@ -396,7 +398,7 @@ mod tests {
     use crate::background::{JobManualRequest, JobProgress, JobProgressStatus, JobRunReceipt};
 
     #[test]
-    fn manual_job_receipts_distinguish_legacy_admission_from_direct_result_obligations() {
+    fn manual_job_receipts_distinguish_legacy_private_and_requested_reports() {
         let mut receipt: JobRunReceipt = serde_json::from_str(
             r#"{
                 "request_id":"retained-request",
@@ -409,18 +411,29 @@ mod tests {
         )
         .unwrap();
         assert!(receipt.manual.is_none());
-        receipt.manual = Some(JobManualRequest { input: None });
+        receipt.manual = Some(JobManualRequest {
+            input: None,
+            notify: None,
+        });
         let direct: JobRunReceipt =
             serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
         assert_eq!(direct, receipt);
-        assert_eq!(direct.manual, Some(JobManualRequest { input: None }));
+        assert_eq!(
+            direct.manual,
+            Some(JobManualRequest {
+                input: None,
+                notify: None
+            })
+        );
 
         receipt.manual = Some(JobManualRequest {
             input: Some("Review newly arrived mail now.".into()),
+            notify: Some(true),
         });
         let requested: JobRunReceipt =
             serde_json::from_slice(&serde_json::to_vec(&receipt).unwrap()).unwrap();
         assert_ne!(requested, direct);
+        assert_eq!(requested, receipt);
         assert_eq!(
             requested.manual.unwrap().input.as_deref(),
             Some("Review newly arrived mail now.")

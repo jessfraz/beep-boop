@@ -21,6 +21,7 @@ export function readNoticeOrigin(value: unknown): NoticeOrigin | undefined {
  * stay opaque; never infer a case from a notice's prose or a task title. */
 export function noticeCaseId(job: string, key: string): string | undefined {
   const original = /^(?:google:)?(google\.[\w.-]+:[a-f0-9]{16}):.+$/u.exec(key)?.[1]
+    ?? /^(case:[\w.-]+:[^\s:]+:[^\s:]+):.+$/u.exec(key)?.[1]
     ?? /^(google_calendar:[^\s:/]+:[\w.-]+):.+$/u.exec(key)?.[1]
     ?? /^(slack[:/][\w.-]+[:/][A-Z0-9]+:\d{10}\.\d{6}):.+$/u.exec(key)?.[1]?.replaceAll("/", ":")
     ?? /^([a-z][\w-]*[:-]receipts?:[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}):.+$/u.exec(key)?.[1]?.replace(/[:-]receipts?:/u, ":receipt:");

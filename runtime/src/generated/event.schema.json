@@ -2164,12 +2164,18 @@
       "type": "string"
     },
     "JobManualRequest": {
-      "description": "Presence records a directly requested run and its obligation to publish the\nactual result or blocker, even when no additional input was supplied.",
+      "description": "An immediate run keeps its result in the task unless a report was requested.",
       "type": "object",
       "properties": {
         "input": {
           "type": [
             "string",
+            "null"
+          ]
+        },
+        "notify": {
+          "type": [
+            "boolean",
             "null"
           ]
         }

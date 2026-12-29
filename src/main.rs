@@ -249,6 +249,9 @@ enum JobsAction {
         /// Current request for this fresh job run.
         #[arg(long, value_parser = clap::builder::NonEmptyStringValueParser::new())]
         input: Option<String>,
+        /// Forward the final result as a requested report, even if routine.
+        #[arg(long)]
+        notify: bool,
     },
     /// Validate the complete job catalog and preview upcoming occurrences.
     Check {
@@ -584,11 +587,13 @@ async fn main() -> Result<()> {
                 job_id,
                 schedule_id,
                 input,
+                notify,
             } => RuntimeCommand::RunJob {
                 job_id,
                 schedule_id,
                 request_id: uuid::Uuid::new_v4().to_string(),
                 input,
+                notify: notify.then_some(true),
             },
             JobsAction::Sync { directories } => {
                 ensure!(

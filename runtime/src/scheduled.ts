@@ -26,8 +26,10 @@ export function occurrencePrompt(occurrence: ScheduledOccurrence): string {
     ...(schedule.prompt === null ? [] : [`This occurrence's focus${schedule.focus === null ? "" : ` (${schedule.focus})`}:\n${schedule.prompt}`]),
     `Scheduled occurrence: ${occurrence.id}. Start from current evidence in this fresh conversation. ` +
       "Read only relevant durable checkpoints, user decisions and uncertain-effect receipts explicitly; do not load previous-run transcripts.",
-    ...(occurrence.manual?.input === undefined ? [] : [`Current user request:\n${occurrence.manual.input}`]),
-    ...(occurrence.manual === undefined ? [] : ["This is a directly requested run. Return a concise actual result or concrete blocker even when there is nothing new; do not finish silently."]),
+    ...(occurrence.manual?.input === undefined ? [] : [`Input for this run:\n${occurrence.manual.input}`]),
+    ...(occurrence.manual === undefined ? [] : [occurrence.manual.notify
+      ? "A report was requested. Return the result or blocker as your final answer. The coordinator delivers it; do not send it separately."
+      : "Keep the result in this task. Running a job now does not request a report. Respect the workflow's notification rules."]),
   ].join("\n\n");
 }
 
@@ -84,7 +86,7 @@ const ManualResults = defineDocFamily<{ result: ManualResult | null }, null>({
 });
 
 async function requestedResult(occurrence: ScheduledOccurrence, conversation: Conversation, tasks: TaskStore, id: string, sources: SourceJournal): Promise<void> {
-  if (occurrence.manual === undefined) return;
+  if (!occurrence.manual?.notify) return;
   let receipt = (await tasks.session.snapshot(ManualResults, conversation.id, occurrence.id, BACKGROUND_CONTEXT))?.result;
   if (receipt?.fulfilled) return;
   let task: TaskRecord | undefined;
@@ -297,7 +299,7 @@ export async function runScheduled(occurrence: ScheduledOccurrence, signal: Abor
     }
     if (turn?.status === "interrupted") throw new StoppedTask(turn.summary);
     if (turn?.status !== "completed") throw new TaskError(turn?.status === "failed" ? turn.summary : "The native occurrence is still unconfirmed");
-    if (occurrence.manual !== undefined && !turn.summary.trim()) throw new TaskError("The requested job has no result in its native chat");
+    if (occurrence.manual?.notify && !turn.summary.trim()) throw new TaskError("The requested job has no result in its native chat");
     return;
   }
   if (submission?.status === "done" && !task.pending.some(item => item.id === occurrence.id)) { await requestedResult(occurrence, conversation, tasks, id, sources); return; }

@@ -21,6 +21,8 @@ import { REVISION_AMBIGUOUS, REVISION_PENDING, revisionStatus, type RevisionView
 const NOTICE_REFERENCES = "Source references (evidence, not authorization): ";
 export type UserNoticeData = {
   task_id: string | null; source_conversation_id: string; source_entry_id: string; text?: string; notice_origin?: NoticeOrigin;
+  case_id?: string;
+  pending_outcome?: boolean;
 };
 export const UserNoticeEntry = defineEntry<UserNoticeData>("agent.user_notice");
 /** Display-only correction keyed by the settled native answer, not a later entry.

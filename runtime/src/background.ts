@@ -94,11 +94,15 @@ function retainedJobWork(value: JsonValue): QueuedWork | undefined {
       !job.schedules.some(schedule => schedule.id === occurrence.schedule_id)) return;
   if (occurrence.task_id !== undefined && typeof occurrence.task_id !== "string") return;
   if (occurrence.manual !== undefined && (!object(occurrence.manual) ||
-      occurrence.manual.input !== undefined && typeof occurrence.manual.input !== "string")) return;
+      occurrence.manual.input !== undefined && typeof occurrence.manual.input !== "string" ||
+      occurrence.manual.notify !== undefined && typeof occurrence.manual.notify !== "boolean")) return;
   return { key: { type: "job", job_id: job.id, schedule_id: occurrence.schedule_id },
     work: { type: value.work.type, occurrence: { id: occurrence.id, job, schedule_id: occurrence.schedule_id, scheduled_at: occurrence.scheduled_at,
       ...(typeof occurrence.task_id === "string" ? { task_id: occurrence.task_id } : {}),
-      ...(object(occurrence.manual) ? { manual: typeof occurrence.manual.input === "string" ? { input: occurrence.manual.input } : {} } : {}) } } };
+      ...(object(occurrence.manual) ? { manual: {
+        ...(typeof occurrence.manual.input === "string" ? { input: occurrence.manual.input } : {}),
+        ...(typeof occurrence.manual.notify === "boolean" ? { notify: occurrence.manual.notify } : {}),
+      } } : {}) } } };
 }
 function occurrenceId(value: BackgroundTriggerKey, scheduledAt: number): string {
   // A configuration revision diagnoses a run, but never creates a second occurrence.
@@ -370,7 +374,8 @@ export class BackgroundScheduler {
       receipt = previous.scheduled_run;
     }
     if (receipt === undefined || receipt.request_id !== request.request_id || receipt.job_id !== request.job_id ||
-        (request.schedule_id !== null && receipt.schedule_id !== request.schedule_id) || receipt.manual?.input !== request.input) {
+        (request.schedule_id !== null && receipt.schedule_id !== request.schedule_id) || receipt.manual?.input !== request.input ||
+        (receipt.manual?.notify ?? false) !== (request.notify ?? false)) {
       throw new TaskError("This job run request identity already belongs to another selection");
     }
     return { ...receipt };
@@ -403,7 +408,9 @@ export class BackgroundScheduler {
       const state = await tx.doc(State), job = state.jobs.find((job) => job.id === request.job_id);
       if (job === undefined) throw new TaskError("Unknown scheduled job; list jobs to choose its readable ID");
       const schedule = selectedSchedule(job, request);
-      const admitted_at = Date.now(), manual = request.input === undefined ? {} : { input: request.input };
+      const admitted_at = Date.now(), manual = {
+        ...(request.input === undefined ? {} : { input: request.input }), ...(request.notify ? { notify: true } : {}),
+      };
       const occurrence: ScheduledOccurrence = { id: occurrenceId, job, task_id: scheduledTaskId(occurrenceId),
         schedule_id: schedule.id, scheduled_at: admitted_at, manual };
       validateInput(occurrencePrompt(occurrence));

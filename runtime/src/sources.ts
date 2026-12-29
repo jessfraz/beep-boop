@@ -889,10 +889,10 @@ export function createSourceTools(journal: SourceJournal, executions: Executions
   const afterNotice = Type.Optional(Type.String({ pattern: "^[a-f0-9]{64}$",
     description: "Only after comparing a previous notice, supply its returned id for a distinct action or verified material change. Dismiss repeats, including paraphrases." }));
   const notifyUser = defineTool({ name: "notify_user", replay: "safe",
-    description: "Publish a brief useful update or necessary user question to the main chat while work continues. Stay quiet for routine progress or receipts; do not request approval again for already authorized work.",
+    description: "Interrupt only for a verified change, risk or decision that matters now, or a requested report or reminder. Check the owning conversation and later replies first. What does this add beyond what the user already received? Do not rephrase an alert as a question. Keep tests, routine success and handled work private. Do not request approval again for authorized work.",
     parameters: Type.Object({ text: Type.String({ minLength: 1, maxLength: 4000 }), after_notice: afterNotice,
       decision_key: Type.Optional(Type.String({ minLength: 1, maxLength: 512,
-        description: "For configured workflows, use the same stable key for an unchanged decision across inputs and runs. Base it on the verified original case and required action, not this task or call. Use a new key only if the required action materially changes." })),
+        description: "For configured workflows use a stable key for the original decision across inputs and runs. Follow existing key conventions or case:provider:account:thread:action for other services. Use the original, not the relay. Change the action only for a verified material change." })),
     }, { additionalProperties: false }),
     async execute(args, api) {
       const id = api.conversationId.toString(), execution = executions.get(id);

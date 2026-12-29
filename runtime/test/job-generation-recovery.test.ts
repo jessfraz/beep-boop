@@ -65,7 +65,7 @@ test("explicit retry wakes one retained sleeping occurrence without cloning its 
   };
   try {
     let scheduler = background(app, callback); await scheduler.syncJobs([job]);
-    const request = { type: "run_job", request_id: "retained-sleeping", job_id: job.id, schedule_id: null } satisfies Parameters<BackgroundScheduler["runJob"]>[0];
+    const request = { type: "run_job", request_id: "retained-sleeping", job_id: job.id, schedule_id: null, notify: true } satisfies Parameters<BackgroundScheduler["runJob"]>[0];
     const receipt = await scheduler.runJob(request);
     await pump(async () => (await scheduler.getJob(job.id)).last_run?.state.status === "retrying");
     const initial = (await app.session.snapshot(State, BACKGROUND_CONTEXT))?.lanes.find(lane => lane.id === JSON.stringify(["job", job.id]))?.last_run;

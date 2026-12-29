@@ -277,6 +277,7 @@ async fn exercise(root: &Path) {
                         schedule_id: None,
                         request_id: format!("manual-{name}"),
                         input: None,
+                        notify: None,
                     })
                     .await
                     .unwrap(),
