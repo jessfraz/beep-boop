@@ -1,11 +1,11 @@
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
 import { defineDoc, InboxDoc, ROOT_CONVERSATION_ID, type Cursor as ScanCursor, type EntryId, type Harness, type Storage } from "@earendil-works/pi-durable";
-import { nativeInboxTaskId as owner, Turns } from "./codex-work.js";
+import { nativeInboxTaskId as owner, Turns, type NoticeRoute } from "./codex-work.js";
 import type { TaskInput } from "./generated/TaskInput.js";
 import { LastTaskNotice, noticeTextIdentity, seedNoticeCasesIn, taskNoticeDigest, TaskError, type TaskStore } from "./tasks.js";
 import { UserNoticeEntry } from "./transcript.js";
 
-const Cursor = defineDoc<{ ready: boolean; last: EntryId | null; receiptCursor?: ScanCursor | null; casesReady?: true }>({ kind: "agent.codex.inbox", scope: "session",
+const Cursor = defineDoc<{ ready: boolean; last: EntryId | null; receiptCursor?: ScanCursor | null; casesReady?: true; routes?: NoticeRoute[] }>({ kind: "agent.codex.inbox", scope: "session",
   version: 1, initial: () => ({ ready: false, last: null }), checkpointWhen: () => true });
 function noticeInputId(entry: EntryId): string { return "notice:" + entry; }
 
@@ -93,8 +93,12 @@ export class CodexInbox {
         const notices: TaskInput[] = [];
         for (const entry of entries.items) {
           if (entry.id === cursor.last) continue;
-          if (UserNoticeEntry.is(entry) && entry.data.text?.trim()) notices.push({ id: noticeInputId(entry.id),
-            content: entry.data.text, notice_entry: entry.id.toString() });
+          if (!UserNoticeEntry.is(entry) || !entry.data.text?.trim()) continue;
+          const route = await codex.noticeRouteIn(tx, entry.id, entry.data.task_id);
+          if (route) {
+            cursor.routes ??= [];
+            cursor.routes.push(route);
+          } else notices.push({ id: noticeInputId(entry.id), content: entry.data.text, notice_entry: entry.id.toString() });
         }
         const last = entries.items.at(-1)?.id;
         if (last !== undefined && last !== cursor.last) cursor.last = last;
@@ -106,7 +110,25 @@ export class CodexInbox {
       }, BACKGROUND_CONTEXT);
       if (page.native !== undefined) this.tasks.rememberConversation(page.native);
       if (page.pending) await codex.run(owner, signal);
-      if (!page.more) return;
+      if (!page.more) break;
     }
+    // Only IDs and the verified destination are pinned with the cursor.
+    // An offline owner must not stall a different chat or the user's Inbox.
+    const routes = (await this.tasks.session.snapshot(Cursor, BACKGROUND_CONTEXT))?.routes ?? [];
+    const blocked = new Set<string>();
+    let failure: unknown;
+    for (const route of routes) {
+      signal.throwIfAborted();
+      const chat = JSON.stringify([route.host_id, route.thread_id]);
+      if (blocked.has(chat)) continue;
+      try {
+        if (!await codex.deliverBound(route, signal)) { blocked.add(chat); continue; }
+        await this.tasks.session.commit(async tx => {
+          const cursor = await tx.doc(Cursor);
+          if (cursor.routes) cursor.routes = cursor.routes.filter(item => item.entry !== route.entry);
+        }, BACKGROUND_CONTEXT);
+      } catch (error) { blocked.add(chat); failure ??= error; }
+    }
+    if (failure) throw failure;
   }
 }

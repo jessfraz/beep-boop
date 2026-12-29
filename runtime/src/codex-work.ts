@@ -2,20 +2,22 @@ import { peerContext } from "./task-messages.js";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
 import { BACKGROUND_CONTEXT } from "@earendil-works/chord/context";
-import { defineDocFamily, defineEntry, type Tx } from "@earendil-works/pi-durable";
+import { defineDocFamily, defineEntry, ROOT_CONVERSATION_ID, type EntryId, type Tx } from "@earendil-works/pi-durable";
+import { UserNoticeEntry } from "./transcript.js";
 import type { HostCommand } from "./generated/HostCommand.js";
 import type { HostResult } from "./generated/HostResult.js";
 import type { TaskRecord } from "./generated/TaskRecord.js";
 import type { TaskState } from "./generated/TaskState.js";
 import { TaskError, type TaskStore } from "./tasks.js";
 import { scheduledTaskId } from "./scheduled.js";
-import { isWorkflowProgressNotice } from "./workflow-progress.js";
+import { isObsoleteNotice } from "./workflow-progress.js";
 
 export const nativeInboxTaskId = scheduledTaskId("beep-boop:codex-inbox");
 
 type Request = Extract<HostCommand, { type: "codex" }>["request"];
 type Response = Extract<HostResult, { type: "codex" }>["response"];
-type Target = { host_id: string; cwd: string; thread_id: string | null; unused?: boolean };
+type Target = { host_id: string; cwd: string; thread_id: string | null; unused?: boolean; explicit?: true };
+export type NoticeRoute = { entry: EntryId; host_id: string; thread_id: string };
 export const Targets = defineDocFamily<{ target: Target | null }, null>({ kind: "agent.codex.target", scope: "session", family: true, version: 1,
   initial: () => ({ target: null }), checkpointWhen: () => true });
 export const Owners = defineDocFamily<{ task_id: string | null; retired?: string }, null>({ kind: "agent.codex.owner", scope: "session", family: true, version: 1,
@@ -85,7 +87,10 @@ export class CodexWork {
     if (owner.task_id !== null && owner.task_id !== id) throw new TaskError("Another task already owns that native chat");
     if (current.target !== null && (current.target.host_id !== target.host_id ||
         current.target.thread_id !== null && current.target.thread_id !== target.thread_id)) throw new TaskError("The task already has a different native chat");
-    if (current.target?.thread_id === target.thread_id && current.target.host_id === target.host_id) return;
+    if (current.target?.thread_id === target.thread_id && current.target.host_id === target.host_id) {
+      if (target.explicit) { current.target.explicit = true; delete current.target.unused; }
+      return;
+    }
     current.target = target; owner.task_id = id;
     await this.tasks.relinkSourcesIn(tx, id, [{ provider: "codex", account: target.host_id, thread_id: target.thread_id }], []);
   }
@@ -93,8 +98,68 @@ export class CodexWork {
     const task = await this.tasks.get(id);
     if (this.running(id) || task.worker.state !== "unassigned") throw new TaskError("An execution already owns this task");
     await this.tasks.session.commit(async tx => {
-      await this.bindIn(tx, id, { host_id: hostId, thread_id: threadId, cwd: task.workflow?.job.cwd ?? "/" });
+      await this.bindIn(tx, id, { host_id: hostId, thread_id: threadId, cwd: task.workflow?.job.cwd ?? "/", explicit: true });
     }, BACKGROUND_CONTEXT);
+  }
+  /** Only an explicit binding establishes a destination. A task title, model
+   * supplied source link or automatically discovered worker chat cannot. */
+  async noticeRouteIn(tx: Tx, entry: EntryId, id: string | null): Promise<NoticeRoute | undefined> {
+    if (!id || id === nativeInboxTaskId) return;
+    const target = (await tx.doc(Targets, id, null)).target;
+    if (!target?.explicit || !target.thread_id) return;
+    const { host_id, thread_id } = target;
+    const owner = await tx.doc(Owners, JSON.stringify([host_id, thread_id]), null);
+    if (owner.task_id !== id || owner.retired) throw new TaskError("The bound notice destination is no longer owned by this task");
+    return { entry, host_id, thread_id };
+  }
+  /** Deliver a display-only turn without putting it on the private worker's
+   * queue. Keep the Inbox receipt identity across outages and restarts. */
+  async deliverBound(route: NoticeRoute, signal: AbortSignal): Promise<boolean> {
+    const session = this.tasks.session, input = "notice:" + route.entry;
+    const key = JSON.stringify([nativeInboxTaskId, input]), input_id = marker(key);
+    const { host_id, thread_id } = route;
+    const work = await session.commit(async tx => {
+      const entry = await tx.entry(UserNoticeEntry, route.entry);
+      if (entry?.conversationId !== ROOT_CONVERSATION_ID || !entry.data.text) throw new TaskError("Missing bound notice");
+      const saved = await tx.doc(Turns, key, null), prior = saved.turn;
+      if (prior && prior.status !== "reserved" && prior.status !== "running") return;
+      if (prior) return { prior: { ...prior }, text: entry.data.text };
+      if (await isObsoleteNotice(tx, this.tasks, String(route.entry), entry.data.text)) return;
+      const current = await this.noticeRouteIn(tx, route.entry, entry.data.task_id);
+      if (current?.host_id !== host_id || current.thread_id !== thread_id) throw new TaskError("The bound notice destination changed");
+      saved.turn = { status: "reserved" };
+      return { prior: null, text: entry.data.text };
+    }, BACKGROUND_CONTEXT);
+    if (!work) return true;
+    let turn_id = work.prior?.status === "running" ? work.prior.turn_id : null;
+    if (work.prior === null) {
+      const release = () => session.commit(async tx => { (await tx.doc(Turns, key, null)).turn = null; }, BACKGROUND_CONTEXT);
+      let started: Response;
+      try { started = await this.call(host_id, { type: "post_notice", thread_id, input_id, text: work.text }, signal); }
+      catch (error) { if (error instanceof BeforeDispatch) await release(); throw error; }
+      if (started.type === "busy" || started.type === "missing_thread") {
+        await release();
+        if (started.type === "missing_thread") throw new TaskError("The owning chat is unavailable");
+        return false;
+      }
+      if (started.type === "accepted") turn_id = started.turn_id;
+    }
+    if (!turn_id) {
+      const found = await this.call(host_id, { type: "find_turn", thread_id, input_id }, signal);
+      if (found.type !== "found" || !found.turn_id) throw new TaskError("Bound notice admission is uncertain; retained without resubmission");
+      turn_id = found.turn_id;
+    }
+    const accepted = turn_id;
+    if (work.prior?.status !== "running") await session.commit(async tx => {
+      (await tx.doc(Turns, key, null)).turn = { status: "running", turn_id: accepted };
+    }, BACKGROUND_CONTEXT);
+    const state = await this.call(host_id, { type: "turn_state", thread_id, turn_id }, signal);
+    if (state.type === "running" || state.type === "busy") return false;
+    if (state.type !== "completed" && state.type !== "failed" && state.type !== "interrupted") throw new TaskError("Missing bound notice status");
+    await session.commit(async tx => {
+      (await tx.doc(Turns, key, null)).turn = { status: state.type, turn_id: accepted, summary: state.type };
+    }, BACKGROUND_CONTEXT);
+    return true;
   }
   private async call(hostId: string, request: Request, signal: AbortSignal): Promise<Response> {
     if (signal.aborted) throw new BeforeDispatch("Native dispatch stopped before reaching its host");
@@ -172,7 +237,7 @@ export class CodexWork {
       const noticeEntry = input.notice_entry;
       const obsolete = id === nativeInboxTaskId && noticeEntry !== undefined && input.id === "notice:" + noticeEntry &&
         (previous == null || previous.status === "reserved") &&
-        await session.commit(tx => isWorkflowProgressNotice(tx, noticeEntry, input.content), BACKGROUND_CONTEXT);
+        await session.commit(tx => isObsoleteNotice(tx, this.tasks, noticeEntry, input.content), BACKGROUND_CONTEXT);
       if (obsolete && previous == null || previous?.status === "completed" || previous?.status === "failed" || previous?.status === "interrupted") {
         await this.tasks.update(id, current => { current.pending = current.pending.filter(item => item.id !== input.id); }); continue;
       }
@@ -229,7 +294,7 @@ export class CodexWork {
         const found = await this.call(target.host_id, { type: "find_turn", thread_id: target.thread_id, input_id: marker(key) }, signal);
         if (obsolete && found.type === "found" && found.turn_id === null) {
           await session.commit(async tx => {
-            (await tx.doc(Turns, key, null)).turn = { status: "interrupted", turn_id: null, summary: "Scheduler diagnostic withdrawn before native admission" };
+            (await tx.doc(Turns, key, null)).turn = { status: "interrupted", turn_id: null, summary: "Obsolete notice withdrawn before native admission" };
             await this.tasks.updateIn(tx, id, current => { current.pending = current.pending.filter(item => item.id !== input.id); });
           }, BACKGROUND_CONTEXT);
           continue;

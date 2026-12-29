@@ -10,6 +10,7 @@ import { CodexInbox } from "../src/codex-inbox.js";
 import type { SourceReviewDecision } from "../src/generated/SourceReviewDecision.js";
 import type { TaskRecord } from "../src/generated/TaskRecord.js";
 import { SourceReviews } from "../src/source-review.js";
+import { LastTaskNotice } from "../src/tasks.js";
 import { createAppTools } from "../src/tools.js";
 import { UserNoticeEntry } from "../src/transcript.js";
 import { pump } from "./fixtures/background-runtime.js";
@@ -61,6 +62,100 @@ async function publish(app: App, task: TaskRecord, summary: string, callId: stri
   const records = await app.sources.events({ provider: "task_outcomes", pending: true });
   const result = records.find(record => record.outcome?.task_id === task.id); assert.ok(result?.outcome?.entry_id); return result;
 }
+
+test("a retained review drops superseded evidence before retrying and releases the latest outcome after restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-stale-retry-")), signal = new AbortController().signal;
+  let app = await openScheduled(directory);
+  try {
+    const { reader } = reviews(app);
+    const task = await app.tasks.create({ title: "Review decision", outcome: "Check current availability" });
+    const original = await publish(app, task, "First time offered.", "previous");
+    app.faux.setResponses([fauxAssistantMessage("")]);
+    await assert.rejects(reader.review(0, signal), /unaccounted/u);
+    const held = (await reader.diagnostics()).active_reviews[0];
+    assert.ok(held && held.attempt > 0);
+    const current = await publish(app, task, "Only the replacement time is available.", "replacement");
+    assert.notEqual(current.key, original.key);
+    await app.close(); app = await openScheduled(directory);
+    const next = reviews(app).reader;
+    let calls = 0;
+    app.faux.setResponses([input => {
+      calls++;
+      assert.match(userText(input), /Only the replacement time/u);
+      assert.doesNotMatch(userText(input), /First time offered/u);
+      return proposal(input, { type: "notify", task_id: task.id, text: "Choose a replacement time." });
+    }, fauxAssistantMessage("")]);
+    assert.equal(await next.review(0, signal), true);
+    assert.equal(calls, 0, "The obsolete capture should not consume a model turn");
+    assert.deepEqual((await next.diagnostics()).active_reviews, []);
+    assert.equal(await next.review(0, signal), true);
+    await pump(async () => (await notices(app)).length === 1);
+    assert.equal(calls, 1);
+    assert.deepEqual((await notices(app)).map(entry => entry.data.text), ["Choose a replacement time."]);
+    assert.equal(await next.review(0, signal), false);
+    assert.equal((await app.sources.events({ keys: [original.key] }))[0]?.decision?.type, "dismissed");
+    assert.equal((await next.diagnostics()).pending_events, 0);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a decision resolved while queued stays private, but an independent risk still reaches the user", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-delayed-outcome-")), app = await openScheduled(directory);
+  const signal = new AbortController().signal, inbox = new CodexInbox(app.tasks), posted: string[] = [];
+  try {
+    const { reader } = reviews(app), task = await app.tasks.create({ title: "Check booking", outcome: "Identify any decision" });
+    app.tasks.useCodex({
+      available: () => true, target: async () => ({ host_id: "fixture", cwd: "/workspace", thread_id: null }),
+      sourceContext: async () => assert.fail("A notice needs no source context"),
+      async call(_host, request) {
+        if (request.type === "create_inbox") return { type: "codex", response: { type: "thread", thread_id: "inbox" } };
+        if (request.type === "post_notice") { posted.push(request.text); return { type: "codex", response: { type: "accepted", turn_id: request.input_id } }; }
+        if (request.type === "turn_state") return { type: "codex", response: { type: "completed", text: "Received" } };
+        assert.fail("Unexpected native action");
+      },
+    });
+    await inbox.prepare(app.storage);
+    await publish(app, task, "A choice is pending.", "question", { state: "waiting", actor: "recipient", next_check: null });
+    app.faux.setResponses([input => proposal(input, { type: "notify", task_id: task.id, text: "Choose a time." }), fauxAssistantMessage("")]);
+    await reader.review(0, signal);
+    await pump(async () => (await notices(app)).length === 1);
+    await publish(app, task, "Time selected; a second booking was charged.", "reply", { state: "resolved", evidence: "Verified original reply and invoice." });
+    await inbox.deliver(signal);
+    assert.deepEqual(posted, []);
+    const previous = await app.session.snapshot(LastTaskNotice, task.id, BACKGROUND_CONTEXT);
+    assert.ok(previous?.notice);
+    const decision = { type: "notify", task_id: task.id, after_notice: previous.notice.id, text: "Dispute the duplicate charge today.",
+      impact: "The second charge can only be disputed today." } satisfies Parameters<typeof proposal>[1];
+    app.faux.setResponses([input => proposal(input, decision), fauxAssistantMessage("")]);
+    assert.equal(await reader.review(0, signal), true);
+    await pump(async () => (await notices(app)).length === 2);
+    await inbox.deliver(signal);
+    assert.deepEqual(posted, [decision.text]);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("a resolved outcome requires an independent reason to interrupt, not a closing receipt", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-resolved-")), app = await openScheduled(directory);
+  try {
+    const { reader } = reviews(app), task = await app.tasks.create({ title: "Check status", outcome: "Check for action" });
+    await publish(app, task, "Another person finished the work.", "closed", { state: "resolved", evidence: "Confirmed by owner." });
+    let rejected = false;
+    app.faux.setResponses([
+      input => proposal(input, { type: "notify", task_id: task.id, text: "This has been handled." }),
+      input => {
+        rejected = input.messages.some(item => item.role === "toolResult" && item.toolName === "review_sources" && item.isError);
+        if (!rejected) return fauxAssistantMessage("");
+        return fauxAssistantMessage(fauxToolCall("review_sources", { decisions: [
+          { type: "dismiss", groups: groupIds(input), keys: [], reason: "No outstanding decision or risk" },
+        ] }, { id: "keep-private" }), { stopReason: "toolUse" });
+      },
+      fauxAssistantMessage(""),
+    ]);
+    assert.equal(await reader.review(0, new AbortController().signal), true);
+    assert.ok(rejected, "The closing receipt was accepted as a new notice");
+    assert.deepEqual(await notices(app), []);
+    assert.deepEqual(await app.sources.events({ provider: "task_outcomes", pending: true }), []);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
 
 for (const delivery of ["no_receipt", "uncertain", "admitted", "completed"]) test(`source review corrects only a notice that reached the Inbox: ${delivery}`, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-correction-")), app = await openScheduled(directory);

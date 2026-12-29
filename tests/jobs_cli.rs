@@ -431,6 +431,7 @@ fn replay(run: &JobRunReceipt, schedule_id: Option<&str>) -> RuntimeCommand {
         schedule_id: schedule_id.map(|id| ScheduleId::try_from(id.to_owned()).unwrap()),
         request_id: run.request_id.clone(),
         input: run.manual.as_ref().and_then(|manual| manual.input.clone()),
+        notify: run.manual.as_ref().and_then(|manual| manual.notify),
     }
 }
 
@@ -546,6 +547,7 @@ fn manual_job_runs_admit_durably_without_moving_timers_and_reject_invalid_select
         );
     }
     let first = fixture.run(&["jobs", "run", JOB_ID]);
+    assert_eq!(first.manual.as_ref().unwrap().notify, None);
     assert_eq!(first.job_id.as_str(), JOB_ID);
     assert_eq!(first.schedule_id.as_str(), "Morning.v1");
     assert_eq!(first.revision, before.job.revision);
@@ -585,7 +587,8 @@ fn manual_job_runs_admit_durably_without_moving_timers_and_reject_invalid_select
     fs::write(&file, multiple).unwrap();
     fixture.sync();
     let scheduled = fixture.planned();
-    let neutral = fixture.run(&["jobs", "run", JOB_ID]);
+    let neutral = fixture.run(&["jobs", "run", JOB_ID, "--notify"]);
+    assert_eq!(neutral.manual.as_ref().unwrap().notify, Some(true));
     assert_eq!(
         neutral.schedule_id.as_str(),
         "Morning.v1",
@@ -640,12 +643,14 @@ fn manual_job_runs_admit_durably_without_moving_timers_and_reject_invalid_select
             schedule_id: None,
             request_id: first.request_id.clone(),
             input: None,
+            notify: None,
         },
         RuntimeCommand::RunJob {
             job_id: first.job_id.clone(),
             schedule_id: Some(first.schedule_id.clone()),
             request_id: String::new(),
             input: None,
+            notify: None,
         },
     ] {
         assert!(

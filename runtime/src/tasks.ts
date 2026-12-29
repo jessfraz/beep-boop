@@ -133,6 +133,13 @@ export function taskNoticeDigest(taskId: string, text: string): string {
 function workflowDecisionId(job: string, key: string): string {
   return createHash("sha256").update(JSON.stringify([job, key])).digest("hex");
 }
+/** A later actor may have replaced this decision while its host was offline.
+ * Compare only a verified case, never unrelated notices from the same job. */
+export async function supersededNoticeIn(tx: Tx, data: UserNoticeData): Promise<boolean> {
+  if (!data.case_id || !data.task_id || !data.text) return false;
+  const latest = (await tx.doc(LastCaseNotice, data.case_id, null)).notice;
+  return latest !== null && latest.id !== taskNoticeDigest(data.task_id, data.text);
+}
 /** Seed the cutover overlap newest first. Only a matching decision receipt,
  * original tool call and display admission establish the old case. */
 export async function seedNoticeCasesIn(tx: Tx): Promise<void> {
@@ -172,7 +179,7 @@ export type OutcomeSink = {
 export async function publishMainNotice(session: Harness, conversation: Conversation, entry: EntryRecord,
   taskId: string | null, sources: readonly SourceRef[],
   notice: { key: string; text: string; events: readonly SourceEvent[]; origin?: NoticeOrigin; decisionKey?: string;
-    requested?: boolean; reviewAdmission?: boolean; inboxOnly?: boolean; afterNotice?: string }): Promise<NoticePublication> {
+    requested?: boolean; reviewAdmission?: boolean; pendingOutcome?: boolean; inboxOnly?: boolean; afterNotice?: string }): Promise<NoticePublication> {
   const root = await session.root(BACKGROUND_CONTEXT);
   const requestId = "notice:" + entry.id.toString() + ":" + notice.key;
   const previous = await session.commit(async (tx) => {
@@ -196,6 +203,8 @@ export async function publishMainNotice(session: Harness, conversation: Conversa
       source_events: notice.events.map((event) => ({ id: event.id, version: event.version, source: event.source })),
     }) }];
   const data: UserNoticeData = { task_id: taskId, source_conversation_id: conversation.id.toString(),
+    ...(notice.requested ? { requested: true } : {}),
+    ...(notice.pendingOutcome ? { pending_outcome: true } : {}),
     source_entry_id: entry.id.toString(), text: notice.text, ...(notice.origin === undefined ? {} : { notice_origin: notice.origin }) };
   const projection = notice.inboxOnly || conversation.id === root.id ? null : {
     requestId: "notice-context:" + JSON.stringify([entry.id.toString(), notice.key]), text: content.map(part => part.text), at: Date.now(),
@@ -207,6 +216,7 @@ export async function publishMainNotice(session: Harness, conversation: Conversa
     const digest = taskNoticeDigest(taskId, notice.text);
     const decisionId = notice.decisionKey && notice.origin ? workflowDecisionId(notice.origin.job_id, notice.decisionKey) : undefined;
     const caseId = notice.decisionKey && notice.origin ? noticeCaseId(notice.origin.job_id, notice.decisionKey) : undefined;
+    if (caseId) data.case_id = caseId;
     const admission = await root.commit(async tx => {
       // Competing actors can paraphrase the same decision. Reserve its identity
       // with the winning display admission, retaining the ordinary task receipt.

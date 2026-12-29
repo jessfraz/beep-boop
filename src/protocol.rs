@@ -127,6 +127,10 @@ pub enum SourceReviewDecision {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         correction: Option<bool>,
+        /// Why a resolved outcome still warrants interrupting the user now.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        impact: Option<String>,
     },
 }
 
@@ -485,6 +489,9 @@ pub enum RuntimeCommand {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         input: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        notify: Option<bool>,
     },
     ConfigureCoordinator {
         bootstrap: CoordinatorBootstrap,

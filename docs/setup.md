@@ -181,6 +181,9 @@ without a parked execution are rejected. Use `run` for a separate new pass.
 and instructions. Use `--schedule ID` to choose among multiple schedules.
 The coordinator records a separate receipt per occurrence. A task can continue
 over multiple turns. Inspect its state with `beep-boop tasks read TASK_ID`.
+Manual runs keep their final answer in the task, even with `--input`. Use
+`--notify` only for an explicitly requested report. This does not disable
+independent alerts allowed by the workflow.
 
 Older source and job tasks can retain a Rex worker binding. On their next
 source or scheduled input, Beep Boop checks the original host for that
@@ -200,6 +203,11 @@ that owns the chat. A new chat starts in the job's working directory, the first
 configured context repository, or the coordinator user's home, in that order.
 An existing chat keeps its workspace. Beep Boop sends the task and its source
 evidence to the chat using a model supported by its host.
+
+`beep-boop tasks bind-codex TASK_ID --host HOST_ID --thread THREAD_ID`
+explicitly directs future notices to that chat instead of the Inbox. Background
+checks stay private. A discovered chat, title or source link alone cannot
+redirect notices. Delivery waits for the bound host without posting a copy.
 
 Sources are optional `[[sources]]` entries. Set `enabled = false` to skip a feed
 without even discovering its accounts. An empty list disables external intake;

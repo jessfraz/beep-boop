@@ -2444,6 +2444,12 @@
             "job_id": {
               "$ref": "#/$defs/JobId"
             },
+            "notify": {
+              "type": [
+                "boolean",
+                "null"
+              ]
+            },
             "request_id": {
               "type": "string"
             },

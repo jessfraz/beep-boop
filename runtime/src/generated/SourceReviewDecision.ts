@@ -10,4 +10,8 @@ surface_reason?: string, title: string, outcome: string, input: string, } | { "t
 /**
  * This update corrects the owning task's previous user-facing notice.
  */
-correction?: boolean, };
+correction?: boolean,
+/**
+ * Why a resolved outcome still warrants interrupting the user now.
+ */
+impact?: string, };

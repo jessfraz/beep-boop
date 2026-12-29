@@ -317,6 +317,86 @@ test("only a unique unclaimed pull request chat with complete machine coverage r
   } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("explicitly bound notices stay in their own chat across an outage without blocking the Inbox", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "codex-bound-notice-"));
+  let app = await openScheduled(directory), inbox = new CodexInbox(app.tasks), online = false;
+  const posted: string[] = [];
+  const transport: CodexTransport = {
+    available: () => true, target: async () => ({ host_id: "primary", cwd: "/workspace", thread_id: null }),
+    sourceContext: async () => assert.fail("Notifications aren't worker turns"),
+    async call(host, request) {
+      if (host === "secondary" && !online) return { type: "failed", message: "offline", delivery: "not_started" };
+      switch (request.type) {
+        case "create_inbox": return { type: "codex", response: { type: "thread", thread_id: "inbox" } };
+        case "post_notice":
+          posted.push(host + "/" + request.thread_id + ": " + request.text);
+          return { type: "codex", response: { type: "accepted", turn_id: request.input_id } };
+        case "turn_state": return { type: "codex", response: { type: "completed", text: "Received" } };
+        default: assert.fail("Unexpected native action");
+      }
+    },
+  };
+  const publish = (task_id: string | null, text: string) => app.session.commit(tx => tx.appendEntry(UserNoticeEntry, ROOT_CONVERSATION_ID,
+    { data: { task_id, source_conversation_id: "review", source_entry_id: text, text } }), BACKGROUND_CONTEXT);
+  const signal = new AbortController().signal;
+  try {
+    app.tasks.useCodex(transport);
+    await inbox.prepare(app.storage);
+    const task = await app.tasks.create({ title: "Existing watch", outcome: "Monitor a reply", execution: "coordinator" });
+    await app.tasks.codex?.bind(task.id, "secondary", "original");
+    const waiting = await app.tasks.update(task.id, current => {
+      current.state = { state: "waiting", actor: "vendor", next_check: "2030-02-01T14:00:00Z" };
+      current.summary = "Waiting on a reply.";
+    });
+    await publish(task.id, "Choose the new time.");
+    await publish(null, "Unrelated decision.");
+    await inbox.deliver(signal).catch(error => assert.match(String(error), /offline/));
+    assert.deepEqual(posted, ["primary/inbox: Unrelated decision."]);
+    await app.close(); app = await openScheduled(directory); app.tasks.useCodex(transport); inbox = new CodexInbox(app.tasks);
+    online = true;
+    await inbox.prepare(app.storage); await inbox.deliver(signal); await inbox.deliver(signal);
+    assert.deepEqual(posted, ["primary/inbox: Unrelated decision.", "secondary/original: Choose the new time."]);
+    const after = await app.tasks.get(task.id);
+    assert.deepEqual(after.state, waiting.state); assert.equal(after.summary, waiting.summary);
+    assert.deepEqual(await app.sources.events({ provider: "task_outcomes", thread_id: task.id }), []);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
+test("bound notices reconcile a lost response in the same chat and never resubmit", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "bound-recovery-"));
+  let app = await openScheduled(directory), inbox = new CodexInbox(app.tasks), submitted = 0, marker = "";
+  const signal = new AbortController().signal;
+  const transport: CodexTransport = {
+    available: () => true, target: async () => assert.fail("Do not redirect a bound notice"),
+    sourceContext: async () => assert.fail("Do not execute a notice"),
+    async call(host, request) {
+      assert.equal(host, "original-host");
+      assert.ok("thread_id" in request && request.thread_id === "original-chat");
+      if (request.type === "post_notice") { marker = request.input_id; submitted++; throw new Error("lost response"); }
+      if (request.type === "find_turn") {
+        assert.equal(request.input_id, marker);
+        return { type: "codex", response: { type: "found", turn_id: "accepted" } };
+      }
+      if (request.type === "turn_state") {
+        assert.equal(request.turn_id, "accepted");
+        return { type: "codex", response: { type: "completed", text: "Received" } };
+      }
+      assert.fail("Unexpected native action");
+    },
+  };
+  try {
+    app.tasks.useCodex(transport); await inbox.prepare(app.storage);
+    const task = await app.tasks.create({ title: "Existing chat", outcome: "Track a decision" });
+    await app.tasks.codex!.bind(task.id, "original-host", "original-chat");
+    await app.session.commit(tx => tx.appendEntry(UserNoticeEntry, ROOT_CONVERSATION_ID,
+      { data: { task_id: task.id, source_conversation_id: "review", source_entry_id: "change", text: "A new decision." } }), BACKGROUND_CONTEXT);
+    await assert.rejects(inbox.deliver(signal), /lost response/);
+    await app.close(); app = await openScheduled(directory); app.tasks.useCodex(transport); inbox = new CodexInbox(app.tasks);
+    await inbox.prepare(app.storage); await inbox.deliver(signal); await inbox.deliver(signal);
+    assert.equal(submitted, 1);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("the native inbox delivers new journal notices once across offline recovery without creating a source outcome", async () => {
   const directory = await mkdtemp(join(tmpdir(), "codex-inbox-"));
   let app = await openScheduled(directory), inbox = new CodexInbox(app.tasks), online = false, creates = 0;

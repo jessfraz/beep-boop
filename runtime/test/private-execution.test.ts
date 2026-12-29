@@ -118,10 +118,50 @@ test("stopping a private task withdraws its whole admitted queue across restart"
   } finally { await app.close(); await rm(dir,{ recursive:true,force:true }); }
 });
 
-test("a manual run publishes its own Pi answer when another input finishes before delivery", async () => {
+test("a manual check keeps its result on the task, including on replay", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "manual-private-")), app = await openScheduled(dir);
+  try {
+    const occurrence = { ...scheduledOccurrence, manual: { input: "Verify the readings without sending a report." } };
+    const signal = new AbortController().signal;
+    app.faux.setResponses([fauxAssistantMessage("The measurements agree.")]);
+    await runScheduled(occurrence, signal, app);
+    await runScheduled(occurrence, signal, app);
+    assert.equal((await app.tasks.get(scheduledTaskId(occurrence.id))).summary, "The measurements agree.");
+    const root = await app.session.root(BACKGROUND_CONTEXT);
+    assert.deepEqual((await root.entries({}, 30, undefined, BACKGROUND_CONTEXT)).items.filter(UserNoticeEntry.is).map(e => e.data.text), []);
+  } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("workers find exact conversation owners without searching history or unrelated accounts", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "owner-lookup-")), app = await openScheduled(dir);
+  try {
+    const source = { provider: "service", account: "first", thread_id: "ticket" };
+    const owner = await app.tasks.create({ title: "Existing check", outcome: "Monitor the ticket", sources: [source] });
+    await app.tasks.update(owner.id, task => {
+      task.state = { state: "waiting", actor: "vendor", next_check: null };
+      task.summary = "Reply verified at the service.";
+    });
+    const other = await app.tasks.create({ title: "Similar check", outcome: "Another account", sources: [{ ...source, account: "second" }] });
+    let result = "";
+    app.faux.setResponses([
+      fauxAssistantMessage(fauxToolCall("find_task_owners", { source }), { stopReason: "toolUse" }),
+      input => {
+        const item = input.messages.findLast(message => message.role === "toolResult");
+        if (item?.role === "toolResult") result = JSON.stringify(item.content);
+        return fauxAssistantMessage("Checked the owner.");
+      },
+    ]);
+    await runScheduled(scheduledOccurrence, new AbortController().signal, app);
+    assert.ok(result.includes(owner.id), result);
+    assert.match(result, /Reply verified at the service/);
+    assert.ok(!result.includes(other.id));
+  } finally { await app.close(); await rm(dir, { recursive: true, force: true }); }
+});
+
+test("a requested report publishes its own Pi answer when another input finishes before delivery", async () => {
   const dir = await mkdtemp(join(tmpdir(), "manual-pi-answer-")), app = await openScheduled(dir);
   const entered = gate(), release = gate();
-  const occurrence = { ...scheduledOccurrence, manual: { input: "Check this reading" } };
+  const occurrence = { ...scheduledOccurrence, manual: { input: "Check this reading", notify: true } };
   try {
     app.faux.setResponses([async () => { entered.resolve(); await release.promise; return fauxAssistantMessage("The requested reading is 73."); },
       fauxAssistantMessage("The later private check is complete.")]);
