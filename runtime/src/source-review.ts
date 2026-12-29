@@ -442,6 +442,22 @@ export class SourceReviews {
     this.session.resume();
   }
 
+  /** A previous attempt may have finished without a decision while an owner
+   * replaced its evidence. Release the whole stale batch atomically. The index
+   * requeues every still-pending original, including unrelated captures. */
+  private async retireSupersededIn(tx: Tx, claim: Claim): Promise<void> {
+    if (claim.phase !== "review" || claim.attempt === 0 || claim.proposal !== null || claim.effects.length) return;
+    for (const capture of claim.captures) {
+      const entity = await this.journal.index.entityIn(tx, capture.id);
+      if (entity?.claim_id !== claim.id || entity.decision_revision === capture.decision_revision) continue;
+      for (const owned of claim.captures) await this.journal.index.releaseEntityIn(tx, owned.id, claim.id);
+      claim.phase = "complete";
+      claim.review_done = true;
+      await this.countReviewIn(tx, claim, 0, 0, 0);
+      return;
+    }
+  }
+
   private async claim(slot: number, maximumBytes: number, explicit: boolean): Promise<Claim | undefined> {
     const streams = (await this.journal.states()).map(item => item.source), began = performance.now();
     return this.session.commit(async tx => {
@@ -450,7 +466,10 @@ export class SourceReviews {
       const previous = state.slots[slot];
       if (previous !== undefined && previous !== null) {
         const claim = (await tx.doc(Claims, previous, null)).value;
-        if (claim !== null && !claim.review_done) return detachedClaim(claim);
+        if (claim !== null && !claim.review_done) {
+          await this.retireSupersededIn(tx, claim);
+          return detachedClaim(claim);
+        }
         state.slots[slot] = null;
       }
       streams.sort((a, b) => {
@@ -552,6 +571,7 @@ export class SourceReviews {
       const claim = await this.claim(slot, Math.min(this.maximumBytes, Math.floor((selected?.contextWindow ?? 256 * 1024) / 2)), override !== undefined);
       if (claim === undefined) return false;
       const conversation = await this.tasks.conversation(claim.conversation_id); owned = conversation;
+      if (claim.review_done) { await this.recordUsage(claim, conversation); return true; }
       const model = claim.model ?? settings.model;
       await this.tasks.inference.preflight(model); signal.throwIfAborted();
       await this.session.commit(async tx => { const saved = (await tx.doc(Claims, claim.id, null)).value; if (saved !== null) saved.model ??= model; }, BACKGROUND_CONTEXT);
@@ -983,14 +1003,19 @@ export class SourceReviews {
         if (!state.effects.includes(claim.id)) state.effects.push(claim.id);
       }
       else claim.phase = "complete";
-      const metrics = await tx.doc(SourceMetrics); metrics.completed_reviews++; metrics.review_milliseconds += Date.now() - claim.started_at;
-      if (claim.source !== undefined) {
-        const stats = await tx.doc(SourceStatistics, sourceStatisticsKey(claim.source), null);
-        stats.reviewed_events += valid.size; stats.routed_events += routed; stats.notified_events += notified;
-        stats.completed_reviews++; stats.review_milliseconds += Date.now() - claim.started_at;
-      }
+      await this.countReviewIn(tx, claim, valid.size, routed, notified);
       return { accounted: valid.size, superseded };
     }, BACKGROUND_CONTEXT);
+  }
+
+  private async countReviewIn(tx: Tx, claim: Claim, reviewed: number, routed: number, notified: number): Promise<void> {
+    const elapsed = Date.now() - claim.started_at;
+    const metrics = await tx.doc(SourceMetrics); metrics.completed_reviews++; metrics.review_milliseconds += elapsed;
+    if (claim.source !== undefined) {
+      const stats = await tx.doc(SourceStatistics, sourceStatisticsKey(claim.source), null);
+      stats.reviewed_events += reviewed; stats.routed_events += routed; stats.notified_events += notified;
+      stats.completed_reviews++; stats.review_milliseconds += elapsed;
+    }
   }
 
   private async deliver(id: string, signal: AbortSignal): Promise<void> {

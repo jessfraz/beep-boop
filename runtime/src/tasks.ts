@@ -203,6 +203,7 @@ export async function publishMainNotice(session: Harness, conversation: Conversa
       source_events: notice.events.map((event) => ({ id: event.id, version: event.version, source: event.source })),
     }) }];
   const data: UserNoticeData = { task_id: taskId, source_conversation_id: conversation.id.toString(),
+    ...(notice.requested ? { requested: true } : {}),
     ...(notice.pendingOutcome ? { pending_outcome: true } : {}),
     source_entry_id: entry.id.toString(), text: notice.text, ...(notice.origin === undefined ? {} : { notice_origin: notice.origin }) };
   const projection = notice.inboxOnly || conversation.id === root.id ? null : {

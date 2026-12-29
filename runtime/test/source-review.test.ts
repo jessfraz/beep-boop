@@ -750,6 +750,37 @@ test("indexed ownership lookup recovers tracked cross-source resources after reo
   } finally { controller.abort(); await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
 });
 
+test("superseded retry releases mixed claims without losing unrelated or still-pending versions", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-mixed-retry-")), app = await open(join(directory, "session.sqlite"));
+  const signal = new AbortController().signal;
+  try {
+    await admit(app.sources, [event("initial", "shared"), event("other", "shared"), event("independent")]);
+    app.faux.setResponses([fauxAssistantMessage("")]);
+    await assert.rejects(app.reviews.review(0, signal), /unaccounted/u);
+    const held = (await app.reviews.diagnostics()).active_reviews[0];
+    assert.equal(held?.events, 3);
+    const original = (await app.sources.events({ pending: true })).find(item => item.event.id === "initial");
+    assert.ok(original);
+    const decision = { type: "dismissed", reason: "Already answered in the original conversation" } satisfies
+      Parameters<typeof app.sources.decide>[1];
+    await app.sources.decide([original.key], decision);
+    app.faux.setResponses([input => {
+      const current = groups(input);
+      assert.deepEqual(current.flatMap(group => group.originals).sort(), ["independent", "other"]);
+      return answer(dismissed(current));
+    }, fauxAssistantMessage("")]);
+    assert.equal(await app.reviews.review(0, signal), true);
+    const status = await app.reviews.diagnostics();
+    assert.equal(status.pending_events, 2);
+    assert.equal(status.active_reviews.length, 0);
+    assert.equal(status.metrics.completed_reviews, 1);
+    assert.equal(await app.reviews.review(0, signal), true);
+    assert.deepEqual(await app.sources.events({ pending: true }), []);
+    assert.deepEqual((await app.sources.events({ keys: [original.key] }))[0]?.decision, decision);
+    assert.deepEqual(await app.tasks.list(), []);
+  } finally { await app.session.close(BACKGROUND_CONTEXT); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("a manual judgment fences the stale entity claim before it can enqueue task work", { timeout: 10_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-stale-source-review-")), app = await open(join(directory, "session.sqlite"));
   const hold = gate(), started = gate(), controller = new AbortController(); let running: Promise<boolean> | undefined;

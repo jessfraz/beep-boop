@@ -63,6 +63,41 @@ async function publish(app: App, task: TaskRecord, summary: string, callId: stri
   const result = records.find(record => record.outcome?.task_id === task.id); assert.ok(result?.outcome?.entry_id); return result;
 }
 
+test("a retained review drops superseded evidence before retrying and releases the latest outcome after restart", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "agent-stale-retry-")), signal = new AbortController().signal;
+  let app = await openScheduled(directory);
+  try {
+    const { reader } = reviews(app);
+    const task = await app.tasks.create({ title: "Review decision", outcome: "Check current availability" });
+    const original = await publish(app, task, "First time offered.", "previous");
+    app.faux.setResponses([fauxAssistantMessage("")]);
+    await assert.rejects(reader.review(0, signal), /unaccounted/u);
+    const held = (await reader.diagnostics()).active_reviews[0];
+    assert.ok(held && held.attempt > 0);
+    const current = await publish(app, task, "Only the replacement time is available.", "replacement");
+    assert.notEqual(current.key, original.key);
+    await app.close(); app = await openScheduled(directory);
+    const next = reviews(app).reader;
+    let calls = 0;
+    app.faux.setResponses([input => {
+      calls++;
+      assert.match(userText(input), /Only the replacement time/u);
+      assert.doesNotMatch(userText(input), /First time offered/u);
+      return proposal(input, { type: "notify", task_id: task.id, text: "Choose a replacement time." });
+    }, fauxAssistantMessage("")]);
+    assert.equal(await next.review(0, signal), true);
+    assert.equal(calls, 0, "The obsolete capture should not consume a model turn");
+    assert.deepEqual((await next.diagnostics()).active_reviews, []);
+    assert.equal(await next.review(0, signal), true);
+    await pump(async () => (await notices(app)).length === 1);
+    assert.equal(calls, 1);
+    assert.deepEqual((await notices(app)).map(entry => entry.data.text), ["Choose a replacement time."]);
+    assert.equal(await next.review(0, signal), false);
+    assert.equal((await app.sources.events({ keys: [original.key] }))[0]?.decision?.type, "dismissed");
+    assert.equal((await next.diagnostics()).pending_events, 0);
+  } finally { await app.close(); await rm(directory, { recursive: true, force: true }); }
+});
+
 test("a decision resolved while queued stays private, but an independent risk still reaches the user", async () => {
   const directory = await mkdtemp(join(tmpdir(), "agent-delayed-outcome-")), app = await openScheduled(directory);
   const signal = new AbortController().signal, inbox = new CodexInbox(app.tasks), posted: string[] = [];

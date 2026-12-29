@@ -7,6 +7,7 @@ import type { ScheduledOccurrence } from "./generated/ScheduledOccurrence.js";
 import type { ScheduledJob } from "./generated/ScheduledJob.js";
 import { stoppedByUser, supersededNoticeIn, type TaskStore } from "./tasks.js";
 import { OrderedIndex } from "./ordered-index.js";
+import { excludedFromInbox } from "./inbox-policy.js";
 import { UserNoticeEntry } from "./transcript.js";
 
 const CHECK_INTERVAL = 30_000;
@@ -52,16 +53,18 @@ function nativeConversation(value: string): ConversationId {
 
 function entryId(value: number): value is EntryId { return Number.isSafeInteger(value) && value > 0; }
 
-/** A previous release could already have queued a monitor diagnostic. */
+/** Recheck the current policy and owner before the first display attempt. */
 export async function isObsoleteNotice(tx: Tx, tasks: TaskStore, noticeEntry: string, text: string): Promise<boolean> {
   const id = Number(noticeEntry);
   if (!entryId(id) || id.toString() !== noticeEntry) return false;
   const notice = await tx.entry(UserNoticeEntry, id);
   if (notice?.conversationId !== ROOT_CONVERSATION_ID || notice.data.text !== text) return false;
+  if (notice.data.requested) return false;
+  if (await excludedFromInbox(tx, text)) return true;
   if (await supersededNoticeIn(tx, notice.data)) return true;
-  if (notice.data.pending_outcome && notice.data.task_id) {
+  if ((notice.data.pending_outcome || notice.data.case_id) && notice.data.task_id) {
     const owner = await tasks.findIn(tx, notice.data.task_id);
-    if (owner && (owner.state.state === "resolved" || stoppedByUser(owner))) return true;
+    if (owner && (stoppedByUser(owner) || notice.data.pending_outcome && owner.state.state === "resolved")) return true;
   }
   const origin = Number(notice.data.source_entry_id);
   if (!entryId(origin) || origin.toString() !== notice.data.source_entry_id) return false;
